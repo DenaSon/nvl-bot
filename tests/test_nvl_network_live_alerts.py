@@ -9,11 +9,19 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from ops.nvl_network_intelligence import observation
 from ops import nvl_network_live_alerts as live
 
 T0 = datetime(2026, 11, 22, 11, 0, tzinfo=timezone.utc)
+
+
+class FixedBaselineClock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        value = T0 + timedelta(hours=2)
+        return value.astimezone(tz) if tz is not None else value.replace(tzinfo=None)
 
 
 def row(t, *, ssh=154, udp=140, cw=10, rx=4337, tx=33274, missing=False):
@@ -378,13 +386,14 @@ class LiveAlertsTests(unittest.TestCase):
         records = [row(T0 + timedelta(minutes=i)) for i in range(60)]
         self.events = records
         self._write()
-        with self.assertRaises(live.EvidenceError):
+        with self.assertRaisesRegex(live.EvidenceError, "Operator must confirm"):
             live.baseline_build(self.src, self.store, T0.isoformat(),
                                 (T0 + timedelta(minutes=60)).isoformat(),
                                 confirmed=False)
-        live.baseline_build(self.src, self.store, T0.isoformat(),
-                            (T0 + timedelta(minutes=60)).isoformat(),
-                            confirmed=True)
+        with patch.object(live, "datetime", FixedBaselineClock):
+            live.baseline_build(self.src, self.store, T0.isoformat(),
+                                (T0 + timedelta(minutes=60)).isoformat(),
+                                confirmed=True)
         self.assertEqual(live.baseline_load(self.store)["status"],
                          "NORMAL_VERIFIED")
         self.assertIn("eth_rx_mbps", live.baseline_load(self.store)["values"])
@@ -474,7 +483,7 @@ class LiveAlertsTests(unittest.TestCase):
             self.assertLess(len(msg), 1300)
             self.assertEqual(msg.count("<b>"), msg.count("</b>"))
             self.assertEqual(msg.count("<i>"), msg.count("</i>"))
-        self.assertIn("Signal: SSH + CLOSE-WAIT elevated.",
+        self.assertIn("Signal: SSH + CLOSE-WAIT elevated or high CLOSE-WAIT / UDPGW ratio.",
                       live.render("SUSPECTED", incident, moment, m, base))
         self.assertIn("Connection surge",
                       live.render("DEGRADED", incident, moment, m, base))
@@ -524,10 +533,11 @@ class LiveAlertsTests(unittest.TestCase):
                            ssh=270, cw=130, udp=45, tx=1000)
                        for i in range(60)]
         self._write()
-        with self.assertRaises(live.EvidenceError):
-            live.baseline_build(self.src, self.store, T0.isoformat(),
-                                (T0 + timedelta(minutes=60)).isoformat(),
-                                confirmed=True)
+        with patch.object(live, "datetime", FixedBaselineClock):
+            with self.assertRaisesRegex(live.EvidenceError, "Baseline seems degraded"):
+                live.baseline_build(self.src, self.store, T0.isoformat(),
+                                    (T0 + timedelta(minutes=60)).isoformat(),
+                                    confirmed=True)
 
 
 if __name__ == "__main__":

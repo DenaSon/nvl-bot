@@ -180,7 +180,12 @@ def classify(metrics, base):
         b["close_wait"] * 2, 20)
     if degraded:
         return "DEGRADED"
-    if suspected:
+    # Additional low-load signal: the absolute SSH gate can miss disruption
+    # at night. Require actual CLOSE-WAIT pressure, not low traffic alone.
+    # A zero UDPGW count does not define a ratio; retain the legacy verdict.
+    udp = metrics["udpgw"]
+    ratio_suspected = udp > 0 and cw >= 20 and cw / udp >= 0.30
+    if suspected or ratio_suspected:
         return "SUSPECTED"
     return "RECOVERY_CANDIDATE" if recovered else "NEUTRAL"
 

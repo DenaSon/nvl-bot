@@ -438,7 +438,7 @@ def render(phase, incident, stamp, metrics, baseline):
                                compact_label="TX")),
             ])
         summary = {
-            "SUSPECTED": "Signal: SSH + CLOSE-WAIT elevated.",
+            "SUSPECTED": "Signal: SSH + CLOSE-WAIT elevated or high CLOSE-WAIT / UDPGW ratio.",
             "DEGRADED": "Signal: Connection surge + AWG TX / UDPGW decline.",
             "RECOVERED": "Core metrics stabilized · Client access not verified.",
         }
@@ -526,8 +526,8 @@ def process_sample(state, stamp, obs, base, db):
     if len(win) == 5 and sum(k == "DEGRADED" for k in win) >= 3:
         nxt = "DEGRADED"
     elif (
-        # Fast, conservative 2-sample gate: still requires the ORIGINAL
-        # two-signal SUSPECTED thresholds; no single-sample alarms.
+        # Fast 2-sample gate: accepts either SUSPECTED signal from
+        # the classifier; no single-sample alarms.
         # Gaps >150s or incomplete samples already clear state["window"].
         (len(win) >= 2 and all(
             k in ("SUSPECTED", "DEGRADED") for k in win[-2:]))

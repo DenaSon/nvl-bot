@@ -128,6 +128,44 @@ class LiveAlertsTests(unittest.TestCase):
             self._tick(t + timedelta(seconds=20))
         self.assertEqual(len(self.calls), 1)
 
+    def test_low_load_ratio_incident_and_recovery(self):
+        # 15-second samples; the absolute SSH gate never reaches its threshold.
+        for i in range(10):
+            t = T0 + timedelta(seconds=15 * i)
+            self.events.append(row(t, ssh=105, udp=89, cw=9, tx=19700))
+            self._tick(t + timedelta(seconds=1))
+        self.assertEqual(self.calls, [])
+
+        for i in range(10, 22):
+            t = T0 + timedelta(seconds=15 * i)
+            self.events.append(row(t, ssh=123, udp=88, cw=27, tx=24100))
+            result = self._tick(t + timedelta(seconds=1))
+            self.assertEqual(len(self.calls), 0 if i == 10 else 1)
+        self.assertEqual(result["state"], "SUSPECTED")
+        self.assertIn("CLOSE-WAIT / UDPGW ratio", self.calls[0])
+
+        # Ratio pressure can persist even inside the legacy recovery thresholds.
+        for i in range(22, 38):
+            t = T0 + timedelta(seconds=15 * i)
+            self.events.append(row(t, ssh=70, udp=60, cw=20, tx=2000))
+            result = self._tick(t + timedelta(seconds=1))
+        self.assertEqual(result["state"], "SUSPECTED")
+        self.assertEqual(len(self.calls), 1)
+
+        # Genuine low-traffic recovery must close the same incident only once.
+        for i in range(38, 95):
+            t = T0 + timedelta(seconds=15 * i)
+            self.events.append(row(t, ssh=55, udp=46, cw=2, tx=5200))
+            result = self._tick(t + timedelta(seconds=1))
+        self.assertEqual(result["state"], "NORMAL")
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("بازگشت شاخص", self.calls[1])
+        with live.db_connect(self.store) as db:
+            keys = [r[0] for r in db.execute(
+                "SELECT event_key FROM outbox ORDER BY created_at")]
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(keys[0].rsplit(":", 1)[0], keys[1].rsplit(":", 1)[0])
+
     def test_fast_path_single_transient_does_not_alert(self):
         for i in range(18):
             t = T0 + timedelta(minutes=i)

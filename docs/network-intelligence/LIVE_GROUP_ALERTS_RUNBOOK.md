@@ -229,13 +229,15 @@ Emergency disable (does not touch sampler/SSH/Bot): `systemctl disable --now nvl
 
 | Transition | Core evidence gate | Group message |
 |---|---|---|
-| `NORMAL → SUSPECTED` | **Fast:** SSH >=1.25× and CLOSE-WAIT >=max(3×, baseline+20) in **2 consecutive valid** samples; **fallback:** same conditions in >=3 of last 5 samples | **🟠 اختلال احتمالی**: ID, time, 5 detector metrics plus 2 optional ETH metrics and relative changes |
+| `NORMAL → SUSPECTED` | **Fast:** either the original SSH >=1.25× and CLOSE-WAIT >=max(3×, baseline+20) gate, or CLOSE-WAIT >=20 and UDPGW >0 and CLOSE-WAIT / UDPGW >=0.30, in **2 consecutive valid** samples; **fallback:** either signal in >=3 of last 5 samples | **🟠 اختلال احتمالی**: ID, time, 5 detector metrics plus 2 optional ETH metrics and relative changes |
 | `SUSPECTED → DEGRADED` | SSH >=1.40× and CLOSE-WAIT >=max(5×, baseline+40), plus either AWG TX <=0.75× or UDPGW <=0.80× in >=3 of 5 | **🔴 تشدید اختلال** (once per incident) |
 | `DEGRADED/SUSPECTED → RECOVERING` | >=5 of last 7 recovery candidates | State logged; no extra group message |
 | `RECOVERING → NORMAL` | >=10 consecutive recovery samples, >=10 min elapsed since entering RECOVERING | **🟢 بازیابی** (once if incident was announced) |
 | Stale/missing essential evidence | No fresh sample for >5 min, or 5 incomplete metric samples | **⚪ وقفه در پایش** (one; never treated as recovery) |
 | Live source resumes | 5 valid samples for non-incident path, or sufficient recovery confirmation during incident | **🔵 پایش از سر گرفته شد** (once) |
 
+- The supplementary ratio is a pressure indicator, not a percentage of impacted users. It takes precedence over a legacy recovery candidate, but never changes the original DEGRADED criteria. Low traffic alone and a zero denominator do not trigger this new signal.
+- Offline replay of 34,868 real decision samples (Nov 24–Dec 1, 2026) generated 77 rather than 73 outbox events, with the same 21 DEGRADED events. The Dec 1 missed nighttime incident would have generated SUSPECTED at 02:52:59 Tehran and RECOVERED at 05:20:14. This is a retrospective simulation, not a validated false-positive rate or a live deployment result.
 - Recurrence within 20 minutes of recovery suppresses duplicate SUSPECTED messages; a new DEGRADED escalation still sends.
 - An event outbox has `incident_id:phase` idempotency keys and persisted delivery attempts/message ID. Telegram retries have exponential backoff. As with other Bot API integrations, a crash *after Telegram accepts a send but before local state commits* can produce a duplicate: true exactly-once transport is not guaranteed.
 - `UNKNOWN` pauses recovery, not mistaken as `NORMAL`.

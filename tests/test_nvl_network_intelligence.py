@@ -70,6 +70,33 @@ class P0P1Tests(unittest.TestCase):
         self.assertIsNone(m["awg_rx_mbps"])
         self.assertIn("awg_tx_mbps", m["missing"])
 
+    def test_low_load_ratio_classification(self):
+        base = {"values": {"ssh": 153, "udpgw": 135, "close_wait": 12,
+                           "awg_rx_mbps": 4.93, "awg_tx_mbps": 35.39}}
+        cases = [
+            # Nighttime healthy and low traffic alone are not alarms.
+            (dict(ssh=105, udpgw=89, cw=9, tx=19700), "RECOVERY_CANDIDATE"),
+            (dict(ssh=60, udpgw=35, cw=2, tx=1200), "RECOVERY_CANDIDATE"),
+            # Reproduces the previously missed low-load incident.
+            (dict(ssh=123, udpgw=88, cw=27, tx=24100), "SUSPECTED"),
+            (dict(ssh=171, udpgw=74, cw=84, tx=15700), "SUSPECTED"),
+            # Both inclusive thresholds must hold; ratio outranks recovery.
+            (dict(ssh=70, udpgw=60, cw=20), "SUSPECTED"),
+            (dict(ssh=70, udpgw=70, cw=21), "SUSPECTED"),
+            (dict(ssh=70, udpgw=71, cw=21), "RECOVERY_CANDIDATE"),
+            (dict(ssh=70, udpgw=30, cw=19), "RECOVERY_CANDIDATE"),
+            # No division by zero or escalation of missing evidence.
+            (dict(ssh=70, udpgw=0, cw=30), "NEUTRAL"),
+            (dict(ssh=70, udpgw=30, cw=40, missing_awg=True), "UNKNOWN"),
+            # Original independent detection and escalation remain intact.
+            (dict(ssh=200, udpgw=150, cw=36), "SUSPECTED"),
+            (dict(ssh=240, udpgw=95, cw=90, tx=15000), "DEGRADED"),
+        ]
+        for kwargs, expected in cases:
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(classify(observation(sample(T0, **kwargs)), base),
+                                 expected)
+
     def test_strict_baseline_requires_hour(self):
         rows = [(T0 + timedelta(minutes=i), observation(sample(T0)))
                 for i in range(29)]

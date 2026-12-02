@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ops.nvl_network_intelligence import (
-    EvidenceError, archive, build_baseline, classify, load_samples,
+    EvidenceError, archive, build_baseline, classify, classify_persistent, load_samples,
     observation, replay, verify,
 )
 
@@ -96,6 +96,47 @@ class P0P1Tests(unittest.TestCase):
             with self.subTest(kwargs=kwargs):
                 self.assertEqual(classify(observation(sample(T0, **kwargs)), base),
                                  expected)
+
+    def test_persistent_ratio_boundaries_and_original_precedence(self):
+        base = {"values": {"ssh": 153, "udpgw": 135, "close_wait": 12,
+                           "awg_rx_mbps": 4.93, "awg_tx_mbps": 35.39}}
+        pressure = observation(sample(T0, ssh=70, udpgw=60, cw=20))
+        start = None
+        previous = None
+        for seconds in range(0, 301, 15):
+            stamp = T0 + timedelta(seconds=seconds)
+            kind, start = classify_persistent(
+                pressure, base, stamp, previous, start)
+            self.assertEqual(kind, "SUSPECTED" if seconds >= 300 else "NEUTRAL")
+            self.assertEqual(start, T0)
+            previous = stamp
+
+        # Exactly 45 seconds preserves continuity; 46 restarts it.
+        stamp = previous + timedelta(seconds=45)
+        kind, start = classify_persistent(pressure, base, stamp, previous, start)
+        self.assertEqual((kind, start), ("SUSPECTED", T0))
+        next_stamp = stamp + timedelta(seconds=46)
+        kind, start = classify_persistent(pressure, base, next_stamp, stamp, start)
+        self.assertEqual((kind, start), ("NEUTRAL", next_stamp))
+
+        for kwargs, expected in [
+            (dict(ssh=200, udpgw=150, cw=36), "SUSPECTED"),
+            (dict(ssh=240, udpgw=95, cw=90, tx=15000), "DEGRADED"),
+            (dict(ssh=70, udpgw=0, cw=30), "NEUTRAL"),
+            (dict(ssh=70, udpgw=60, cw=19), "RECOVERY_CANDIDATE"),
+            (dict(ssh=70, udpgw=60, cw=30, missing_awg=True), "UNKNOWN"),
+        ]:
+            with self.subTest(kwargs=kwargs):
+                m = observation(sample(T0, **kwargs))
+                self.assertEqual(classify_persistent(
+                    m, base, T0, None, None)[0], expected)
+        for kwargs in (dict(ssh=70, udpgw=0, cw=30),
+                       dict(ssh=70, udpgw=60, cw=19),
+                       dict(ssh=70, udpgw=60, cw=30, missing_awg=True)):
+            m = observation(sample(T0, **kwargs))
+            self.assertIsNone(classify_persistent(
+                m, base, next_stamp + timedelta(seconds=15),
+                next_stamp, start)[1])
 
     def test_strict_baseline_requires_hour(self):
         rows = [(T0 + timedelta(minutes=i), observation(sample(T0)))

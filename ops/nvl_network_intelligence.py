@@ -19,6 +19,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 FIELDS = ("ssh", "udpgw", "close_wait", "awg_rx_mbps", "awg_tx_mbps")
+RATIO_CONFIRM_SECONDS = 300
+RATIO_MAX_GAP_SECONDS = 45
 SAMPLE_PATTERN = "nvl-samples-*.jsonl"
 SNAP_PATTERN = "*_normal.json"
 SNAP_DISRUPTION_PATTERN = "*_disruption.json"
@@ -165,7 +167,16 @@ def build_baseline(records, start: datetime, end: datetime, research=False):
             "status": "RESEARCH_ONLY" if research else "NORMAL_VERIFIED"}
 
 
-def classify(metrics, base):
+def ratio_pressure(metrics):
+    """Raw supplementary evidence, not an alert or a user-impact fraction."""
+    if not metrics["valid"]:
+        return False
+    udp, cw = metrics["udpgw"], metrics["close_wait"]
+    return udp > 0 and cw >= 20 and cw / udp >= 0.30
+
+
+def classify(metrics, base, *, ratio_confirmed=True):
+    """Classify a sample; default retains the raw research classifier API."""
     if not metrics["valid"]:
         return "UNKNOWN"
     b = base["values"]
@@ -183,11 +194,31 @@ def classify(metrics, base):
     # Additional low-load signal: the absolute SSH gate can miss disruption
     # at night. Require actual CLOSE-WAIT pressure, not low traffic alone.
     # A zero UDPGW count does not define a ratio; retain the legacy verdict.
-    udp = metrics["udpgw"]
-    ratio_suspected = udp > 0 and cw >= 20 and cw / udp >= 0.30
-    if suspected or ratio_suspected:
+    if suspected:
         return "SUSPECTED"
+    if ratio_pressure(metrics):
+        # Unconfirmed pressure is not healthy recovery evidence.
+        return "SUSPECTED" if ratio_confirmed else "NEUTRAL"
     return "RECOVERY_CANDIDATE" if recovered else "NEUTRAL"
+
+
+def classify_persistent(metrics, base, stamp, previous, ratio_start):
+    """Return effective candidate and start of continuous ratio pressure.
+
+    Timestamps are aware datetimes. The caller ignores duplicate/out-of-order
+    live samples. Missing evidence, a normal ratio or a gap >45s breaks the run.
+    Legacy suspicion and escalation are independent of this confirmation.
+    """
+    pressure = ratio_pressure(metrics)
+    if not pressure:
+        ratio_start = None
+    elif (ratio_start is None or previous is None
+          or not 0 < (stamp - previous).total_seconds() <= RATIO_MAX_GAP_SECONDS
+          or ratio_start > previous):
+        ratio_start = stamp
+    confirmed = (ratio_start is not None
+                 and (stamp - ratio_start).total_seconds() >= RATIO_CONFIRM_SECONDS)
+    return classify(metrics, base, ratio_confirmed=confirmed), ratio_start
 
 
 def replay(records, baseline, start, end):
@@ -201,6 +232,7 @@ def replay(records, baseline, start, end):
     recovery_streak = 0
     recovering_since = None
     incident_open = False
+    ratio_start = None
 
     for stamp, row in records:
         if not start <= stamp < end:
@@ -214,8 +246,9 @@ def replay(records, baseline, start, end):
                 transitions.append({"at": stamp.isoformat(), "from": state,
                                     "to": "UNKNOWN", "reason": "SAMPLE_GAP"})
                 state = "UNKNOWN"
+        kind, ratio_start = classify_persistent(
+            row, baseline, stamp, last, ratio_start)
         last = stamp
-        kind = classify(row, baseline)
         if kind == "UNKNOWN":
             unknown_count += 1
             window.clear()

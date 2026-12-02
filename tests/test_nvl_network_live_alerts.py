@@ -144,16 +144,24 @@ class LiveAlertsTests(unittest.TestCase):
             self._tick(t + timedelta(seconds=1))
         self.assertEqual(self.calls, [])
 
-        for i in range(10, 22):
+        for i in range(10, 42):
             t = T0 + timedelta(seconds=15 * i)
             self.events.append(row(t, ssh=123, udp=88, cw=27, tx=24100))
             result = self._tick(t + timedelta(seconds=1))
-            self.assertEqual(len(self.calls), 0 if i == 10 else 1)
+            # At 300s only the first eligible vote exists; the existing
+            # two-sample gate announces on the next eligible sample.
+            self.assertEqual(len(self.calls), 0 if i < 31 else 1)
+            if i == 30:
+                self.assertEqual(result["state"], "NORMAL")
+                with live.db_connect(self.store) as db:
+                    saved = live.state_read(db)
+                    self.assertEqual(saved["ratio_started_at"],
+                                     (T0 + timedelta(seconds=150)).isoformat())
         self.assertEqual(result["state"], "SUSPECTED")
         self.assertIn("CLOSE-WAIT / UDPGW ratio", self.calls[0])
 
         # Ratio pressure can persist even inside the legacy recovery thresholds.
-        for i in range(22, 38):
+        for i in range(42, 58):
             t = T0 + timedelta(seconds=15 * i)
             self.events.append(row(t, ssh=70, udp=60, cw=20, tx=2000))
             result = self._tick(t + timedelta(seconds=1))
@@ -161,7 +169,7 @@ class LiveAlertsTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
 
         # Genuine low-traffic recovery must close the same incident only once.
-        for i in range(38, 95):
+        for i in range(58, 115):
             t = T0 + timedelta(seconds=15 * i)
             self.events.append(row(t, ssh=55, udp=46, cw=2, tx=5200))
             result = self._tick(t + timedelta(seconds=1))
@@ -173,6 +181,76 @@ class LiveAlertsTests(unittest.TestCase):
                 "SELECT event_key FROM outbox ORDER BY created_at")]
         self.assertEqual(len(keys), 2)
         self.assertEqual(keys[0].rsplit(":", 1)[0], keys[1].rsplit(":", 1)[0])
+
+    def test_reported_false_positive_patterns_do_not_alert(self):
+        # Reproduce the reported short 06:06 and 12:45 ratio-only runs.
+        # Neither the high ratio nor high TX can bypass confirmation.
+        patterns = [
+            (12, dict(ssh=88, udp=41, cw=42, tx=4420)),
+            (11, dict(ssh=169, udp=108, cw=57, tx=91518)),
+        ]
+        index = 0
+        for length, values in patterns:
+            for i in range(length):
+                t = T0 + timedelta(seconds=15 * index)
+                self.events.append(row(t, **values))
+                report = self._tick(t + timedelta(seconds=1))
+                self.assertEqual(report["state"], "NORMAL")
+                index += 1
+            for i in range(45):
+                t = T0 + timedelta(seconds=15 * index)
+                self.events.append(row(t))
+                self._tick(t + timedelta(seconds=1))
+                index += 1
+        self.assertEqual(self.calls, [])
+        with live.db_connect(self.store) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 0)
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM decisions WHERE candidate='SUSPECTED'"
+            ).fetchone()[0], 0)
+
+    def test_ratio_gap_and_invalid_sample_restart_confirmation(self):
+        # Each tick reloads state from SQLite; duplicates do not extend a run.
+        values = dict(ssh=88, udp=41, cw=42, tx=4420)
+        # The gap is 46 seconds (strict >45 reset).
+        times = list(range(0, 271, 15)) + list(range(316, 587, 15))
+        for seconds in times:
+            t = T0 + timedelta(seconds=seconds)
+            self.events.append(row(t, **values))
+            self._tick(t + timedelta(seconds=1))
+        self.assertEqual(self.calls, [])
+        t = T0 + timedelta(seconds=601)
+        self.events.append(row(t, missing=True))
+        self._tick(t + timedelta(seconds=1))
+        with live.db_connect(self.store) as db:
+            self.assertIsNone(live.state_read(db)["ratio_started_at"])
+        for seconds in range(616, 932, 15):
+            t = T0 + timedelta(seconds=seconds)
+            self.events.append(row(t, **values))
+            report = self._tick(t + timedelta(seconds=1))
+            self.assertEqual(len(self.calls), int(seconds >= 931))
+        self.assertEqual(report["state"], "SUSPECTED")
+
+    def test_upgrade_v1_state_keeps_incident_and_degraded_votes(self):
+        state = live.default_state()
+        state.pop("ratio_started_at")
+        state.update({
+            "phase": "SUSPECTED", "incident": "existing-incident",
+            "incident_open": True, "alerted_phases": ["SUSPECTED"],
+            "window": ["SUSPECTED", "DEGRADED", "NEUTRAL",
+                       "SUSPECTED", "RECOVERY_CANDIDATE"],
+            "recovery": [False, True], "recovery_streak": 1,
+        })
+        with live.db_connect(self.store) as db:
+            live.state_write(db, state)
+            db.commit()
+            saved = live.state_read(db)
+        self.assertIsNone(saved["ratio_started_at"])
+        self.assertEqual(saved["window"], [
+            "NEUTRAL", "DEGRADED", "NEUTRAL", "NEUTRAL", "RECOVERY_CANDIDATE"])
+        for field in ("version", "phase", "incident", "incident_open",
+                      "alerted_phases", "recovery", "recovery_streak"):
+            self.assertEqual(saved[field], state[field])
 
     def test_fast_path_single_transient_does_not_alert(self):
         for i in range(18):

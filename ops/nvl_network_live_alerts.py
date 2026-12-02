@@ -30,10 +30,12 @@ from zoneinfo import ZoneInfo
 
 try:
     from .nvl_network_intelligence import (EvidenceError, FIELDS, build_baseline,
-                                            classify, iter_samples, load_samples, observation, utc)
+                                            classify, classify_persistent, iter_samples,
+                                            load_samples, observation, utc)
 except ImportError:  # direct file installation beside nvl_network_intelligence.py
     from nvl_network_intelligence import (EvidenceError, FIELDS, build_baseline,
-                                          classify, iter_samples, load_samples, observation, utc)
+                                          classify, classify_persistent, iter_samples,
+                                          load_samples, observation, utc)
 
 def instant(value):
     """Normalize P1 ISO strings and runtime aware datetime objects to UTC."""
@@ -292,7 +294,7 @@ def default_state():
             "seq": 0, "last_sample": None, "window": [], "recovery": [],
             "recovering_since": None, "recovery_streak": 0,
             "incident_open": False, "unknown_alerted": False,
-            "incomplete_streak": 0,
+            "incomplete_streak": 0, "ratio_started_at": None,
             "latest_metrics": None, "last_closed": None,
             "alerted_phases": []}
 
@@ -330,6 +332,13 @@ def state_read(db):
     data = json.loads(row[0]) if row else default_state()
     if data.get("version") != STATE_VERSION:
         raise EvidenceError("Unsupported persisted detector version")
+    # Existing v1 state predates persistence: old SUSPECTED votes mix raw
+    # ratio evidence and legacy evidence. Discard only those ambiguous votes;
+    # retain DEGRADED votes, active incidents, recovery and delivery state.
+    if "ratio_started_at" not in data:
+        data["ratio_started_at"] = None
+        data["window"] = ["NEUTRAL" if k == "SUSPECTED" else k
+                          for k in data["window"]]
     return data
 
 
@@ -491,7 +500,8 @@ def transition(state, next_phase, stamp, metrics, base, db):
 
 
 def process_sample(state, stamp, obs, base, db):
-    stamp_iso = instant(stamp).isoformat()
+    stamp = instant(stamp)
+    stamp_iso = stamp.isoformat()
     previous = instant(state["last_sample"]) if state["last_sample"] else None
     if previous and instant(stamp) <= previous:
         return
@@ -502,6 +512,10 @@ def process_sample(state, stamp, obs, base, db):
         transition(state, "UNKNOWN", stamp_iso, obs, base, db)
     state["last_sample"] = stamp_iso
     state["latest_metrics"] = obs
+    started = state.get("ratio_started_at")
+    kind, ratio_start = classify_persistent(
+        obs, base, stamp, previous, instant(started) if started else None)
+    state["ratio_started_at"] = ratio_start.isoformat() if ratio_start else None
     if not obs["valid"]:
         state["incomplete_streak"] = state.get("incomplete_streak", 0) + 1
         state["window"] = []
@@ -513,9 +527,8 @@ def process_sample(state, stamp, obs, base, db):
                   render("UNKNOWN", state["incident"], stamp_iso, None, None),
                   stamp_iso)
             state["unknown_alerted"] = True
-        return
+        return kind
     state["incomplete_streak"] = 0
-    kind = classify(obs, base)
     state["window"] = (state["window"] + [kind])[-5:]
     state["recovery"] = (state["recovery"] + [kind == "RECOVERY_CANDIDATE"])[-7:]
     state["recovery_streak"] = (
@@ -526,8 +539,8 @@ def process_sample(state, stamp, obs, base, db):
     if len(win) == 5 and sum(k == "DEGRADED" for k in win) >= 3:
         nxt = "DEGRADED"
     elif (
-        # Fast 2-sample gate: accepts either SUSPECTED signal from
-        # the classifier; no single-sample alarms.
+        # Fast 2-sample gate: legacy evidence is immediate; supplementary
+        # evidence contributes only after five minutes of continuous pressure.
         # Gaps >150s or incomplete samples already clear state["window"].
         (len(win) >= 2 and all(
             k in ("SUSPECTED", "DEGRADED") for k in win[-2:]))
@@ -556,6 +569,7 @@ def process_sample(state, stamp, obs, base, db):
         queue(db, key, render("RESUMED", state["incident"], stamp_iso,
                               obs, base), stamp_iso)
         state["unknown_alerted"] = False
+    return kind
 
 
 def telegram_send(config, message, timeout=8):
@@ -676,14 +690,14 @@ def tick(source, store, config_path, *, now=None, send=telegram_send):
         state = state_read(db)
         for stamp, obs in fresh:
             previous = state["last_sample"]
-            process_sample(state, stamp, obs, base, db)
+            kind = process_sample(state, stamp, obs, base, db)
             if state["last_sample"] != previous:
                 db.execute("""INSERT OR IGNORE INTO decisions
                     (sample_utc, recorded_utc, candidate, phase,
                      metrics_json, baseline_start)
                     VALUES (?,?,?,?,?,?)""",
                     (instant(stamp).isoformat(), now.isoformat(),
-                     classify(obs, base), state["phase"],
+                     kind, state["phase"],
                      json.dumps(obs, ensure_ascii=False, allow_nan=False),
                      base["window_start"]))
         last = instant(state["last_sample"]) if state["last_sample"] else None
@@ -697,6 +711,7 @@ def tick(source, store, config_path, *, now=None, send=telegram_send):
             state["window"] = []
             state["recovery"] = []
             state["recovery_streak"] = 0
+            state["ratio_started_at"] = None
             state["phase"] = "UNKNOWN"
         with db:
             state_write(db, state)

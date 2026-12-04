@@ -9,8 +9,14 @@ from manual_edge_rich import ManualRichHold
 
 class HTMLDeliveryTests(unittest.IsolatedAsyncioTestCase):
     def test_manual_html_uses_shared_transport(self):
+        import ast
+        from pathlib import Path
         from nvl_rich_transport import RichBotAPI
-        self.assertTrue(issubclass(ManualHtmlBotAPI, RichBotAPI))
+        source = (Path(__file__).resolve().parents[1] / "manual_edge_html.py").read_text(encoding="utf-8")
+        imports = {node.module for node in ast.walk(ast.parse(source))
+                   if isinstance(node, ast.ImportFrom)}
+        self.assertIn("nvl_rich_transport", imports)
+        self.assertFalse(any(name and name.startswith("cloudzy_") for name in imports))
         self.assertIs(ManualHtmlBotAPI.__mro__[1], RichBotAPI)
 
     def setUp(self):

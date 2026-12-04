@@ -15,7 +15,7 @@ ALL = {
     "test_legacy_manual_host_registration.py",
     "test_nvl_legacy_manual_route_audit.py",
     "test_edge_egress_provision.py",
-    "test_edge_egress_k2_release_bundle.py",
+    "test_core_migration_flow.py",
     "test_edge_egress_k2_runtime_release.py",
     "test_edge_egress_k2_canary_backup_gate.py",
     "test_edge_egress_shared_lock.py",
@@ -40,7 +40,7 @@ class TestImpactSelector(TestCase):
         self.assertIn("test_manual_quick_switch_ui.py", selected)
         self.assertLess(len(selected), len(ALL))
         self.assertIn("test_manual_edge_phase3.py", root)
-        self.assertIn("test_edge_egress_k2_release_bundle.py", root)
+        self.assertIn("test_core_migration_flow.py", root)
 
     def test_quick_switch_and_legacy_registration_cover_related_tests(self):
         for file in ("manual_quick_switch.py",
@@ -66,7 +66,7 @@ class TestImpactSelector(TestCase):
             "tests/test_manual_edge_html_ui.py")
         self.assertEqual(mode, "targeted")
         self.assertEqual(tests, ["test_manual_edge_html_ui.py"])
-        self.assertIn("test_edge_egress_k2_release_bundle.py", roots)
+        self.assertIn("test_core_migration_flow.py", roots)
 
     def test_critical_test_only_still_runs_privileged_copy(self):
         _, tests, roots, _ = self.decide(
@@ -121,14 +121,29 @@ class TestImpactSelector(TestCase):
             self.assertEqual(plan["mode"], "full")
             self.assertEqual(plan["tests"], ["test_x.py"])
 
-    def test_master_push_daily_and_manual_always_full(self):
+    def test_nightly_and_manual_always_full(self):
         with tempfile.TemporaryDirectory() as td:
             d=Path(td)/"tests"
             d.mkdir()
             (d/"test_x.py").write_text("pass",encoding="utf-8")
-            for event in ("schedule","workflow_dispatch","master_push"):
+            for event in ("schedule","workflow_dispatch"):
                 with self.subTest(event=event):
                     plan=make_plan(event,"","",Path(td))
                     self.assertEqual(plan["mode"],"full")
                     self.assertEqual(plan["tests"],["test_x.py"])
                     self.assertEqual(plan["root"],["test_x.py"])
+
+    def test_master_and_broad_pr_keep_critical_root_checks_not_full_duplicate(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "tests"
+            d.mkdir()
+            for name in ("test_x.py", "test_core_migration_flow.py", "test_nvl_cd_apply.py"):
+                (d / name).write_text("pass", encoding="utf-8")
+            for event in ("master_push", "pull_request"):
+                with self.subTest(event=event), patch(
+                    "ops.ci_test_selector.changed_files", return_value=["bot_final_v49-2.py"]
+                ):
+                    plan = make_plan(event, "", "", Path(td))
+                    self.assertEqual(plan["mode"], "full")
+                    self.assertEqual(len(plan["tests"]), 3)
+                    self.assertEqual(plan["root"], ["test_core_migration_flow.py", "test_nvl_cd_apply.py"])

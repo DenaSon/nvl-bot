@@ -3,7 +3,7 @@
 Changed files -> curated domain suites + matching test files. Unknown or
 cross-cutting changes always select the full suite. No external dependencies.
 The runner writes a plan once, then both unprivileged and root jobs consume
-exactly that plan. Master pushes and nightly/manual runs use complete suites.
+exactly that plan. Master pushes use complete unit suites; full privileged duplicates run nightly/manual.
 """
 from __future__ import annotations
 
@@ -28,7 +28,6 @@ GLOBAL_FILES = frozenset({
     "automatic_failover.py",
     "core_side_failover.sh",
     "setup_edge_relay.sh",
-    "ops/k2_release_bundle.py",
     "ops/ci_test_selector.py",
 })
 GLOBAL_PREFIXES = (
@@ -54,7 +53,7 @@ DOMAIN_RULES = (
 )
 # Critical privileged protections that run in every focused build. Extra
 # domain-specific privileged tests are added only if the domain changes.
-ROOT_BASELINE = ("test_edge_egress_k2_release_bundle.py",
+ROOT_BASELINE = ("test_core_migration_flow.py",
                  "test_edge_egress_k2_runtime_release.py")
 ROOT_DOMAIN = {
     "manual": ("test_manual_edge_phase3.py", "test_manual_quick_switch.py"),
@@ -131,13 +130,26 @@ def changed_files(base, head):
     return [x.decode("utf-8") for x in out.split(b"\0") if x]
 
 
+def privileged_regression(available):
+    """Keep current safety families on every broad change; nightlies cover all."""
+    critical = set(ROOT_BASELINE)
+    for tests in ROOT_DOMAIN.values():
+        critical.update(tests)
+    return sorted(name for name in available if name in critical or
+                  name.startswith(("test_nvl_cd_", "test_nvl_awg_")) or
+                  name == "test_nvl_legacy_manual_route_audit.py")
+
+
 def make_plan(event, base, head, root=Path(".")):
     available = sorted(p.name for p in (root / "tests").glob("test_*.py"))
     if not available:
         raise ValueError("no test files found; cannot skip CI")
-    if event in ("schedule", "workflow_dispatch", "master_push"):
+    if event in ("schedule", "workflow_dispatch"):
         return {"mode": "full", "tests": available, "root": available,
-                "reason": event + " complete release/nightly/manual regression"}
+                "reason": event + " complete nightly/manual regression"}
+    if event == "master_push":
+        return {"mode": "full", "tests": available, "root": privileged_regression(available),
+                "reason": event + " complete unit and privileged safety regression"}
     try:
         files = changed_files(base, head)
     except (OSError, subprocess.CalledProcessError, ValueError):
@@ -145,6 +157,8 @@ def make_plan(event, base, head, root=Path(".")):
             "full", available, available, "unavailable/invalid diff")
     else:
         mode, tests, privilege, why = decide(files, available)
+    if mode == "full":
+        privilege = privileged_regression(available)
     return {"mode": mode, "tests": tests, "root": privilege,
             "reason": why}
 

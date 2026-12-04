@@ -6912,6 +6912,96 @@ def safe_clear_context(context):
 
 def is_auth(context): return context.user_data.get('logged_in', False)
 
+
+_AGENT_C2C_PRESETS = (
+    (300_000, "۳۰۰ هزار تومان"),
+    (500_000, "۵۰۰ هزار تومان"),
+    (1_000_000, "۱ میلیون تومان"),
+    (2_000_000, "۲ میلیون تومان"),
+    (5_000_000, "۵ میلیون تومان"),
+    (10_000_000, "۱۰ میلیون تومان"),
+)
+
+
+def _agent_c2c_amount_markup():
+    buttons = [
+        InlineKeyboardButton(label, callback_data=f"c2c_pick:{amount}")
+        for amount, label in _AGENT_C2C_PRESETS
+    ]
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    rows.append([InlineKeyboardButton("✏️ وارد کردن مبلغ دلخواه", callback_data="c2c_pick:manual")])
+    rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data="uact_back_to_menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _parse_agent_c2c_amount(value):
+    # Existing receipt amounts are stored as floats; reject unsafe integers.
+    try:
+        normalized = fa_to_en_digits(value).strip()
+        if not normalized.isdecimal():
+            return None
+        amount = int(normalized)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return amount if 0 < amount <= 2**53 - 1 else None
+
+
+async def _show_agent_c2c_amount(message, context):
+    prompt = await message.reply_text(
+        "💳 <b>شارژ حساب</b>\n\nمبلغ موردنظر برای افزایش اعتبار کیف پول را انتخاب کنید:",
+        parse_mode="HTML", reply_markup=_agent_c2c_amount_markup(),
+    )
+    context.user_data["state"] = "C2C_AMOUNT"
+    context.user_data["c2c_picker_message_id"] = prompt.message_id
+
+
+async def _start_agent_c2c_payment(target, context, amount, *, edit=False):
+    """Both manual and preset amounts use the existing effective card and receipt flow."""
+    card_num, card_name, owner_aid = await asyncio.to_thread(
+        _db_get_effective_card_for_agent, context.user_data.get("agent_id", 0)
+    )
+    card_note = f"\n👤 به‌نام: {esc(card_name)}" if card_name else ""
+    payment_text = (
+        f"💳 لطفاً مبلغ <b>{amount:,} تومان</b> را به کارت زیر واریز کنید:\n\n"
+        f"<code>{esc(card_num)}</code>{card_note}\n\n"
+        "📸 پس از واریز، <b>عکس رسید</b> را در همین چت ارسال کنید:"
+    )
+    if edit:
+        await target.edit_message_text(payment_text, parse_mode="HTML")
+    else:
+        await target.reply_text(payment_text, parse_mode="HTML")
+    context.user_data["c2c_amount"] = float(amount)
+    context.user_data["c2c_card_owner_agent_id"] = owner_aid
+    context.user_data.pop("c2c_picker_message_id", None)
+    context.user_data["state"] = "C2C_PHOTO"
+
+
+async def _handle_agent_c2c_pick(query, context, role):
+    if role != "agent":
+        await query.message.reply_text("⛔️ دسترسی غیرمجاز.")
+        return
+    if (context.user_data.get("state") != "C2C_AMOUNT"
+            or context.user_data.get("c2c_picker_message_id") != query.message.message_id):
+        await query.message.reply_text("⚠️ این انتخاب منقضی شده است. از منوی شارژ حساب دوباره اقدام کنید.")
+        return
+    choice = query.data.split(":", 1)[1]
+    if choice == "manual":
+        await query.edit_message_text(
+            "💰 لطفاً مبلغی که قصد واریز دارید را به تومان وارد کنید (فقط عدد):",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔙 بازگشت", callback_data="uact_back_to_menu")]
+            ]),
+        )
+        context.user_data.pop("c2c_picker_message_id", None)
+        return
+    allowed = {str(amount): amount for amount, _ in _AGENT_C2C_PRESETS}
+    if choice not in allowed:
+        await query.message.reply_text("❌ مبلغ انتخاب‌شده نامعتبر است.")
+        return
+    await _start_agent_c2c_payment(query, context, allowed[choice], edit=True)
+
+
+
 def _can_manage_user(role, ag_id, owner_agent_id):
     """کنترل دسترسی مرکزی: ادمین همه؛ نماینده فقط رکوردهای متعلق به agent_id خودش."""
     return marzban_admin.can_manage_v2ray_account(role, ag_id, owner_agent_id)
@@ -14240,9 +14330,8 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _nav_send_backup(update.message)
             return
         elif text in ('💳 شارژ حساب', '💳 شارژ حساب (کارت به کارت)') and role == 'agent':
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="uact_back_to_menu")]])
-            await update.message.reply_text("💰 لطفاً مبلغی که قصد واریز دارید را به تومان وارد کنید (فقط عدد):", reply_markup=kb)
-            context.user_data['state'] = 'C2C_AMOUNT'; return
+            await _show_agent_c2c_amount(update.message, context)
+            return
         # 🆕 «کارت اختصاصی» — فقط برای نماینده‌ای که ادمین صراحتاً مجوزش را صادر کرده باشد.
         # حتی اگه کسی با ترفند همین متن رو دستی بفرسته، این چک دیتابیسی جلوی سوءاستفاده رو می‌گیره
         # (دفاع دوم، مستقل از مخفی‌بودن دکمه توی کیبورد).
@@ -15260,14 +15349,15 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif state == 'SET_BANK_CARD':
         await asyncio.to_thread(_db_update_setting, 'bank_card', text.strip()); await update.message.reply_text("✅ اطلاعات کارت بانکی سیستم ثبت شد."); safe_clear_context(context); await show_main_menu(update, context)
     elif state == 'C2C_AMOUNT':
-        if not val.isdigit(): await update.message.reply_text("❌ لطفاً مبلغ را فقط به صورت عدد وارد کنید."); return
-        context.user_data['c2c_amount'] = float(val); context.user_data['state'] = 'C2C_PHOTO'
-        # 🆕 اگر یکی از نمایندگان بالادستیِ این کاربر برای خودش کارت اختصاصی ثبت کرده باشد، همان
-        # نشان داده می‌شود (نه کارت مدیریت) — تا زیرمجموعه‌ها مستقیماً به همان نماینده واریز کنند.
-        card_num, card_name, owner_aid = await asyncio.to_thread(_db_get_effective_card_for_agent, context.user_data.get('agent_id', 0))
-        context.user_data['c2c_card_owner_agent_id'] = owner_aid  # 🆕 برای مسیردهی تاییدیه و گزارش مالی
-        card_note = f"\n👤 به‌نام: {esc(card_name)}" if card_name else ""
-        await update.message.reply_text(f"💳 لطفاً مبلغ <b>{int(val):,} تومان</b> را به کارت زیر واریز کنید:\n\n<code>{esc(card_num)}</code>{card_note}\n\n📸 پس از واریز، **عکس رسید** را در همین چت ارسال کنید:", parse_mode="HTML"); return
+        if role != 'agent':
+            safe_clear_context(context)
+            return
+        amount = _parse_agent_c2c_amount(text)
+        if amount is None:
+            await update.message.reply_text("❌ لطفاً مبلغ معتبر و بزرگ‌تر از صفر وارد کنید (فقط عدد).")
+            return
+        await _start_agent_c2c_payment(update.message, context, amount)
+        return
     elif state == 'WD2W_AMOUNT':
         if not val.isdigit() or int(val) <= 0: await update.message.reply_text("❌ فقط عدد مثبت:"); return
         amount = float(val)
@@ -17648,6 +17738,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if d not in allowed_cbs:
                 await query.message.reply_text("⛔️ <b>کاربر گرامی، ابتدا باید نام برند خود را تعیین کنید (مثلاً: AliVpn).</b>\nلطفاً از منوی اصلی ربات روی دکمه «✏️ نام برند» کلیک کنید.", parse_mode="HTML")
                 return
+
+    if d.startswith("c2c_pick:"):
+        await _handle_agent_c2c_pick(query, context, role)
+        return
 
     # New menu callbacks have an explicit role boundary. Existing business
     # callbacks retain their own authorization and state machine.

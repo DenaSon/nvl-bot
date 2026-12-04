@@ -131,7 +131,7 @@ from ssh_paid_ledger import (
     create_paid_purchase, apply_paid_change, preview_delete,
     quote_time_reduction, record_hold_activation, SSHFinanceHold,
 )
-from cloudzy_rich_transport import RichBotAPI as NVLDailyRichBotAPI
+from nvl_rich_transport import RichBotAPI as NVLDailyRichBotAPI
 import secrets
 from nvl_superadmin_access import (
     active_superadmin_ids, is_private_superadmin, is_revoked_principal,

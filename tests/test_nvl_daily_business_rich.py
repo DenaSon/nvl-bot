@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 
 import nvl_daily_business as business
-from cloudzy_rich_transport import RichBotAPI
+from nvl_rich_transport import RichBotAPI
 
 
 def sample(*, partial=False, purchase=3100000):

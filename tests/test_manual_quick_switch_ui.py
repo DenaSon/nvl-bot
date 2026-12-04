@@ -373,7 +373,7 @@ class Phase3StaticIntegration(unittest.TestCase):
         self.assertNotIn("Cloudzy",text)
 
     def test_handlers_route_old_manual_and_cloudzy_home_to_new_ui(self):
-        self.assertIn('if d.startswith("apps_cz_") or d.startswith("u7:"):',
+        self.assertIn('if d.startswith("apps_cz_") or d.startswith("u7:") or d.startswith("apps_cz7_"):',
                       self.bot)
         self.assertIn('if d.startswith("apps_edge_quick_"):',self.bot)
         self.assertIn('_manual_quick_ui.handle(',self.bot)

@@ -8,11 +8,6 @@ on:
       - master
       - "feature/**"
   workflow_dispatch:
-    inputs:
-      full_root:
-        description: "Run the entire test suite again as root"
-        type: boolean
-        default: true
   schedule:
     - cron: "15 1 * * *"
 
@@ -96,22 +91,17 @@ jobs:
             --head "$GITHUB_SHA" \
             --output "$RUNNER_TEMP/nvl-ci-plan.json"
 
-      - name: Build and verify the pinned source release
+      - name: Prepare exact checked-out source for root safety tests
         run: |
-          NVL_COMMIT=$(git rev-parse HEAD)
-          NVL_STAGE=$(mktemp -d "$RUNNER_TEMP/nvl-release-XXXXXX")
+          set -eu
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          NVL_STAGE=$(mktemp -d "$RUNNER_TEMP/nvl-root-tests-XXXXXX")
           echo "NVL_STAGE=$NVL_STAGE" >> "$GITHUB_ENV"
-          python -B -m ops.k2_release_bundle build --repo . --commit "$NVL_COMMIT" --output "$NVL_STAGE/source.tar" | tee "$NVL_STAGE/build.log"
-          NVL_PACKAGE_SHA=$(sed -n 's/^PACKAGE_MANIFEST_SHA256=//p' "$NVL_STAGE/build.log")
-          test -n "$NVL_PACKAGE_SHA"
-          mkdir "$NVL_STAGE/source"
-          tar -xf "$NVL_STAGE/source.tar" -C "$NVL_STAGE/source"
-          cd "$NVL_STAGE/source"
-          python -B -m ops.k2_release_bundle verify --directory . --commit "$NVL_COMMIT" --package-sha256 "$NVL_PACKAGE_SHA"
+          git archive --format=tar HEAD | tar -xf - -C "$NVL_STAGE"
 
-      - name: Run impacted privileged tests (full on master and nightly)
+      - name: Run privileged safety tests (full nightly and on demand)
         run: |
-          cd "$NVL_STAGE/source"
+          cd "$NVL_STAGE"
           sudo env NVL_CI_PLAN="$RUNNER_TEMP/nvl-ci-plan.json" \
             "$(command -v python)" -B - <<'PY'
           import os

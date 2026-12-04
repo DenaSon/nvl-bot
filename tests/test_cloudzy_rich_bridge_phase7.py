@@ -255,7 +255,7 @@ class Phase7BridgeTests(unittest.TestCase):
     def test_retired_provider_callbacks_cannot_start_business_actions(self):
         """Historical provider buttons are routed to the safe Edge home only."""
         source=(Path(__file__).parent.parent/"bot_final_v49-2.py").read_text()
-        entry=source.index('if d.startswith("apps_cz_") or d.startswith("u7:"):')
+        entry=source.index('if d.startswith("apps_cz_") or d.startswith("u7:") or d.startswith("apps_cz7_"):')
         redirect=source.index('query,context,"apps_edge_quick_home",role=role',entry)
         exit_guard=source.index('        return',redirect)
         self.assertLess(entry,redirect)

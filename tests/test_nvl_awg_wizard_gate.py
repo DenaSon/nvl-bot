@@ -26,7 +26,6 @@ class AWGWizardGateTests(unittest.TestCase):
             verify=lambda *a: False,
             probe=lambda *a: False,
             nat=lambda *a: False,
-            queue=None,
             is_core_host=lambda *a: False,
         )
 

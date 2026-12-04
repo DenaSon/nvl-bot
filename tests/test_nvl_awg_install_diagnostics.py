@@ -144,7 +144,6 @@ class WizardFailureDisplayTests(unittest.IsolatedAsyncioTestCase):
             awg_check=lambda *_: False,
             verify=AsyncMock(return_value=True),
             probe=lambda *_: False, nat=lambda *_: False,
-            queue=None,
             key_reader=lambda *_: ("ssh-ed25519","trusted-host-key","SHA256:xyz"),
             is_core_host=lambda *_: False,
             os_check=lambda *_: True,

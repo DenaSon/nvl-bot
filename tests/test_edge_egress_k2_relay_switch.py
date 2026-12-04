@@ -49,7 +49,7 @@ class LegacyRelayContractTests(unittest.TestCase):
         bulk_start=src.index('    elif d.startswith("ipallconf_yes_")')
         bulk_end=src.index('    elif d == "ipsvc_auto"',bulk_start)
         bulk=src[bulk_start:bulk_end]
-        self.assertIn("CZ07",bulk)
+        self.assertIn("مدیریت Edge",bulk)
         self.assertNotIn("_db_set_all_accounts_host",bulk)
         # Existing Legacy Edge installation itself is deliberately preserved.
         self.assertIn("_provision_new_edge_sync, edge_ip",src)

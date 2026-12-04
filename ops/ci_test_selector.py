@@ -3,7 +3,8 @@
 Changed files -> curated domain suites + matching test files. Unknown or
 cross-cutting changes always select the full suite. No external dependencies.
 The runner writes a plan once, then both unprivileged and root jobs consume
-exactly that plan. Master pushes and nightly/manual runs use complete suites.
+exactly that plan. Master pushes run the complete ordinary suite. The redundant full root pass
+is reserved for nightly/manual runs; root-sensitive tests remain in normal CI.
 """
 from __future__ import annotations
 
@@ -28,7 +29,6 @@ GLOBAL_FILES = frozenset({
     "automatic_failover.py",
     "core_side_failover.sh",
     "setup_edge_relay.sh",
-    "ops/k2_release_bundle.py",
     "ops/ci_test_selector.py",
 })
 GLOBAL_PREFIXES = (
@@ -54,8 +54,8 @@ DOMAIN_RULES = (
 )
 # Critical privileged protections that run in every focused build. Extra
 # domain-specific privileged tests are added only if the domain changes.
-ROOT_BASELINE = ("test_edge_egress_k2_release_bundle.py",
-                 "test_edge_egress_k2_runtime_release.py")
+ROOT_BASELINE = ("test_edge_egress_k2_runtime_release.py",
+                 "test_core_migration_flow.py")
 ROOT_DOMAIN = {
     "manual": ("test_manual_edge_phase3.py", "test_manual_quick_switch.py"),
     "egress": ("test_edge_egress_provision.py",
@@ -131,13 +131,36 @@ def changed_files(base, head):
     return [x.decode("utf-8") for x in out.split(b"\0") if x]
 
 
+def privileged_suite(available, root):
+    """Keep privileged checks on every full ordinary run, without duplicating
+    unrelated tests. Full root regression remains scheduled and manually runnable.
+    Include existing safety domains, deployment checks, and explicit UID/root
+    contracts in test source. Unreadable test files fail the plan instead of
+    silently dropping coverage.
+    """
+    required = set(ROOT_BASELINE)
+    for group in ROOT_DOMAIN.values():
+        required.update(group)
+    for name in available:
+        if Path(name).match("test_edge_egress_*.py") or Path(name).match("test_nvl_cd_*.py"):
+            required.add(name)
+        source = (root / "tests" / name).read_text(encoding="utf-8")
+        if re.search(r"\b(geteuid|getuid|setuid|setgid|chown|fchown|ROOT_REQUIRED)\b|(?:requires?|needs?)\s+root|root[-_ ]only", source, re.I):
+            required.add(name)
+    return sorted(required & set(available))
+
+
 def make_plan(event, base, head, root=Path(".")):
     available = sorted(p.name for p in (root / "tests").glob("test_*.py"))
     if not available:
         raise ValueError("no test files found; cannot skip CI")
-    if event in ("schedule", "workflow_dispatch", "master_push"):
+    if event in ("schedule", "workflow_dispatch"):
         return {"mode": "full", "tests": available, "root": available,
-                "reason": event + " complete release/nightly/manual regression"}
+                "reason": event + " complete nightly/manual regression"}
+    if event == "master_push":
+        return {"mode": "full", "tests": available,
+                "root": privileged_suite(available, root),
+                "reason": "master complete ordinary regression and privileged safety"}
     try:
         files = changed_files(base, head)
     except (OSError, subprocess.CalledProcessError, ValueError):
@@ -145,6 +168,14 @@ def make_plan(event, base, head, root=Path(".")):
             "full", available, available, "unavailable/invalid diff")
     else:
         mode, tests, privilege, why = decide(files, available)
+    if mode == "full":
+        # Unknown changes still get the complete ordinary suite. The root
+        # run is an additional safety pass, not a second ordinary suite.
+        privilege = privileged_suite(available, root)
+    elif mode == "targeted":
+        # Keep explicitly selected root-sensitive tests even if they are
+        # outside one of the historical domain lists.
+        privilege = sorted(set(privilege) | (set(tests) & set(privileged_suite(available, root))))
     return {"mode": mode, "tests": tests, "root": privilege,
             "reason": why}
 

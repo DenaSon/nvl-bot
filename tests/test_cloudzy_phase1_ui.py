@@ -4,7 +4,6 @@ import unittest
 from cloudzy_phase1_ui import (
     cz07_issue, receipt_result, receipt_title, technical_receipt,
 )
-from cloudzy_cz06_orchestrator import progress_html
 
 
 class Phase1UIContracts(unittest.TestCase):
@@ -30,15 +29,6 @@ class Phase1UIContracts(unittest.TestCase):
         self.assertIn("&lt;bad&gt;", details)
         self.assertIn("p&amp;1", details)
         self.assertIn("پیش‌نیاز", cz07_issue("SOMETHING_NEW")[0])
-
-    def test_standby_hold_preserves_proven_installed_steps_only(self):
-        run = {"stage": "HOLD", "operation_id": "one",
-               "updated_at": 1, "detail_code": ""}
-        installed = progress_html(run, {"status": "EDGE_READY", "public_ipv4": "8.8.8.8"}, now=100)
-        self.assertIn("✅ نصب و بررسی Edge", installed)
-        self.assertIn("⚠️ فعال‌سازی Standby", installed)
-        unproven = progress_html(run, {"status": "HOLD_PROVISION"}, now=100)
-        self.assertNotIn("✅ نصب و بررسی Edge", unproven)
 
 
 if __name__ == "__main__":

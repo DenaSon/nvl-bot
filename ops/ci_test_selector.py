@@ -23,6 +23,7 @@ GLOBAL_FILES = frozenset({
     "bot_final_v49-2.py",
     "requirements.txt",
     "bot_import_preflight.py",
+    "nvl_rich_transport.py",
     "cloudzy_operation_coordinator.py",
     "dns_route_guard.py",
     "safe_failover.py",

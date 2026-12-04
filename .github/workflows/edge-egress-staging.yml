@@ -1,5 +1,9 @@
 name: Edge egress stage-only checks
 
+# Shared bot changes already run the complete Python suite and release gate.
+# Retain dedicated Python 3.12 checks for Edge-specific changes; compatibility
+# coverage for Python 3.11 runs nightly or on explicit dispatch.
+
 on:
   push:
     branches: [master]
@@ -10,7 +14,6 @@ on:
       - 'ops/edge_egress_host_worker.py'
       - 'ops/labs/**'
       - 'ops/backup_nvl_host.sh'
-      - 'bot_final_v49-2.py'
       - '.github/workflows/edge-egress-staging.yml'
   pull_request:
     paths:
@@ -54,7 +57,6 @@ on:
       - 'tests/test_edge_egress_uid_6g_bridge.py'
       - 'tests/test_edge_egress_uid_kernel.py'
       - 'tests/test_edge_egress_uid_shadow.py'
-      - 'bot_final_v49-2.py'
       - 'ops/edge_egress_provision.py'
       - 'ops/examples/edge_egress_stg1.json'
       - 'tests/test_edge_egress_stg1_profile.py'
@@ -72,6 +74,8 @@ on:
       - 'tests/test_edge_egress_activation_sim.py'
       - 'tests/support/fake_egress_command.py'
       - '.github/workflows/edge-egress-staging.yml'
+  schedule:
+    - cron: '45 1 * * *'
   workflow_dispatch:
 
 permissions:
@@ -84,7 +88,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.11', '3.12']
+        python-version: ${{ fromJSON(github.event_name == 'schedule' && '["3.11","3.12"]' || github.event_name == 'workflow_dispatch' && '["3.11","3.12"]' || '["3.12"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

@@ -26,72 +26,9 @@ import asyncio
 from edge_egress_policy import EgressReadiness, evaluate_protected_handoff
 
 MAX_EVIDENCE_AGE = timedelta(seconds=30)
-MANUAL_RECOVERY_PHASE = "EGRESS_RECOVERY_REQUIRED"
-
-# Phases written BEFORE the first customer-route mutation or any later
-# uncertain DB/DNS change. Existing Phase 6G stale lock recovery MUST NOT
-# treat these as ordinary expired operations.
-EGRESS_HOLD_PHASES = frozenset({
-    "ARM_FAIL_CLOSED", "SELECT_TARGET_EGRESS", "VERIFY_CUSTOMER_EGRESS",
-    "SOURCE_ACCOUNT_CAS", "EDGE_ONLY_DNS_CUTOVER", "VERIFY_FINAL",
-    "PROTECTED_EGRESS_MAPPING_CAS", "VERIFY_PUBLIC_INGRESS_DNS_UNCHANGED",
-    MANUAL_RECOVERY_PHASE,
-    # Staging also produces host-local secret files. If a remote stage step
-    # outlives the old 6G stale timeout, a second operation must not claim
-    # the same Edge resources. Operator reconciliation is required on crash.
-    "RECHECK_SOURCE", "READ_ONLY_PREFLIGHT", "HOST_LOCAL_PUBLIC_KEYS",
-    "RESERVE_RESOURCE_IDENTITY", "STAGE_EDGE", "STAGE_CORE",
-    "RECHECK_OWNERSHIP", "MARK_STAGED_NOT_READY",
-    "EGRESS_PREPARE_RECOVERY_REQUIRED",
-    # D1-C3B protected-UID canary: never auto-clear an ambiguous kernel guard.
-    "EGRESS_UID_ARM_GUARD", "EGRESS_UID_START_SHADOW",
-    "EGRESS_UID_ATTACH_ROUTE", "EGRESS_UID_PROVE_IPV4",
-    "EGRESS_UID_PROVE_IPV6_DNS", "EGRESS_UID_STOP_SHADOW",
-    "EGRESS_UID_RESTORE_CANARY", "EGRESS_UID_RECOVERY_REQUIRED",
-    # Guarded 6G/6H candidate staging may mutate dedicated Edge resources.
-    "EGRESS_GUARDED_CANDIDATE_STAGE",
-    "EGRESS_GUARDED_DEDICATED_PEER_REKEY",
-    "EGRESS_GUARDED_EXTERNAL_EGRESS_PROOF",
-    "EGRESS_GUARDED_REVALIDATE_OWNERSHIP_AND_ALLOCATION",
-    # F2 protected UID runtime: never auto-clear the shared 6G lease after
-    # possible host mutation or after durable admission BLOCK intent.
-    "EGRESS_UID_RUNTIME_BLOCK_INTENT",
-    "EGRESS_UID_RUNTIME_ACCOUNT_IDLE",
-    "EGRESS_UID_RUNTIME_ARM_GUARD",
-    "EGRESS_UID_RUNTIME_START_EDGE",
-    "EGRESS_UID_RUNTIME_ATTACH",
-    "EGRESS_UID_RUNTIME_PROVE",
-    "EGRESS_UID_RUNTIME_COMMIT_PROTECTED",
-    "EGRESS_UID_RUNTIME_FREEZE",
-    "EGRESS_UID_RUNTIME_RECOVERY_REQUIRED",
-    # F3 pinned-shadow staging/verification can mutate dedicated peers.
-    "EGRESS_F3_SHADOW_START_POSSIBLE",
-    "EGRESS_F3_SHADOW_PROOF",
-    "EGRESS_F3_SHADOW_STOP",
-    "EGRESS_F3_RECORD_LAB_PROOF",
-    "EGRESS_F3_SHADOW_RECOVERY_REQUIRED",
-    # J: durable account-admission freeze and source-session drain are
-    # protected mutations; stale 6G leases must never auto-unlock these.
-    "ADMISSION_FENCE", "DRAIN_SOURCE_SESSIONS",
-    "EDGE_ONLY_PROTECTED_DNS_CUTOVER",
-    # P3-A journal-before-host-write; RUNNING must survive legacy stale-lock
-    # recovery even when the executor is interrupted or host state is unknown.
-    "EGRESS_P3_EXECUTE_INTENT", "EGRESS_P3_RECOVERY_REQUIRED",
-    "EGRESS_P1_TRANSPORT_INTENT", "EGRESS_P1_TRANSPORT_RECOVERY_REQUIRED",
-})
-
-
-def is_egress_recovery_hold(detail_json) -> bool:
-    """Recognize an unresolved protected handoff in Phase 6G's shared lock."""
-    import json
-
-    if not isinstance(detail_json, str) or not detail_json.strip():
-        return False
-    try:
-        data = json.loads(detail_json)
-    except (ValueError, TypeError):
-        return False
-    return isinstance(data, dict) and data.get("phase") in EGRESS_HOLD_PHASES
+from legacy_failover_lock import (
+    MANUAL_RECOVERY_PHASE, EGRESS_HOLD_PHASES, is_egress_recovery_hold,
+)
 
 
 class HandoffUnsafe(ValueError):

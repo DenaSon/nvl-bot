@@ -11,9 +11,8 @@ import sqlite3
 import tempfile
 import unittest
 
-from edge_egress_k2_a_6g_shared import (
-    acquire_original_6g, update_original_6g, Original6GRootCallbacks,
-)
+from legacy_failover_lock import acquire_original_6g, update_original_6g
+from edge_egress_k2_a_6g_shared import Original6GRootCallbacks
 from safe_failover import (
     FAILOVER_MODE_MANUAL, FAILOVER_STATUS_RUNNING,
     FAILOVER_STATUS_ABORTED_STALE,

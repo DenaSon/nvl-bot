@@ -340,8 +340,7 @@ from edge_egress_lifecycle import (
     legacy_failover_gate,
     legacy_new_edge_gate,
 )
-from edge_egress_handoff import is_egress_recovery_hold
-from edge_egress_k2_a_6g_shared import acquire_original_6g, update_original_6g
+from legacy_failover_lock import is_egress_recovery_hold, acquire_original_6g, update_original_6g
 from edge_egress_v1_6h import evaluate_j_switch
 from edge_egress_legacy_fence import (
     LEGACY_PROTECTED_BINDINGS_BLOCKED,
@@ -3358,7 +3357,7 @@ def _db_rollback_failover_account_state(
 
 def _db_acquire_failover_lock(source_host, target_host, *, mode=FAILOVER_MODE_MANUAL):
     """Legacy wrapper over the ONE shared original Phase 6G lease."""
-    from edge_egress_k2_a_6g_shared import acquire_original_6g
+    from legacy_failover_lock import acquire_original_6g
     return acquire_original_6g(
         db_conn,source_host,target_host,mode=mode,
         stale_seconds=FAILOVER_LOCK_STALE_SECONDS,
@@ -3383,7 +3382,7 @@ def _db_update_failover_operation(
     require_running=False,
 ):
     """Legacy wrapper over the same original 6G journal/CAS SQL."""
-    from edge_egress_k2_a_6g_shared import update_original_6g
+    from legacy_failover_lock import update_original_6g
     return update_original_6g(
         db_conn,operation_id,status=status,account_count=account_count,
         moved_count=moved_count,previous_default_host=previous_default_host,

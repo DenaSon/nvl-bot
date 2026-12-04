@@ -2,12 +2,17 @@
 import unittest
 from types import SimpleNamespace
 
-from cloudzy_rich_transport import RichDeliveryHold
+from nvl_rich_transport import RichDeliveryHold
 from manual_edge_html import ManualHtmlBotAPI, ManualHtmlDelivery
 from manual_edge_rich import ManualRichHold
 
 
 class HTMLDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    def test_manual_html_uses_shared_transport(self):
+        from nvl_rich_transport import RichBotAPI
+        self.assertTrue(issubclass(ManualHtmlBotAPI, RichBotAPI))
+        self.assertIs(ManualHtmlBotAPI.__mro__[1], RichBotAPI)
+
     def setUp(self):
         self.calls=[]
         self.error=None

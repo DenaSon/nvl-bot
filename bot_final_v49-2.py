@@ -131,7 +131,7 @@ from ssh_paid_ledger import (
     create_paid_purchase, apply_paid_change, preview_delete,
     quote_time_reduction, record_hold_activation, SSHFinanceHold,
 )
-from cloudzy_rich_transport import RichBotAPI as NVLDailyRichBotAPI
+from telegram_rich_transport import RichBotAPI as NVLDailyRichBotAPI
 import secrets
 from nvl_superadmin_access import (
     active_superadmin_ids, is_private_superadmin, is_revoked_principal,
@@ -431,12 +431,9 @@ from edge_egress_k2_m4_status import (
     root_checkpoint_status_html as k2_m44_root_status_html,
 )
 import edge_egress_k2_root_direct as k2_root_direct_flags
-from cloudzy_cz04a import Cloudzy04A
-from cloudzy_cz04b_guarded import GuardedCloudzy04B
-from cloudzy_cz07_queue import DurableCutoverQueue
-from cloudzy_cz04b_dns import CloudflareExactDNS
+from cloudflare_exact_dns import CloudflareExactDNS
 from manual_edge_wizard import ManualEdgeWizard
-from manual_quick_switch import ManualQuickSwitch, check_manual_relay_via_cz04b, QuickSwitchHold
+from manual_quick_switch import ManualQuickSwitch, check_manual_relay, QuickSwitchHold
 from manual_quick_switch_ui import ManualQuickSwitchUI
 from manual_quick_switch_auto import AutoRelaySwitch
 from manual_edge_secure_form import ManualFormStore, serve_private
@@ -4308,7 +4305,7 @@ async def _provision_new_edge(edge_ip, root_password, customer_port, edge_name, 
               if pool_active else InlineKeyboardMarkup(
                   [[InlineKeyboardButton(
                       "🛟 ادامه نصب دستی و بررسی Standby" if manual_safe_bootstrap else "📋 وضعیت نصب سرور",
-                      callback_data="apps_edge_manual_home" if manual_safe_bootstrap else "apps_cz_operations")]]))
+                      callback_data="apps_edge_manual_home" if manual_safe_bootstrap else "apps_edge_quick_home")]]))
         await app.bot.send_message(
             chat_id,
             f"{'🎉 <b>Edge جدید با موفقیت راه‌اندازی شد</b>' if pool_active else '🛠 <b>ثبت اولیه Edge — در انتظار تأیید نهایی</b>'}\n\n"
@@ -7578,7 +7575,7 @@ def _manual_edge_preflight():
     return _normalize_ssh_port(_db_get_setting('port','2252'),2252),pubkey
 
 
-def _cloudzy_04a_guard(conn):
+def _manual_edge_guard(conn):
     """Reuse current protected Legacy and original failover fences."""
     _db_assert_legacy_host_mutation_allowed(conn)
     if _db_running_failover_id(conn) is not None:
@@ -7590,7 +7587,7 @@ def _cloudzy_04a_guard(conn):
         raise RuntimeError("K2_ONBOARDING_ENABLED")
 
 
-async def _cloudzy_04a_probe(ip, service_port, admin_port):
+async def _manual_edge_probe(ip, service_port, admin_port):
     """Fresh Core-side checks, NOT independent Iran/ISP acceptance."""
     if await asyncio.to_thread(_is_current_core_host, ip):
         return False
@@ -7602,16 +7599,7 @@ async def _cloudzy_04a_probe(ip, service_port, admin_port):
             and wg.get("core_path_ok") is True)
 
 
-_cloudzy_04a = Cloudzy04A(
-    conn_factory=db_conn,
-    guard=_cloudzy_04a_guard,
-    probe=_cloudzy_04a_probe,
-)
-
-# CZ-06: reuse the existing CZ-04A protected standby operation after CZ-03.
-
-
-def _cloudzy_04b_guard(conn):
+def _manual_route_guard(conn):
     """Shared legacy/K2 write fence; CZ04B itself holds the original 6G lease."""
     _db_assert_legacy_host_mutation_allowed(conn)
     row = conn.execute(
@@ -7621,12 +7609,7 @@ def _cloudzy_04b_guard(conn):
         raise RuntimeError("K2_ONBOARDING_ENABLED")
 
 
-async def _cloudzy_04b_provider_verified(host, server_id):
-    state = await _cloudzy_04a._provider(server_id, host)
-    return state in ("active", "running")
-
-
-def _cloudzy_04b_nat_pinned_sync(host, admin_port, service_port, tls_port, trusted_key):
+def _manual_edge_nat_pinned_sync(host, admin_port, service_port, tls_port, trusted_key):
     """Read-only DNAT/forwarding inspection through the CZ03 verified SSH pin.
 
     No AutoAddPolicy, no SSH password, no command side effects.
@@ -7666,40 +7649,18 @@ def _cloudzy_04b_nat_pinned_sync(host, admin_port, service_port, tls_port, trust
         finally:
             ssh.close()
     except Exception:
-        log.exception("CZ04B pinned NAT preflight failed (no mutation)")
+        log.exception("Manual Edge pinned NAT preflight failed (no mutation)")
         return False
 
 
-async def _cloudzy_04b_nat(host, admin_port, service_port, tls_port, trusted_key):
+async def _manual_edge_nat(host, admin_port, service_port, tls_port, trusted_key):
     return await asyncio.to_thread(
-        _cloudzy_04b_nat_pinned_sync,
+        _manual_edge_nat_pinned_sync,
         host, admin_port, service_port, tls_port, trusted_key,
     )
 
 
-_cloudzy_04b = GuardedCloudzy04B(
-    db_conn=db_conn,
-    guard=_cloudzy_04b_guard,
-    provider=_cloudzy_04b_provider_verified,
-    probe=_cloudzy_04a_probe,
-    nat=_cloudzy_04b_nat,
-    dns=CloudflareExactDNS(_cf_get_config),
-    enabled=lambda: os.environ.get("NVL_CZ04B_ENABLE", "0") == "1",
-)
-
-# Acceptance proof comes ONLY from a separate authenticated collector.
-# No admin callback can mint or bypass an independent ISP witness.
-from cloudzy_cz07_acceptance import IndependentCZ07Witness
-
-_cloudzy_07 = DurableCutoverQueue(
-    db_conn=db_conn,
-    cz04b=_cloudzy_04b,
-    enabled=lambda: os.environ.get("NVL_CZ07_ENABLE", "0") == "1",
-    acceptance_witness=IndependentCZ07Witness.from_environment(),
-)
-
-# Manual Edge wizard: separate ownership and secrets; shared CZ04B/CZ07
-# Cloudflare/6G migration engine. Never instantiate CloudzyService here.
+# Manual Edge wizard uses provider-independent pinned SSH probes.
 _manual_form_store = ManualFormStore()
 _manual_form_ready = False
 
@@ -7856,7 +7817,7 @@ async def _manual_edge_verify(ip, details, ssh_port):
             _normalize_ssh_port(_db_get_setting("tls_port","2088"),2088),
             tuple(rec[0]),
         )
-    return await _cloudzy_04a_probe(ip,row[5],ssh_port)
+    return await _manual_edge_probe(ip,row[5],ssh_port)
 
 def _manual_edge_is_core_ip(ip):
     # Fail closed if the current Core identity cannot be resolved. Never
@@ -7906,11 +7867,11 @@ def _manual_edge_verify_ubuntu(ip, admin_port, password, pinned):
 _manual_edge = ManualEdgeWizard(
     db=db_conn,preflight=_manual_edge_preflight,
     provision=_manual_edge_provision,verify=_manual_edge_verify,
-    probe=_cloudzy_04a_probe,nat=_cloudzy_04b_nat,queue=_cloudzy_07,
+    probe=_manual_edge_probe,nat=_manual_edge_nat,
     form_store=_manual_form_store,
     # No Cloudzy API, HTTPS WebApp or new opt-in flag for native manual path.
     enabled=lambda: True,
-    guard=_cloudzy_04a_guard,
+    guard=_manual_edge_guard,
     shared_superadmin=lambda actor, chat: is_private_superadmin(DB_PATH,actor,chat,"private"),
     is_core_host=_manual_edge_is_core_ip,
     os_check=_manual_edge_verify_ubuntu,
@@ -7919,8 +7880,7 @@ _manual_edge = ManualEdgeWizard(
     awg_check=_manual_awg_check,
 )
 
-# Phase 3: provider-independent manual Quick Switch. The legacy CZ07 queue and
-# all Cloudzy engines remain installed, but are no longer advertised in UI.
+# Provider-independent manual Quick Switch.
 async def _manual_target_backend_preflight(plan):
     """Backend-aware checks invoked before, during, and after DNS cutover."""
     from nvl_awg_target import target_backend, core_limiter_canary_ready
@@ -7932,7 +7892,7 @@ async def _manual_target_backend_preflight(plan):
         except Exception:
             raise QuickSwitchHold("TUNNEL_REGISTRY_UNVERIFIED") from None
     if backend!="amneziawg":
-        return await check_manual_relay_via_cz04b(_cloudzy_04b,plan)
+        return await check_manual_relay(plan, probe=_manual_edge_probe, nat=_manual_edge_nat)
     if (os.environ.get("NVL_AWG_CUTOVER_ENABLED")!="1" or not binding
             or not core_limiter_canary_ready(binding.edge_tunnel_ip)):
         raise QuickSwitchHold("AWG_CUTOVER_LIMITER_GATE_NOT_READY")
@@ -7948,9 +7908,9 @@ async def _manual_target_backend_preflight(plan):
 
 _manual_quick_engine = ManualQuickSwitch(
     db_conn=db_conn,
-    dns=_cloudzy_04b.dns,
+    dns=CloudflareExactDNS(_cf_get_config),
     check_target=_manual_target_backend_preflight,
-    guard=_cloudzy_04b_guard,
+    guard=_manual_route_guard,
 )
 _manual_auto_relay = AutoRelaySwitch(
     db=db_conn, engine=_manual_quick_engine,
@@ -7960,16 +7920,6 @@ _manual_quick_ui = ManualQuickSwitchUI(
     engine=_manual_quick_engine, db=db_conn,
     admin_ids=lambda: active_superadmin_ids(DB_PATH), auto=_manual_auto_relay,
 )
-
-# Phase 7 is opt-in and strictly a read-only Rich admin view. No effectful
-# Cloudzy/CZ07 callback is forwarded through this bridge.
-
-def _cloudzy_markup(rows):
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(label, callback_data=callback) for label, callback in row]
-        for row in rows
-    ])
-
 
 def _build_admin_programs_kb(*, actor=None, chat=None, active_admin_ids=()):
     """Infrastructure and operational tools available only to NVL administrators."""
@@ -17895,6 +17845,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if d.startswith("apps_cz_") or d.startswith("u7:"):
         await _manual_quick_ui.handle(
             query,context,"apps_edge_quick_home",role=role,
+            actor=update.effective_user.id,chat=update.effective_chat.id,
+            is_private=(getattr(update.effective_chat,"type",None)=="private"),
+        )
+        return
+    if d.startswith("apps_cz7_") or d.startswith(("apps_edge_manual_progress_", "apps_edge_manual_finish_")):
+        await _manual_quick_ui.handle(
+            query,context,"apps_edge_quick_status",role=role,
             actor=update.effective_user.id,chat=update.effective_chat.id,
             is_private=(getattr(update.effective_chat,"type",None)=="private"),
         )
@@ -27853,7 +27810,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # Never move every SSH account ahead of an unjournaled Cloudflare PUT.
         await query.message.reply_text(
             "⛔️ انتقال گروهی Legacy از این مسیر غیرفعال است. "
-            "از انتقال Journalدار CZ07 استفاده کنید؛ هیچ حساب یا DNS تغییر نکرد."
+            "از مسیر انتقال کاربران و DNS در مدیریت Edge استفاده کنید؛ هیچ حساب یا DNS تغییر نکرد."
         )
         return
 

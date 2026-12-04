@@ -20,8 +20,7 @@ class PrivateIntakeTests(unittest.IsolatedAsyncioTestCase):
         w=ManualEdgeWizard(
             db=lambda:None,preflight=lambda:(2252,"pub"),
             provision=lambda *_:None,verify=lambda *_:None,
-            probe=lambda *_:None,nat=lambda *_:None,
-            queue=SimpleNamespace(),now=lambda:100,
+            probe=lambda *_:None,nat=lambda *_:None,now=lambda:100,
             is_core_host=lambda ip:False,
             enabled=lambda:False,form_url=lambda:"")
         w._view=AsyncMock(return_value=42)

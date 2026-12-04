@@ -1,6 +1,6 @@
 """Admin-only native HTML UI for Manual Edge Quick Switch.
 
-The Cloudzy engine remains installed; no Cloudzy provider calls are made.
+The manual engine uses direct, provider-independent checks.
 Callbacks never accept an arbitrary account destination or migration status.
 """
 from __future__ import annotations

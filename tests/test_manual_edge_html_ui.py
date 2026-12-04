@@ -2,7 +2,7 @@
 import unittest
 from types import SimpleNamespace
 
-from cloudzy_rich_transport import RichDeliveryHold
+from telegram_rich_transport import RichDeliveryHold
 from manual_edge_html import ManualHtmlBotAPI, ManualHtmlDelivery
 from manual_edge_rich import ManualRichHold
 

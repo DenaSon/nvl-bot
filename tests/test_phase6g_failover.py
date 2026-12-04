@@ -216,8 +216,11 @@ class Phase6GBotSafetyRegressionTests(unittest.TestCase):
         # Phase 6G SQL now lives in one shared original-6G module for both
         # legacy bot and K2 root. Inspect the actual owner of BEGIN/CAS,
         # not the bot's thin compatibility wrapper.
-        shared = (ROOT / "edge_egress_k2_a_6g_shared.py").read_text()
-        self.assertIn("BEGIN IMMEDIATE", shared)
+        shared = (ROOT / "legacy_failover_lock.py").read_text()
+        self.assertIn('conn.execute("BEGIN IMMEDIATE")', shared)
+        self.assertIn("is_egress_recovery_hold(detail_json)", shared)
+        self.assertIn("SHARED_6G_LOCK_NO_LONGER_RUNNING", shared)
+        self.assertIn("from legacy_failover_lock import acquire_original_6g", lock_region)
         self.assertIn("FAILOVER_STATUS_ABORTED_STALE", shared)
         self.assertIn("allow_legacy_stale_recovery=False", shared)
         self.assertIn("acquire_original_6g", lock_region)

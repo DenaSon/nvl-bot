@@ -255,7 +255,7 @@ class Phase3ManualTests(unittest.TestCase):
         wizard=ManualEdgeWizard(
             db=self.db,preflight=lambda:(2252,"ssh-pub"),
             provision=no_network,verify=no_network,probe=no_network,
-            nat=no_network,queue=SimpleNamespace(),enabled=lambda:False,
+            nat=no_network,enabled=lambda:False,
             form_url=lambda:"")
         context=SimpleNamespace(user_data={})
         app=SimpleNamespace(bot=SimpleNamespace(token="123:TEST_TOKEN"))
@@ -289,7 +289,7 @@ class Phase3ManualTests(unittest.TestCase):
         wizard=ManualEdgeWizard(
             db=self.db,preflight=lambda:(2252,"ssh-pub"),
             provision=no_network,verify=no_network,probe=no_network,
-            nat=no_network,queue=SimpleNamespace())
+            nat=no_network)
         calls=[]
         def transport(method,body):
             calls.append((method,body))
@@ -322,8 +322,7 @@ class Phase3ManualTests(unittest.TestCase):
         wizard=ManualEdgeWizard(
             db=self.db,preflight=lambda:(2252,"ssh-pub"),
             provision=lambda *args:None,verify=lambda *args:None,
-            probe=lambda *args:None,nat=lambda *args:None,
-            queue=SimpleNamespace(),enabled=lambda:False)
+            probe=lambda *args:None,nat=lambda *args:None,enabled=lambda:False)
         context=SimpleNamespace(user_data={"manual_edge_rich_pointer":101})
         app=SimpleNamespace(bot=SimpleNamespace(token="123:TEST_TOKEN"))
         wrong=SimpleNamespace(message=SimpleNamespace(
@@ -351,8 +350,7 @@ class Phase3ManualTests(unittest.TestCase):
         wizard=ManualEdgeWizard(
             db=self.db,preflight=lambda:(2222,"pub"),
             provision=AsyncMock(),verify=AsyncMock(),
-            probe=AsyncMock(return_value=True),nat=AsyncMock(return_value=True),
-            queue=SimpleNamespace())
+            probe=AsyncMock(return_value=True),nat=AsyncMock(return_value=True))
         wizard._tls_port=lambda:2088
         wizard._view=AsyncMock(return_value=1)
         with patch.object(
@@ -401,7 +399,7 @@ class Phase3ManualTests(unittest.TestCase):
         wizard=ManualEdgeWizard(
             db=self.db,preflight=lambda:(2252,"pub"),
             provision=prohibited,verify=prohibited,
-            probe=prohibited,nat=prohibited,queue=SimpleNamespace(),
+            probe=prohibited,nat=prohibited,
             enabled=lambda:True)
         with patch("manual_edge_wizard.ManualHtmlDelivery") as rich:
             rich.return_value.show=AsyncMock(return_value=99)
@@ -481,8 +479,7 @@ class Phase3ManualTests(unittest.TestCase):
         nat=AsyncMock(return_value=True)
         wizard=ManualEdgeWizard(
             db=self.db,preflight=lambda:(2222,"pub"),
-            provision=AsyncMock(),verify=AsyncMock(),probe=probe,nat=nat,
-            queue=SimpleNamespace(),enabled=lambda:True)
+            provision=AsyncMock(),verify=AsyncMock(),probe=probe,nat=nat,enabled=lambda:True)
         wizard._tls_port=lambda:2088
         wizard._view=AsyncMock(return_value=42)
         asyncio.run(wizard.handle(
@@ -505,7 +502,7 @@ class Phase3ManualTests(unittest.TestCase):
         wizard=ManualEdgeWizard(
             db=self.db,preflight=lambda:(2222,"pub"),
             provision=AsyncMock(),verify=AsyncMock(),probe=AsyncMock(),
-            nat=AsyncMock(),queue=SimpleNamespace())
+            nat=AsyncMock())
         wizard._view=AsyncMock(return_value=42)
         context=SimpleNamespace(user_data={})
         app=SimpleNamespace(bot=SimpleNamespace(token="123:TEST"))
@@ -539,7 +536,7 @@ class Phase3ManualTests(unittest.TestCase):
         wizard=ManualEdgeWizard(
             db=self.db,preflight=lambda:(2222,"pub"),
             provision=AsyncMock(),verify=AsyncMock(),probe=AsyncMock(),
-            nat=AsyncMock(),queue=SimpleNamespace())
+            nat=AsyncMock())
         wizard._view=AsyncMock(return_value=42)
         asyncio.run(wizard.handle(
             SimpleNamespace(),SimpleNamespace(user_data={}),
@@ -560,8 +557,7 @@ class Phase3ManualTests(unittest.TestCase):
         nat=AsyncMock(return_value=True)
         wizard=ManualEdgeWizard(
             db=self.db,preflight=lambda:(2222,"pub"),
-            provision=AsyncMock(),verify=AsyncMock(),probe=probe,nat=nat,
-            queue=SimpleNamespace())
+            provision=AsyncMock(),verify=AsyncMock(),probe=probe,nat=nat)
         wizard._tls_port=lambda:2088
         wizard._view=AsyncMock(return_value=42)
         with self.assertLogs("manual_edge_wizard",level="WARNING") as logged:
@@ -606,7 +602,7 @@ class Phase3ManualTests(unittest.TestCase):
         self.assertEqual(self.journal.display_state(missing,77,77),"POOL_MISSING")
         wiz=ManualEdgeWizard(db=self.db,preflight=lambda:(2222,"pub"),
             provision=AsyncMock(),verify=AsyncMock(),probe=AsyncMock(),
-            nat=AsyncMock(),queue=SimpleNamespace())
+            nat=AsyncMock())
         wiz._view=AsyncMock(return_value=1)
         asyncio.run(wiz.handle(SimpleNamespace(),SimpleNamespace(user_data={}),
             "apps_edge_manual_home",role="admin",actor=77,chat=77,
@@ -717,7 +713,7 @@ class Phase3ManualTests(unittest.TestCase):
             db.execute("UPDATE host_pool SET is_default=1 WHERE host='1.1.1.1'")
         wiz=ManualEdgeWizard(db=self.db,preflight=lambda:(2222,"pub"),
             provision=AsyncMock(),verify=AsyncMock(),probe=AsyncMock(),
-            nat=AsyncMock(),queue=SimpleNamespace())
+            nat=AsyncMock())
         wiz._view=AsyncMock(return_value=1)
         context=SimpleNamespace(user_data={})
         app=SimpleNamespace(bot=SimpleNamespace(token="123:TEST"))
@@ -834,8 +830,7 @@ class Phase3ManualTests(unittest.TestCase):
         nat=AsyncMock(return_value=True)
         key=Mock(return_value=self.fake_key())
         wizard=ManualEdgeWizard(db=self.db,preflight=lambda:(2222,"pub"),
-            provision=AsyncMock(),verify=AsyncMock(),probe=probe,nat=nat,
-            queue=SimpleNamespace(),key_reader=key)
+            provision=AsyncMock(),verify=AsyncMock(),probe=probe,nat=nat,key_reader=key)
         wizard._view=AsyncMock(return_value=42)
         context=SimpleNamespace(user_data={})
         app=SimpleNamespace(bot=SimpleNamespace(token="123:TEST"))
@@ -872,7 +867,6 @@ class Phase3ManualTests(unittest.TestCase):
         nat=AsyncMock(return_value=True)
         wizard=ManualEdgeWizard(db=self.db,preflight=lambda:(2222,"pub"),
             provision=AsyncMock(),verify=AsyncMock(),probe=probe,nat=nat,
-            queue=SimpleNamespace(),
             key_reader=lambda *_:("ssh-ed25519","DIFFERENT","SHA256:MISMATCH"))
         wizard._view=AsyncMock(return_value=42)
         asyncio.run(wizard.handle(SimpleNamespace(),SimpleNamespace(user_data={}),
@@ -892,7 +886,7 @@ class Phase3ManualTests(unittest.TestCase):
         self.journal.mark_standby(op,77,77)
         wizard=ManualEdgeWizard(db=self.db,preflight=lambda:(2222,"pub"),
             provision=AsyncMock(),verify=AsyncMock(),probe=AsyncMock(),
-            nat=AsyncMock(),queue=SimpleNamespace())
+            nat=AsyncMock())
         wizard._view=AsyncMock(return_value=42)
         asyncio.run(wizard.handle(SimpleNamespace(),SimpleNamespace(user_data={}),
             "apps_edge_manual_detail_"+op,role="admin",actor=77,chat=77,
@@ -979,7 +973,7 @@ class Phase3ManualTests(unittest.TestCase):
         op=self.journal.start(77,77)
         wizard=ManualEdgeWizard(db=self.db,preflight=lambda:(2222,"pub"),
             provision=AsyncMock(),verify=AsyncMock(),probe=AsyncMock(),
-            nat=AsyncMock(),queue=SimpleNamespace(),now=lambda:10000)
+            nat=AsyncMock(),now=lambda:10000)
         wizard._view=AsyncMock(return_value=42)
         ctx=SimpleNamespace(user_data={})
         app=SimpleNamespace(bot=SimpleNamespace(token="123:TEST"))

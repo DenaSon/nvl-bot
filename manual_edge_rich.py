@@ -10,7 +10,7 @@ import re
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
-from cloudzy_rich_transport import RichBotAPI, RichDeliveryHold
+from telegram_rich_transport import RichBotAPI, RichDeliveryHold
 
 
 class ManualRichHold(RuntimeError):

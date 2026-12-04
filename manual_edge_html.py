@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 
-from cloudzy_rich_transport import RichBotAPI, RichDeliveryHold
+from telegram_rich_transport import RichBotAPI, RichDeliveryHold
 from manual_edge_rich import render_manual_card
 
 

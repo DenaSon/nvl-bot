@@ -24,7 +24,7 @@ class AWGFirstWizardTests(unittest.IsolatedAsyncioTestCase):
             provision=lambda *a: None, awg_provision=lambda *a: None,
             awg_check=lambda *a: False,
             verify=lambda *a: False, probe=lambda *a: False,
-            nat=lambda *a: False, queue=None,
+            nat=lambda *a: False,
             is_core_host=lambda *a: False,
         )
         self.wizard._view = AsyncMock(return_value="VIEW")

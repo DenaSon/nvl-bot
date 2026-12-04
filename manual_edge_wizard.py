@@ -28,7 +28,6 @@ from nvl_awg_limiter_recovery import (
     RESTARTABLE as AWG_LIMITER_RESTARTABLE,
 )
 from manual_edge_identity import assert_ref as assert_edge_ref
-from cloudzy_cz04b import _digest
 
 
 _HTML_SCOPE = ContextVar('manual_edge_html_scope', default=None)
@@ -154,7 +153,7 @@ FA = {
 
 
 class ManualEdgeWizard:
-    def __init__(self, *, db, preflight, provision, verify, probe, nat, queue,
+    def __init__(self, *, db, preflight, provision, verify, probe, nat,
                  form_store=None, now=time.time, key_reader=fingerprint_ssh,
                  enabled=None, form_url=None, guard=None, is_core_host=None,
                  os_check=None, awg_preflight=None, awg_provision=None,
@@ -175,7 +174,6 @@ class ManualEdgeWizard:
         self.verify=verify
         self.probe=probe
         self.nat=nat
-        self.queue=queue
         self.form=form_store or ManualFormStore(clock=now)
         self.now=now
         self.key_reader=key_reader
@@ -319,8 +317,8 @@ class ManualEdgeWizard:
                     "🖥 <b>مدیریت Edge</b>\n\n"
                     "برای راه‌اندازی یک سرور جدید، گزینه افزودن Edge را انتخاب کنید.",
                     self._new_edge_buttons()+
-                    [[("🧰 وضعیت قفل‌های انتقال و بازیابی","apps_cz7_status")],
-                     [("↩️ مدیریت سرورها","apps_cz_home")]])
+                    [[("🧰 وضعیت قفل‌های انتقال و بازیابی","apps_edge_quick_status")],
+                     [("↩️ مدیریت سرورها","apps_edge_quick_home")]])
         listing=(self.journal.list_shared if shared else self.journal.list_by_owner)
         items=await asyncio.to_thread(
             listing,actor,chat,limit=8,offset=page*7,backend=backend_filter)
@@ -329,7 +327,7 @@ class ManualEdgeWizard:
                 "🖥 <b>مدیریت Edge</b>\n\n"
                 "برای راه‌اندازی یک سرور جدید، گزینه افزودن Edge را انتخاب کنید.",
                 self._new_edge_buttons()+
-                [[("↩️ مدیریت سرورها","apps_cz_home")]])
+                [[("↩️ مدیریت سرورها","apps_edge_quick_home")]])
         rows=self._new_edge_buttons()
         for op in items[:7]:
             label=str(op.get("ip") or "در انتظار IP")
@@ -351,8 +349,8 @@ class ManualEdgeWizard:
             rows.append(pager)
         rows.extend([
             [("🔄 تازه‌سازی","apps_edge_manual_list_"+str(page))],
-            [("🧰 وضعیت قفل‌های انتقال و بازیابی","apps_cz7_status")],
-            [("↩️ مدیریت سرورها","apps_cz_home")],
+            [("🧰 وضعیت قفل‌های انتقال و بازیابی","apps_edge_quick_status")],
+            [("↩️ مدیریت سرورها","apps_edge_quick_home")],
         ])
         return await self._view(query,
             "🖥 <b>مدیریت Edge</b>\n\n"
@@ -379,7 +377,7 @@ class ManualEdgeWizard:
                 "وضعیت: <b>"+escape(self._visible_status(op["status"],role))+"</b>\n"
                 "🔐 این پرونده متعلق به مدیر دیگری است؛ فعلاً فقط مشاهده مجاز است.",
                 [[("↩️ همه سرورها","apps_edge_manual_home")],
-                 [("↩️ مدیریت سرورها","apps_cz_home")]],
+                 [("↩️ مدیریت سرورها","apps_edge_quick_home")]],
             )
         rows=[]
         if stage=="HOSTKEY_PENDING":
@@ -420,7 +418,7 @@ class ManualEdgeWizard:
                          "apps_edge_manual_rearm_"+opid)])
         if stage=="ROUTING":
             rows.append([("🔄 وضعیت انتقال و تکمیل",
-                         "apps_edge_manual_progress_"+opid)])
+                         "apps_edge_quick_status")])
         if stage in ("DRAFT","HOSTKEY_PENDING","READY_INSTALL"):
             rows.append([("❌ لغو درخواست","apps_edge_manual_cancel_"+opid)])
         if stage in ("DRAFT","IDENTITY_PENDING","HOSTKEY_PENDING",
@@ -432,9 +430,9 @@ class ManualEdgeWizard:
             rows.append([("🗂 حذف از فهرست (بایگانی)",
                          "apps_edge_manual_archive_"+opid)])
         rows.extend(self._new_edge_buttons() + [
-            [("📋 وضعیت انتقال و بازیابی","apps_cz7_status")],
+            [("📋 وضعیت انتقال و بازیابی","apps_edge_quick_status")],
             [("↩️ همه سرورها","apps_edge_manual_home")],
-            [("↩️ مدیریت سرورها","apps_cz_home")],
+            [("↩️ مدیریت سرورها","apps_edge_quick_home")],
         ])
         failure = (awg_describe(op.get("reason") or "", opid)
                    if stage in ("INSTALL_HOLD", "HOLD") else "")
@@ -969,121 +967,15 @@ class ManualEdgeWizard:
                       [[("🔄 بررسی تأیید Limiter",
                          "apps_edge_manual_detail_"+opid)]]) +
                      [[("↩️ وضعیت","apps_edge_manual_home")]]))
-            if data.startswith("apps_edge_manual_review_"):
-                opid=data[len("apps_edge_manual_review_"):]
-                candidate=await asyncio.to_thread(self.queue.manual_candidate,actor,chat)
-                if candidate[0]!=opid:
-                    raise ManualWizardHold("STANDBY_IDENTITY_CHANGED")
-                state=await asyncio.to_thread(self.queue.cz04b._state,candidate[1])
-                await self.queue.cz04b._fresh(state,check_provider=False)
-                snapshot=await asyncio.to_thread(self.queue.cz04b.dns.snapshot)
-                self.queue.cz04b._expect_dns(snapshot,state["source"])
-                nonce=secrets.token_hex(8)
-                context.user_data["manual_edge_route"]={
-                    "actor":actor,"chat":chat,"op":opid,"nonce":nonce,
-                    "source":state["source"],"target":candidate[1],
-                    "fingerprint":_digest(state["users"]),
-                    "count":len(state["users"]),"expires":self.now()+180,
-                }
-                return await self._view(query,
-                    "۴/۴ · <b>بررسی انتقال</b>\n\n"
-                    f"مبدأ: <code>{escape(state['source'])}</code>\n"
-                    f"مقصد: <code>{escape(state['target'])}</code>\n"
-                    f"حساب‌های فعال: <b>{len(state['users'])}</b>\n\n"
-                    "DNS و حساب‌های مشمول به‌صورت خودکار منتقل می‌شوند. "
-                    "پیش از تأیید، اتصال واقعی مشتری را مستقل تست کنید. "
-                    "رله قبلی حذف نمی‌شود.",
-                    [[("✅ اتصال واقعی تأیید شد؛ آغاز انتقال",
-                       "apps_edge_manual_go_"+nonce)],
-                     [("انصراف","apps_edge_manual_home")]])
-            if data.startswith("apps_edge_manual_go_"):
-                sess=context.user_data.pop("manual_edge_route",None)
-                if (not isinstance(sess,dict)
-                        or (sess["actor"],sess["chat"])!=(actor,chat)
-                        or data!="apps_edge_manual_go_"+sess["nonce"]
-                        or self.now()>=sess["expires"]):
-                    raise ManualWizardHold("TRANSFER_CONFIRMATION_EXPIRED")
-                candidate=await asyncio.to_thread(
-                    self.queue.manual_candidate,actor,chat)
-                if (candidate[0],candidate[1])!=(sess["op"],sess["target"]):
-                    raise ManualWizardHold("TRANSFER_IDENTITY_CHANGED")
-                state=await asyncio.to_thread(self.queue.cz04b._state,candidate[1])
-                if (state["source"]!=sess["source"] or
-                        _digest(state["users"])!=sess["fingerprint"] or
-                        len(state["users"])!=sess["count"]):
-                    raise ManualWizardHold("TRANSFER_PREVIEW_EXPIRED")
-                await self.queue.cz04b._fresh(state,check_provider=False)
-                snap=await asyncio.to_thread(self.queue.cz04b.dns.snapshot)
-                self.queue.cz04b._expect_dns(snap,state["source"])
-                if not self.queue.enabled() or not self.queue.cz04b.enabled():
-                    raise ManualWizardHold("TRANSFER_ENGINE_DISABLED")
-                job=await asyncio.to_thread(
-                    self.queue.reserve,candidate,state["source"],actor=actor,
-                    chat=chat,expected_fp=sess["fingerprint"],
-                    expected_count=sess["count"])
-                await asyncio.to_thread(
-                    self.journal.bind_route,sess["op"],actor,chat,job)
-                self.queue.launch(app,job)
-                return await self._view(query,
-                    "⏳ <b>انتقال آغاز شد.</b>\n"
-                    "نتیجه را از «وضعیت انتقال» دنبال کنید.",
-                    [[("🔄 وضعیت انتقال",
-                       "apps_edge_manual_progress_"+sess["op"])]])
-            if data.startswith("apps_edge_manual_progress_"):
-                opid=data[len("apps_edge_manual_progress_"):]
-                op=await asyncio.to_thread(self.journal.get,opid)
-                if not op or (op["actor"],op["chat"])!=(actor,chat) or not op["route_job"]:
-                    raise ManualWizardHold("ROUTE_JOB_NOT_FOUND")
-                rec=await asyncio.to_thread(self.queue.get,op["route_job"])
-                if rec is None:
-                    raise ManualWizardHold("ROUTE_JOB_NOT_FOUND")
-                if rec["status"] in ("VERIFYING","MOVED"):
-                    return await self._view(query,
-                        self._summary(op)+
-                        f"حساب‌های منتقل‌شده: <b>{rec['moved']}/{rec['total']}</b>\n"
-                        "برای ثبت تکمیل فنی، مسیر DNS و اتصال را دوباره بررسی کنید.",
-                        [[("✅ کنترل نهایی انتقال",
-                           "apps_edge_manual_finish_"+opid)],
-                         [("🔄 وضعیت","apps_edge_manual_home")]])
-                return await self._view(query,
-                    self._summary(op)+
-                    f"انتقال: <b>{rec['moved']}/{rec['total']}</b>\n"
-                    "وضعیت: <b>"+escape({
-                        "QUEUED":"در انتظار شروع",
-                        "ROUTING":"در حال تغییر خودکار DNS",
-                        "MIGRATING":"در حال انتقال حساب‌ها",
-                        "PAUSED_SAFE":"توقف پس از مرحله جاری",
-                        "HOLD":"نیازمند بررسی",
-                        "VERIFYING":"در انتظار تأیید نهایی",
-                        "MOVED":"رله فعال، پذیرش مشتری در انتظار",
-                    }.get(rec["status"],"نیازمند بررسی"))+"</b>",
-                    [[("🔄 تازه‌سازی","apps_edge_manual_progress_"+opid)],
-                     [("📋 وضعیت و بازیابی","apps_edge_quick_status")]])
-            if data.startswith("apps_edge_manual_finish_"):
-                opid=data[len("apps_edge_manual_finish_"):]
-                op=await asyncio.to_thread(self.journal.get,opid)
-                if not op or (op["actor"],op["chat"])!=(actor,chat):
-                    raise ManualWizardHold("OPERATOR_MISMATCH")
-                rec=await asyncio.to_thread(self.queue.get,op["route_job"])
-                if not rec or rec["status"] not in ("VERIFYING","MOVED"):
-                    raise ManualWizardHold("TRANSPORT_NOT_READY")
-                state=await asyncio.to_thread(
-                    self.queue.cz04b._ready_probe_state,
-                    rec["source"],rec["target"],rec["provider_id"])
-                await self.queue.cz04b._fresh(state,check_provider=False)
-                dns=await asyncio.to_thread(self.queue.cz04b.dns.snapshot)
-                self.queue.cz04b._expect_dns(dns,rec["target"])
-                if rec["status"]=="VERIFYING":
-                    await asyncio.to_thread(
-                        self.queue.complete_transport,rec["id"],
-                        actor=actor,chat=chat,expected_updated_at=rec["updated_at"])
-                await asyncio.to_thread(
-                    self.journal.finish,opid,actor,chat,rec["id"])
-                return await self._view(query,
-                    "✅ <b>رله جدید فعال شد.</b>\n"
-                    "DNS و حساب‌های مشمول منتقل شدند. "
-                    "اتصال واقعی مشتری را پس از انتقال نیز بررسی کنید.",
-                    [[("🔄 وضعیت سرور","apps_edge_manual_home")]])
+            if data.startswith(("apps_edge_manual_review_", "apps_edge_manual_go_",
+                                "apps_edge_manual_progress_", "apps_edge_manual_finish_")):
+                # The retired provider queue cannot be started or finalized
+                # from an old button. Preserve unresolved historical records.
+                context.user_data.pop("manual_edge_route", None)
+                return await self._view(
+                    query, "⛔️ مسیر قدیمی انتقال بازنشسته شده است. "
+                    "وضعیت انتقال را بررسی کنید؛ هیچ تغییری اعمال نشد.",
+                    [[("📋 وضعیت انتقال و بازیابی", "apps_edge_quick_status")]])
             if data=="apps_edge_manual_cancel" or data.startswith("apps_edge_manual_cancel_"):
                 if data=="apps_edge_manual_cancel":
                     session=context.user_data.get("manual_edge_session")
@@ -1122,7 +1014,7 @@ class ManualEdgeWizard:
             buttons=[[("🔄 وضعیت سرور","apps_edge_manual_home")]]
             if code=="ORIGINAL_FAILOVER_RUNNING":
                 buttons.append([("📋 وضعیت انتقال و بازیابی","apps_edge_quick_status")])
-            buttons.append([("↩️ مدیریت سرورها","apps_cz_home")])
+            buttons.append([("↩️ مدیریت سرورها","apps_edge_quick_home")])
             return await self._view(query,
                 "⛔️ <b>عملیات متوقف شد.</b>\n"+
                 escape(FA.get(code,"خطای پیش‌بینی‌نشده در عملیات Edge رخ داد. "

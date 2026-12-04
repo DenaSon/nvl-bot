@@ -42,7 +42,6 @@ class SharedStandbyInventoryTests(unittest.TestCase):
         wizard = ManualEdgeWizard(
             db=self.db, preflight=AsyncMock(), provision=AsyncMock(),
             verify=AsyncMock(), probe=AsyncMock(), nat=AsyncMock(),
-            queue=object(),
             shared_superadmin=lambda actor, chat: actor in (7, 8) and actor == chat,
         )
         wizard._view = AsyncMock(return_value=1)

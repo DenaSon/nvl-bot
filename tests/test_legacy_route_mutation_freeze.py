@@ -230,7 +230,7 @@ class BackgroundMutationFreeze(unittest.TestCase):
             self.assertNotIn(forbidden, default_callback)
         mass = region('elif d.startswith("ipallconf_yes_")',
                       'elif d == "ipsvc_auto"')
-        self.assertIn("CZ07", mass)
+        self.assertIn("مدیریت Edge", mass)
         self.assertNotIn("_db_set_all_accounts_host", mass)
         self.assertIn('elif d == "ipsvc_distribute_confirm"', SOURCE)
 

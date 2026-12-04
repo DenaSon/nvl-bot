@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from manual_quick_switch import (ManualQuickSwitch, QuickSwitchHold,
-                                 check_manual_relay_via_cz04b)
+                                 check_manual_relay)
 
 
 OLD = "153.75.87.190"
@@ -433,8 +433,8 @@ class QuickSwitchTests(unittest.IsolatedAsyncioTestCase):
                 raise AssertionError("CLOUDZY_API_MUST_NOT_BE_CALLED")
 
         plan = await self.engine.preview(NEW)
-        self.assertTrue(await check_manual_relay_via_cz04b(
-            ExistingLegacy(), plan))
+        self.assertTrue(await check_manual_relay(
+            plan, probe=ExistingLegacy().probe, nat=ExistingLegacy().nat))
         self.assertEqual([c[0] for c in calls], ["probe", "nat"])
         self.assertEqual(calls[-1][-1], ("ssh-ed25519", "pinned"))
 

@@ -14,8 +14,7 @@ class ManualEdgeEntryTests(unittest.TestCase):
         wizard=ManualEdgeWizard(
             db=lambda: None,preflight=lambda:(2252,"ssh-pub"),
             provision=lambda *_: None,verify=lambda *_: None,
-            probe=lambda *_: None,nat=lambda *_: None,
-            queue=SimpleNamespace(),enabled=lambda:False,form_url=lambda:"")
+            probe=lambda *_: None,nat=lambda *_: None,enabled=lambda:False,form_url=lambda:"")
         wizard.journal.latest=lambda *_,**kwargs: None
         wizard.journal.start=lambda *_,**kwargs: "a"*32
         wizard._view=AsyncMock(return_value=1)

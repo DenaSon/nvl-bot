@@ -1,9 +1,4 @@
-"""CZ-04B Cloudflare exact-record read/compare/write adapter.
-
-Only records explicitly configured in NVL are touched. A proxied or ambiguous
-A record fails closed. Core database settings are NEVER updated by this adapter;
-the CZ-04B coordinator commits those after verifying live DNS.
-"""
+"""Cloudflare exact-record read/compare/write adapter for manual route changes."""
 from __future__ import annotations
 import ipaddress
 import json

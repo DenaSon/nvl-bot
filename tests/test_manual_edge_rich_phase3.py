@@ -5,7 +5,7 @@ from unittest.mock import patch
 from manual_edge_rich import (
     ManualRichDelivery, ManualRichHold, render_manual_card,
 )
-from cloudzy_rich_transport import RichBotAPI, RichDeliveryHold
+from telegram_rich_transport import RichBotAPI, RichDeliveryHold
 
 
 class RichRenderTests(unittest.TestCase):

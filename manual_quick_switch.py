@@ -918,18 +918,16 @@ class ManualQuickSwitch:
         return job
 
 
-async def check_manual_relay_via_cz04b(cz04b, plan):
-    """Adapter for production probes: zero Cloudzy provider API calls.
-
-    Reuses legacy pinned SSH/WG/customer probe and verified NAT rules.
+async def check_manual_relay(plan, *, probe, nat):
+    """Provider-independent pinned SSH/WG/customer probe and NAT checks.
     Note: direct customer ISP E2E is an additional operator witness.
     """
     if plan["identity"]["provider"] != "manual":
         raise QuickSwitchHold("NOT_MANUAL_EDGE")
-    if await cz04b.probe(
+    if await probe(
             plan["target"], plan["service_port"],plan["admin_port"]) is not True:
         raise QuickSwitchHold("MANUAL_CUSTOMER_ADMIN_WG_NOT_READY")
-    if await cz04b.nat(
+    if await nat(
             plan["target"],plan["admin_port"],plan["service_port"],
             plan["tls_port"],plan["identity"]["pinned_key"]) is not True:
         raise QuickSwitchHold("PINNED_MANUAL_NAT_NOT_READY")

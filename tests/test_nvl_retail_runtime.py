@@ -1,0 +1,134 @@
+import sqlite3
+import tempfile
+import unittest
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock
+
+import nvl_retail_bot as bot
+import nvl_retail_store as store
+import nvl_retail_receipts as receipts
+import nvl_retail_runtime as runtime
+import nvl_retail_fulfillment as orders
+import nvl_retail_master_adapter as master
+import nvl_retail_ssh_fulfillment as ssh
+import nvl_shared_account_fence as fence
+
+
+class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        directory=tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.rp=str(Path(directory.name)/"retail.db")
+        self.mp=str(Path(directory.name)/"master.db")
+        with sqlite3.connect(self.rp) as conn:
+            store.initialize(conn)
+        with sqlite3.connect(self.mp) as conn:
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("""CREATE TABLE ssh_accounts (
+                username TEXT PRIMARY KEY,password TEXT,expire_date TEXT,creation_date TEXT,
+                users_limit INTEGER,status TEXT,agent_id INTEGER DEFAULT 0,conn_mode TEXT,
+                service_type TEXT,data_limit REAL,sub_url TEXT,host TEXT,hold_active INTEGER,
+                hold_deadline TEXT,hold_duration_days INTEGER)""")
+            for table in ("settings","host_pool","failover_operations"):
+                conn.execute(f"CREATE TABLE {table}(id INTEGER)")
+            conn.execute("BEGIN IMMEDIATE")
+            master.install_schema(conn)
+            ssh.install_schema(conn)
+            fence.install_schema(conn)
+        self.sw=Mock()
+        self.vw=Mock()
+        self.sw.process=AsyncMock()
+        self.vw.process=AsyncMock()
+        self.sw.deliver=AsyncMock()
+        self.vw.deliver=AsyncMock()
+        self.send=AsyncMock(return_value=True)
+        self.port=object()
+        self.runner=runtime.Runtime(retail_path=self.rp,master_connection=self.master_connection,
+            customer_id=123,ssh_worker=self.sw,v2ray_worker=self.vw,port=self.port,
+            send_ssh=self.send,send_v2ray=self.send)
+
+    @contextmanager
+    def master_connection(self):
+        db=sqlite3.connect(self.mp)
+        try:
+            db.execute("PRAGMA foreign_keys=ON")
+            yield db
+        finally:
+            db.close()
+
+    def order(self,kind="ssh",uid=123,state="WAITING",paid=True):
+        pid=bot.db_call(self.rp,store.publish_product,title="test",service_type=kind,
+            duration_days=30,users_limit=1,price_toman=125000)
+        oid=str(uuid.uuid4())
+        bot.db_call(self.rp,store.create_order,telegram_user_id=uid,product_id=pid,
+            order_id=oid,checkout_mode="LIVE",payment_method="RECEIPT")
+        if paid:
+            rid=bot.db_call(self.rp,receipts.submit,telegram_user_id=uid,order_id=oid,
+                file_unique_id=oid,photo=b"\xff\xd8"+oid.encode()+b"\xff\xd9")
+            bot.db_call(self.rp,receipts.review,receipt_id=rid,reviewer_id=7,approve=True)
+        with sqlite3.connect(self.rp) as conn:
+            conn.execute("UPDATE orders SET fulfillment_state=? WHERE id=?",(state,oid))
+        return oid
+
+    def test_preflight_valid_and_missing_paths(self):
+        runtime.preflight(self.rp,self.mp)
+        with self.assertRaises((ValueError,RuntimeError,sqlite3.Error)):
+            runtime.preflight(self.rp,self.rp)
+        absent=self.mp+".missing"
+        with self.assertRaises(sqlite3.Error):
+            runtime.preflight(self.rp,absent)
+        self.assertFalse(Path(absent).exists())
+
+    def test_preflight_refuses_unmigrated_core(self):
+        with sqlite3.connect(self.mp) as conn:
+            conn.execute("DROP TABLE retail_ssh_ownership")
+        with self.assertRaises(RuntimeError):
+            runtime.preflight(self.rp,self.mp)
+        with sqlite3.connect(self.mp) as conn:
+            self.assertIsNone(conn.execute("SELECT name FROM sqlite_master WHERE name='retail_ssh_ownership'").fetchone())
+
+    def test_config_default_off_and_distinct_token(self):
+        self.assertIsNone(runtime.config({},"legacy"))
+        env={"NVL_RETAIL_STAGE_ENABLED":"1","NVL_RETAIL_TOKEN":"legacy"}
+        with self.assertRaises(ValueError):
+            runtime.config(env,"legacy")
+        env.update(NVL_RETAIL_TOKEN="retail",NVL_RETAIL_STAGE_CUSTOMER_ID="123",
+            NVL_RETAIL_INBOUND_TAGS='["a"]',NVL_RETAIL_BACKEND_ID="mb:stage",
+            NVL_RETAIL_SUBSCRIPTION_BASE="https://sub.example.test",NVL_RETAIL_DB=self.rp)
+        self.assertEqual(runtime.config(env,"legacy")["customer_id"],123)
+        env["NVL_RETAIL_INBOUND_TAGS"]="[]"
+        with self.assertRaises(ValueError):
+            runtime.config(env,"legacy")
+
+    async def test_dispatch_only_paid_selected_customer(self):
+        s=self.order()
+        v=self.order(kind="v2ray")
+        self.order(uid=456)
+        self.order(paid=False)
+        self.order(state="HOLD")
+        await self.runner.tick()
+        self.sw.process.assert_awaited_once()
+        self.vw.process.assert_awaited_once()
+        self.assertEqual(self.sw.process.await_args.args[2],s)
+        self.assertEqual(self.vw.process.await_args.args[2:],(v,self.port))
+
+    async def test_running_recovery_and_ready_delivery_not_repurchase(self):
+        running=self.order(state="RUNNING")
+        ready=self.order(kind="v2ray",state="READY")
+        self.order(state="READY",uid=456)
+        await self.runner.tick()
+        self.sw.recover_completed.assert_called_once()
+        self.assertEqual(self.sw.recover_completed.call_args.args[2],running)
+        self.sw.process.assert_not_awaited()
+        self.vw.process.assert_not_awaited()
+        self.vw.deliver.assert_awaited_once()
+        self.assertEqual(self.vw.deliver.await_args.args[2:],(ready,self.send))
+
+    async def test_one_failed_order_does_not_stop_cycle(self):
+        self.order()
+        v=self.order(kind="v2ray")
+        self.sw.process.side_effect=RuntimeError("test")
+        await self.runner.tick()
+        self.assertEqual(self.vw.process.await_args.args[2],v)

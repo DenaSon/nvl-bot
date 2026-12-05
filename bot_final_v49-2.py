@@ -32562,6 +32562,18 @@ async def cmd_daily_business_report(update: Update, context: ContextTypes.DEFAUL
     )
 
 async def _post_init(app):
+    # Explicit staging only: never enable general Retail provisioning here.
+    if os.environ.get("NVL_RETAIL_STAGE_ENABLED") == "1":
+        try:
+            from nvl_retail_runtime import start_stage
+            await start_stage(app, env=os.environ, legacy_token=TOKEN,
+                master_path=DB_PATH, master_connection=db_conn, setting=_db_get_setting,
+                guard=_db_assert_account_write_allowed, route=_default_customer_relay_checked,
+                schedule=lambda days, created: calculate_hidden_hold_schedule(
+                    days, created_at=created, linux_safety_margin_days=HOLD_EXPIRY_SAFETY_MARGIN_DAYS),
+                run_cmd=run_cmd, sync_limit=_sync_user_limit_file, invoice=_build_invoice_text)
+        except Exception as exc:
+            log.error("RETAIL_STAGE_UNAVAILABLE (%s)", type(exc).__name__)
     if app.bot_data.get("retail_admin_path"):
         try:
             from nvl_retail_notifications import start, admin_tick
@@ -32619,6 +32631,12 @@ async def _post_init(app):
     app.bot_data['weekly_accounting_task'] = asyncio.create_task(_weekly_accounting_report_loop(app))
 
 async def _cd_post_stop(app):
+    if app.bot_data.get("retail_stage_task"):
+        try:
+            from nvl_retail_runtime import stop_stage
+            await stop_stage(app)
+        except Exception:
+            log.warning("RETAIL_STAGE_STOP_FAILED")
     if app.bot_data.get("retail_notice_task"):
         try:
             from nvl_retail_notifications import stop

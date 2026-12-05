@@ -20,6 +20,7 @@ import nvl_retail_core_contract as core
 import nvl_retail_store as store
 import nvl_retail_receipts as receipts
 import nvl_retail_redelivery as redelivery
+import nvl_retail_guides as guides
 
 _NAMESPACE = uuid.UUID("61ccda5a-9b07-4c5d-82b5-95694f85da5b")
 _TYPES = {"ssh": "SSH", "v2ray": "V2Ray نامحدود", "v2ray_vol": "V2Ray حجمی"}
@@ -182,12 +183,14 @@ class RetailUI:
             if data == "retail:home":
                 await q.edit_message_text("فروشگاه NVL", reply_markup=menu())
                 return
-            if data == "retail:help":
-                await q.edit_message_text(
-                    "پلن موردنظر را انتخاب کنید. پس از پرداخت، تصویر رسید را ارسال کنید.\n"
-                    "وضعیت خرید از بخش سفارش‌های من قابل پیگیری است." if self.receipt_checkout else
-                    "پلن‌ها را مشاهده کنید. پرداخت فعلاً در دسترس نیست.",
-                    reply_markup=InlineKeyboardMarkup([[home_button()]]))
+            if data in ("retail:help","retail:help:ssh","retail:help:v2ray"):
+                kind=data.split(":")[-1] if data!="retail:help" else None
+                await q.edit_message_text("آموزش اتصال\n\nبرنامه موردنظر را انتخاب کنید.",
+                    reply_markup=guides.menu(kind))
+                return
+            if data.startswith("retail:guide:"):
+                message,keyboard=guides.detail(data.removeprefix("retail:guide:"))
+                await q.edit_message_text(message,parse_mode="HTML",reply_markup=keyboard)
                 return
             if data == "retail:catalog" or data.startswith("retail:catalog:"):
                 page=page_number(data.split(":")[-1]) if data!="retail:catalog" else 0
@@ -237,6 +240,9 @@ class RetailUI:
                     if self.receipt_checkout and order["checkout_mode"]=="LIVE" and order["payment_method"]=="RECEIPT":
                         buttons.append([InlineKeyboardButton("ارسال رسید",callback_data=f"retail:receipt:{oid}")])
                     buttons.append([InlineKeyboardButton("لغو سفارش",callback_data=f"retail:cancel:{oid}")])
+                if order["fulfillment_state"]=="DELIVERED":
+                    kind="ssh" if order["service_type"]=="ssh" else "v2ray"
+                    buttons.append([InlineKeyboardButton("آموزش اتصال",callback_data=f"retail:help:{kind}")])
                 buttons.append([InlineKeyboardButton("سفارش‌های من",callback_data="retail:orders")])
                 buttons.append([home_button()])
                 await q.edit_message_text(plan_text(order)+"\nوضعیت: "+order_status(order)+notice,

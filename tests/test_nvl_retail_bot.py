@@ -201,6 +201,56 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         with sqlite3.connect(self.path) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM retail_redelivery").fetchone()[0],1)
 
+    async def test_connection_guides_menu_and_download_links(self):
+        update=self.update("retail:help")
+        await self.ui.callback(update,None)
+        call=update.callback_query.edit_message_text.call_args
+        callbacks=[b.callback_data for row in call.kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertEqual(callbacks,["retail:guide:npv","retail:guide:v2box",
+            "retail:guide:ng","retail:guide:n","retail:home"])
+        for key in ("npv","v2box","ng","n"):
+            update=self.update(f"retail:guide:{key}")
+            await self.ui.callback(update,None)
+            call=update.callback_query.edit_message_text.call_args
+            self.assertEqual(call.kwargs["parse_mode"],"HTML")
+            self.assertLess(len(call.args[0]),1000)
+            urls=[b.url for row in call.kwargs["reply_markup"].inline_keyboard for b in row if b.url]
+            self.assertTrue(urls)
+            self.assertTrue(all(url.startswith("https://") for url in urls))
+            self.assertNotIn("ستاره",call.args[0])
+            self.assertEqual(self.orders(),[])
+
+    async def test_connection_guides_filtered_by_service(self):
+        for kind,expected in (("ssh",["retail:guide:npv"]),
+                              ("v2ray",["retail:guide:v2box","retail:guide:ng","retail:guide:n"])):
+            update=self.update("retail:help:"+kind)
+            await self.ui.callback(update,None)
+            call=update.callback_query.edit_message_text.call_args
+            callbacks=[b.callback_data for row in call.kwargs["reply_markup"].inline_keyboard for b in row]
+            self.assertEqual([x for x in callbacks if x.startswith("retail:guide:")],expected)
+
+    async def test_guide_invalid_key_and_private_chat(self):
+        update=self.update("retail:guide:unknown")
+        await self.ui.callback(update,None)
+        self.assertIn("درخواست معتبر نیست",update.callback_query.edit_message_text.call_args.args[0])
+        update=self.update("retail:guide:npv",chat_type="group")
+        await self.ui.callback(update,None)
+        update.callback_query.edit_message_text.assert_not_awaited()
+
+    async def test_delivered_subscription_has_relevant_guide(self):
+        import uuid
+        oid=str(uuid.uuid4())
+        bot.db_call(self.path,store.create_order,telegram_user_id=123,product_id=self.pid,
+            order_id=oid,checkout_mode="LIVE",payment_method="RECEIPT")
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("UPDATE orders SET payment_state='PAID',fulfillment_state='DELIVERED',service_ref=? WHERE id=?",
+                         ("retail:"+oid,oid))
+        update=self.update(f"retail:order:{oid}")
+        await self.ui.callback(update,None)
+        keyboard=update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+        callbacks=[b.callback_data for row in keyboard.inline_keyboard for b in row]
+        self.assertIn("retail:help:v2ray",callbacks)
+
     def test_refuses_missing_and_legacy_databases(self):
         with self.assertRaises(sqlite3.OperationalError):
             with bot.connect(self.path + ".missing"):

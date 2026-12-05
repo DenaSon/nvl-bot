@@ -214,7 +214,7 @@ class RetailUI:
         context.user_data["receipt_order"] = oid
         await q.edit_message_text(
             f"{plan_text(order)}\n\nشماره کارت: {card[0]}\nبه نام: {card[1]}\n"
-            ("رسید قبلی رد شده است. در صورت پرداخت مجدد خودداری کنید و ابتدا وضعیت واریز را بررسی کنید.\n"
+            + ("رسید قبلی رد شده است. از پرداخت مجدد خودداری کنید و ابتدا وضعیت واریز را بررسی کنید.\n"
              if order["receipt_state"]=="REJECTED" else "")
             + "پس از پرداخت، تصویر رسید را برای همین سفارش ارسال کنید.",
             reply_markup=InlineKeyboardMarkup([[home_button()]]))

@@ -15,6 +15,7 @@ from telegram.ext import CallbackQueryHandler, CommandHandler
 import nvl_retail_bot as retail
 import nvl_retail_store as store
 import nvl_retail_receipts as receipts
+import nvl_retail_changes as changes
 import nvl_retail_core_contract as core
 from nvl_superadmin_access import is_private_superadmin
 
@@ -30,6 +31,12 @@ _HELP = (
     "اعتبار صفر فقط برای پلن حجمی مجاز است.\n\n"
     "تغییر قیمت: /retail price شناسه قیمت\n"
     "توقف فروش: /retail retire شناسه\n\n"
+    "تعرفه تمدید (روز، تومان):\n"
+    "/retail renew ssh 30 100000\n"
+    "/retail renew v2ray 30 100000\n"
+    "تعرفه افزایش حجم (گیگابایت، تومان):\n"
+    "/retail volume 20 100000\n"
+    "توقف تعرفه: /retail retire_change شناسه\n\n"
     "تنظیم کارت: /retail card شماره‌کارت نام‌صاحب‌کارت\n\n"
     "اعداد بالا صرفاً نمونه‌اند. قیمت برحسب تومان است."
 )
@@ -75,6 +82,10 @@ def report(conn):
                 "SELECT o.fulfillment_state,COUNT(*),SUM(o.price_toman) "+eligible+" GROUP BY o.fulfillment_state"):
             states[phase]=count
             states[phase+"_TOMAN"]=amount
+        for action,count,amount in conn.execute(
+                "SELECT o.action,COUNT(*),SUM(o.price_toman) "+eligible+" GROUP BY o.action"):
+            states["ACTION_"+action.upper()]=count
+            states["ACTION_"+action.upper()+"_TOMAN"]=amount
         states["PREVIEW"]=conn.execute("SELECT COUNT(*) FROM orders WHERE checkout_mode='PREVIEW'").fetchone()[0]
         conn.commit()
         return customers,states
@@ -111,6 +122,16 @@ def parse_action(args):
             raise ValueError("invalid service type")
         return "add", store.publish_product, dict(title=title, service_type=kind,
             duration_days=duration, quota_bytes=quota, users_limit=users, price_toman=price)
+    if len(args)==4 and args[0]=="renew":
+        quantity,price=map(int,args[2:])
+        return "change_add",changes.publish_option,dict(service_type=args[1],action="renew",
+            quantity=quantity,price_toman=price)
+    if len(args)==3 and args[0]=="volume":
+        quantity,price=map(int,args[1:])
+        return "change_add",changes.publish_option,dict(service_type="v2ray_vol",action="add_volume",
+            quantity=quantity,price_toman=price)
+    if len(args)==2 and args[0]=="retire_change":
+        return "change_retire",changes.retire_option,dict(option_id=int(args[1]))
     if len(args) == 3 and args[0] == "price":
         pid, price = map(int, args[1:])
         core._integer(pid, "product_id")
@@ -156,6 +177,10 @@ class RetailAdmin:
                 result = "اطلاعات کارت فروشگاه ثبت شد."
             elif action == "retire":
                 result = "فروش پلن متوقف شد." if value else "پلن فعال یافت نشد."
+            elif action=="change_add":
+                result=f"تعرفه با شناسه {value} ثبت شد."
+            elif action=="change_retire":
+                result="تعرفه غیرفعال شد." if value else "تعرفه فعال یافت نشد."
             else:
                 result = f"پلن با شناسه {value} ثبت شد."
             log.info("RETAIL_ADMIN actor=%s action=%s product_id=%s result=%s",
@@ -184,6 +209,8 @@ class RetailAdmin:
                 await q.edit_message_text(
                     f"گزارش مستقل فروشگاه | از ابتدا\n\n"
                     f"مبلغ ناخالص تأییدشده: {states.get('TOTAL_TOMAN',0):,} تومان\n"
+                    f"تمدید: {states.get('ACTION_RENEW_TOMAN',0):,} تومان\n"
+                    f"افزایش حجم: {states.get('ACTION_ADD_VOLUME_TOMAN',0):,} تومان\n"
                     f"مشتریان دارای سفارش: {customers}\n"
                     f"پرداخت تأییدشده: {states.get('PAID',0)}\n"
                     f"تحویل‌شده: {states.get('DELIVERED',0)}\n"

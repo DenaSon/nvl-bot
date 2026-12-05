@@ -184,3 +184,81 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.execute(),"VERIFIED_PENDING_FINALIZE")
         self.assertEqual(self.port.payload["data_limit"],200)
         self.assertEqual(self.port.payload["used_traffic"],50)
+
+
+    def persist(self, conn, req, backend, username, service_ref, payload):
+        conn.execute("""CREATE TABLE IF NOT EXISTS fixture_services (
+                     service_ref TEXT PRIMARY KEY, customer_id INTEGER, username TEXT, expire INTEGER)""")
+        conn.execute("""INSERT INTO fixture_services VALUES (?,?,?,?)
+                        ON CONFLICT(service_ref) DO UPDATE SET expire=excluded.expire""",
+                     (service_ref, req.customer_id, username, payload.get("expire",0)))
+        return True
+
+    async def finalize(self, req=None, persist=None):
+        req=req or self.req
+        return await ex.finalize_verified(self.db,req.operation_id,req.customer_id,
+                                          self.port,persist or self.persist)
+
+    async def test_finalize_atomic_history_and_next_operation(self):
+        self.prepare()
+        self.assertEqual(await self.execute(),"VERIFIED_PENDING_FINALIZE")
+        result=await self.finalize()
+        self.assertEqual((result.state,result.service_ref),("SUCCEEDED","core:fixture"))
+        self.assertEqual(ex.state(self.db,self.req.operation_id,7),"FINALIZED")
+        self.assertEqual(await self.finalize(),result)
+        self.assertEqual(self.port.calls,["read","create","read","read"])
+        self.assertEqual(await self.execute(),"FINALIZED")
+        expiry=self.port.payload["expire"]
+        new=request(action="renew",duration_days=None,users_limit=None,
+                    service_ref="core:fixture",value_kind="expiry_epoch",
+                    expected_value=expiry,target_value=expiry+86400)
+        self.prepare(new,anchor_epoch=None,inbound_tags=None)
+        self.assertEqual(await self.execute(new),"VERIFIED_PENDING_FINALIZE")
+        self.assertEqual((await self.finalize(new)).state,"SUCCEEDED")
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM retail_marzban_execution").fetchone()[0],2)
+        self.assertEqual(self.db.execute("SELECT expire FROM fixture_services").fetchone()[0],expiry+86400)
+
+    async def test_finalize_denied_rolls_back_metadata_and_keeps_lock(self):
+        self.prepare()
+        await self.execute()
+        def denied(*args):
+            self.persist(*args)
+            return False
+        with self.assertRaises(ex.AdmissionDenied):
+            await self.finalize(persist=denied)
+        self.assertEqual(ex.state(self.db,self.req.operation_id,7),"VERIFIED_PENDING_FINALIZE")
+        self.assertEqual(core.get_operation(self.db,self.req.operation_id,7).state,"RUNNING")
+        self.assertIsNone(self.db.execute(
+            "SELECT name FROM sqlite_master WHERE name='fixture_services'").fetchone())
+        with self.assertRaises(core.OperationConflict):
+            self.prepare(request(),service_ref="core:other")
+
+    async def test_finalize_fresh_mismatch_quarantines(self):
+        self.prepare()
+        await self.execute()
+        self.port.payload["status"]="disabled"
+        result=await self.finalize()
+        self.assertEqual(result.state,"HOLD_RECONCILE")
+        self.assertEqual(ex.state(self.db,self.req.operation_id,7),"HOLD_RECONCILE")
+        self.assertEqual(self.port.calls,["read","create","read","read"])
+        with self.assertRaises(core.OperationConflict):
+            await self.finalize()
+
+    async def test_finalize_wrong_owner_backend_and_unverified(self):
+        self.prepare()
+        self.assertIsNone(await ex.finalize_verified(self.db,self.req.operation_id,8,self.port,self.persist))
+        with self.assertRaises(core.OperationConflict):
+            await self.finalize()
+        self.assertEqual(self.port.calls,[])
+        await self.execute()
+        self.port.backend_id="mb:wrong"
+        with self.assertRaises(ex.AdmissionDenied):
+            await self.finalize()
+        self.assertEqual(ex.state(self.db,self.req.operation_id,7),"VERIFIED_PENDING_FINALIZE")
+
+    def test_old_schema_fails_without_implicit_migration(self):
+        with sqlite3.connect(":memory:") as old:
+            old.execute("CREATE TABLE retail_marzban_execution (operation_id TEXT PRIMARY KEY)")
+            with self.assertRaises(RuntimeError):
+                ex.install_schema(old)
+            self.assertEqual(old.execute("PRAGMA table_info(retail_marzban_execution)").fetchone()[1],"operation_id")

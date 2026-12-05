@@ -49,6 +49,11 @@ class Observation:
 
 def install_schema(conn: sqlite3.Connection):
     """Explicit installation only; no runtime migration or implicit commit."""
+    old = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='retail_marzban_execution'"
+    ).fetchone()
+    if old is not None and "'FINALIZED'" not in old[0]:
+        raise RuntimeError("legacy development schema needs explicit migration")
     core.install_schema(conn)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS retail_marzban_execution (
@@ -59,15 +64,21 @@ def install_schema(conn: sqlite3.Connection):
             service_ref TEXT NOT NULL,
             intent_json TEXT NOT NULL,
             state TEXT NOT NULL CHECK(state IN
-                ('PREPARED','DISPATCHED','VERIFIED_PENDING_FINALIZE','HOLD_RECONCILE')),
+                ('PREPARED','DISPATCHED','VERIFIED_PENDING_FINALIZE','HOLD_RECONCILE','FINALIZED')),
             reason_code TEXT,
-            UNIQUE(backend_id, username),
-            UNIQUE(service_ref),
             FOREIGN KEY(operation_id) REFERENCES retail_core_operations(operation_id)
         )
     """)
-    # Reservations deliberately remain locked after verification or HOLD.
-    # A future atomic finalizer/reconciler must transfer/release them.
+    # Preserve the immutable history while allowing a later admitted renewal
+    # only after the previous operation was atomically finalized.
+    conn.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS retail_marzban_backend_lock
+        ON retail_marzban_execution(backend_id,username) WHERE state <> 'FINALIZED'
+    """)
+    conn.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS retail_marzban_service_lock
+        ON retail_marzban_execution(service_ref) WHERE state <> 'FINALIZED'
+    """)
 
 
 def _tx(conn):
@@ -238,3 +249,86 @@ async def execute(conn, operation_id, customer_id, port):
     if reason is not None:
         return _record(conn, operation_id, customer_id, "HOLD_RECONCILE", reason)
     return _record(conn, operation_id, customer_id, "VERIFIED_PENDING_FINALIZE")
+
+
+def _finalization_binding(conn, operation_id, customer_id):
+    return conn.execute("""
+        SELECT e.state,e.backend_id,e.username,e.service_ref,e.intent_json,o.request_json
+        FROM retail_marzban_execution e JOIN retail_core_operations o
+        ON o.operation_id=e.operation_id AND o.customer_id=e.customer_id
+        WHERE e.operation_id=? AND e.customer_id=?
+    """, (operation_id, customer_id)).fetchone()
+
+
+async def finalize_verified(conn, operation_id, customer_id, port, persist_verified):
+    """Finalize only verified work under the caller's trusted shared fence.
+
+    persist_verified(conn, request, backend_id, username, service_ref, payload)
+    must recheck local ownership/payment/reservation and atomically persist
+    authoritative service metadata on THIS connection; it must not commit,
+    roll back, or perform I/O. No default allow. The actual Master DB adapter
+    is not implemented here. A fresh backend match is necessary, not sufficient.
+    """
+    if conn.in_transaction:
+        raise RuntimeError("finalizer requires an idle connection")
+    if core.get_operation(conn, operation_id, customer_id) is None:
+        return None
+    binding = _finalization_binding(conn, operation_id, customer_id)
+    if binding is None:
+        return None
+    phase, backend_id, username, service_ref, intent_json, request_json = tuple(binding)
+    if backend_id != _identifier(port.backend_id):
+        raise AdmissionDenied("backend mismatch")
+    if phase == "FINALIZED":
+        return core.get_operation(conn, operation_id, customer_id)
+    if phase != "VERIFIED_PENDING_FINALIZE":
+        raise core.OperationConflict("operation is not eligible for finalization")
+    req = core.OperationRequest(**json.loads(request_json))
+    values = json.loads(intent_json)
+    if req.action == "create":
+        values["inbound_tags"] = tuple(values["inbound_tags"])
+        intent = verify.CreateIntent(**values)
+    else:
+        intent = verify.ChangeIntent(**values)
+    try:
+        observation = await port.read(username)
+        verified = (
+            type(observation) is Observation and observation.kind == "PRESENT"
+            and observation.payload.get("status") == "active"
+            and (verify.inspect_create(intent, observation.payload) == "FIELD_MATCH"
+                 if req.action == "create"
+                 else verify.inspect_change(intent, observation.payload) == "TARGET_MATCH")
+        )
+    except Exception:
+        verified = False
+
+    _begin(conn)
+    try:
+        current = _finalization_binding(conn, operation_id, customer_id)
+        if current is None or tuple(current) != tuple(binding):
+            if current is not None and current[0] == "FINALIZED" and tuple(current)[1:] == tuple(binding)[1:]:
+                result = core.get_operation(conn, operation_id, customer_id)
+                conn.commit()
+                return result
+            raise core.OperationConflict("finalization binding changed")
+        if not verified:
+            result = core.mark_uncertain(conn, operation_id, customer_id, "VERIFY_FAILED")
+            changed = conn.execute("""
+                UPDATE retail_marzban_execution SET state='HOLD_RECONCILE',reason_code='VERIFY_FAILED'
+                WHERE operation_id=? AND customer_id=? AND state='VERIFIED_PENDING_FINALIZE'
+            """, (operation_id, customer_id)).rowcount
+        else:
+            if persist_verified(conn, req, backend_id, username, service_ref, observation.payload) is not True:
+                raise AdmissionDenied("finalization not admitted")
+            result = core.mark_succeeded(conn, operation_id, customer_id, service_ref)
+            changed = conn.execute("""
+                UPDATE retail_marzban_execution SET state='FINALIZED',reason_code=NULL
+                WHERE operation_id=? AND customer_id=? AND state='VERIFIED_PENDING_FINALIZE'
+            """, (operation_id, customer_id)).rowcount
+        if changed != 1:
+            raise core.OperationConflict("finalization transition conflict")
+        conn.commit()
+        return result
+    except BaseException:
+        conn.rollback()
+        raise

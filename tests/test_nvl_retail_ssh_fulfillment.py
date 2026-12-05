@@ -164,3 +164,38 @@ class SSHFulfillmentTests(unittest.IsolatedAsyncioTestCase):
         results=await asyncio.gather(self.process(row),self.process(row))
         self.assertEqual(set(results),{"READY","NOT_CLAIMED"})
         self.assertEqual(self.calls.count("useradd"),1)
+
+
+class StartupCleanupTests(unittest.TestCase):
+    def test_legacy_startup_cleans_only_unowned_reservations(self):
+        # Exercise the actual small startup block without importing/running
+        # the Legacy bot (which requires its production environment).
+        from pathlib import Path
+        import textwrap
+        source=(Path(__file__).resolve().parents[1]/"bot_final_v49-2.py").read_text(encoding="utf-8")
+        start=source.index('        reservation_cleanup = "DELETE FROM ssh_accounts')
+        end=source.index("        if n_cleaned:",start)
+        block=textwrap.dedent(source[start:end])
+        for tables in ((),("retail_master_ownership",),("retail_ssh_ownership",),
+                       ("retail_master_ownership","retail_ssh_ownership")):
+            with self.subTest(tables=tables):
+                db=sqlite3.connect(":memory:")
+                try:
+                    db.execute("CREATE TABLE ssh_accounts(username TEXT PRIMARY KEY,status TEXT)")
+                    names=["old","v2","ssh"]
+                    db.executemany("INSERT INTO ssh_accounts VALUES (?,?)",
+                                   [(name,ssh._RESERVED) for name in names])
+                    db.execute("INSERT INTO ssh_accounts VALUES (?,?)",("active",ssh._ACTIVE))
+                    protected=[]
+                    for table,name in (("retail_master_ownership","v2"),("retail_ssh_ownership","ssh")):
+                        if table in tables:
+                            db.execute(f"CREATE TABLE {table}(username TEXT)")
+                            db.execute(f"INSERT INTO {table} VALUES(?)",(name,))
+                            protected.append(name)
+                    scope={"c":db}
+                    exec(compile(block,"<startup-cleanup>","exec"),scope)
+                    self.assertEqual(scope["n_cleaned"],3-len(protected))
+                    self.assertEqual({r[0] for r in db.execute("SELECT username FROM ssh_accounts")},
+                                     {"active",*protected})
+                finally:
+                    db.close()

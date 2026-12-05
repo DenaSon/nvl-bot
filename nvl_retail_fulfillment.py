@@ -147,6 +147,10 @@ class MarzbanFulfillment:
         if row is None or tuple(row[:8])!=(req.canonical_json(),req.fingerprint(),
                 "SUCCEEDED",ref,"FINALIZED",self.reader.backend_id,username,ref):
             return None
+        binding=master._owner(master_db,ref)
+        if binding is None or binding[:6]!=(username,self.reader.backend_id,
+                req.customer_id,req.service_type,req.operation_id,"ACTIVE"):
+            return None
         owner=self.reader.owned_service(master_db,req.customer_id,ref)
         if not owner or owner["status"]!=master._ACTIVE or owner["service_type"]!=req.service_type:
             return None

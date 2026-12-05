@@ -102,6 +102,27 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             runtime.config(env,"legacy")
 
+    async def test_redelivery_only_selected_customer_and_without_provisioning(self):
+        import nvl_retail_redelivery as resend
+        own=self.order(state="DELIVERED")
+        other=self.order(uid=456,state="DELIVERED")
+        with sqlite3.connect(self.rp) as conn:
+            for oid in (own,other):
+                conn.execute("UPDATE orders SET service_ref=? WHERE id=?",("retail:"+oid,oid))
+        for uid,oid in ((123,own),(456,other)):
+            self.assertEqual(bot.db_call(self.rp,resend.request,telegram_user_id=uid,order_id=oid),"QUEUED")
+        self.sw.redeliver=AsyncMock(return_value=True)
+        self.runner.redelivery_enabled=True
+        await self.runner.tick()
+        await self.runner.tick()
+        self.sw.redeliver.assert_awaited_once()
+        self.assertEqual(self.sw.redeliver.await_args.args[2],own)
+        self.sw.process.assert_not_awaited()
+        self.vw.process.assert_not_awaited()
+        with sqlite3.connect(self.rp) as conn:
+            self.assertEqual(dict(conn.execute("SELECT order_id,state FROM retail_redelivery")),
+                             {own:"SENT",other:"PENDING"})
+
     async def test_dispatch_only_paid_selected_customer(self):
         s=self.order()
         v=self.order(kind="v2ray")

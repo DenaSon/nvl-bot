@@ -18,6 +18,7 @@ import nvl_retail_fulfillment as orders
 import nvl_retail_ssh_fulfillment as ssh
 import nvl_retail_marzban_port as marzban
 import nvl_retail_core_contract as core
+import nvl_retail_redelivery as redelivery
 
 log=logging.getLogger(__name__)
 _MASTER_TABLES={"ssh_accounts","settings","host_pool","failover_operations",
@@ -67,7 +68,8 @@ def selected(conn,customer_id,state,service_types):
 
 class Runtime:
     def __init__(self, *, retail_path, master_connection, customer_id,
-                 ssh_worker, v2ray_worker, port, send_ssh, send_v2ray):
+                 ssh_worker, v2ray_worker, port, send_ssh, send_v2ray,
+                 redelivery_enabled=False):
         core._integer(customer_id,"telegram_user_id")
         self.path=retail_path
         self.master_connection=master_connection
@@ -77,6 +79,7 @@ class Runtime:
         self.port=port
         self.send_ssh=send_ssh
         self.send_v2ray=send_v2ray
+        self.redelivery_enabled=redelivery_enabled
         self.lock=asyncio.Lock()
 
     async def tick(self):
@@ -108,6 +111,29 @@ class Runtime:
                         except Exception:
                             # Never log backend credentials, links or invoice text.
                             log.warning("RETAIL_STAGE_ORDER_FAILED order=%s phase=%s",oid,phase)
+            if self.redelivery_enabled:
+                await self.redelivery_tick()
+
+    async def redelivery_tick(self):
+        with retail.connect(self.path) as r:
+            requests=redelivery.pending(r,telegram_user_id=self.customer_id)
+        for item in requests:
+            oid=item["order_id"]
+            try:
+                with retail.connect(self.path) as r:
+                    token=redelivery.claim(r,telegram_user_id=self.customer_id,order_id=oid)
+                    if token is None:
+                        continue
+                    sent=False
+                    try:
+                        with self.master_connection() as m:
+                            worker,sender=(self.ssh,self.send_ssh) if item["service_type"]=="ssh" else (self.v2ray,self.send_v2ray)
+                            sent=await worker.redeliver(r,m,oid,sender)
+                    except Exception:
+                        log.warning("RETAIL_REDELIVERY_FAILED")
+                    redelivery.finish(r,order_id=oid,token=token,sent=sent)
+            except Exception:
+                log.warning("RETAIL_REDELIVERY_QUEUE_FAILED")
 
 
 async def loop(runtime):
@@ -195,7 +221,8 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
 
         runtime=Runtime(retail_path=cfg["retail_path"],master_connection=master_connection,
             customer_id=cfg["customer_id"],ssh_worker=sw,v2ray_worker=vw,port=port,
-            send_ssh=send_ssh,send_v2ray=send_v2ray)
+            send_ssh=send_ssh,send_v2ray=send_v2ray,
+            redelivery_enabled=env.get("NVL_RETAIL_STAGE_REDELIVERY")=="1")
         async def run():
             try:
                 await loop(runtime)

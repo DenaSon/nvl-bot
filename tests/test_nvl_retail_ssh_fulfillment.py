@@ -97,6 +97,20 @@ class SSHFulfillmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent,[(123,"SSH invoice "+acct[0])])
         self.assertEqual(self.state(row),"DELIVERED")
 
+    async def test_redelivery_never_creates_linux_user_again(self):
+        row=self.order()
+        self.assertEqual(await self.process(row),"READY")
+        self.assertFalse(await self.worker.redeliver(self.retail,self.master,row["id"],self.send))
+        self.assertTrue(await self.worker.deliver(self.retail,self.master,row["id"],self.send))
+        self.assertTrue(await self.worker.redeliver(self.retail,self.master,row["id"],self.send))
+        self.assertEqual(len(self.sent),2)
+        self.assertEqual(self.calls.count("useradd"),1)
+        self.assertEqual(self.state(row),"DELIVERED")
+        self.master.execute("UPDATE ssh_accounts SET status='disabled'")
+        self.master.commit()
+        self.assertFalse(await self.worker.redeliver(self.retail,self.master,row["id"],self.send))
+        self.assertEqual(len(self.sent),2)
+
     async def test_unpaid_preview_and_v2ray_ignored(self):
         for row in (self.order(approved=False),self.order(approved=False,mode="PREVIEW"),
                     self.order(kind="v2ray")):

@@ -11,7 +11,7 @@ import uuid
 import nvl_retail_core_contract as core
 
 APP_ID = 0x4E564C52  # NVLR
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def _upgrade_v1(conn):
@@ -33,6 +33,27 @@ def _upgrade_v1(conn):
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )""")
     conn.execute("CREATE UNIQUE INDEX retail_paid_order ON payments(order_id) WHERE disposition='ACCEPTED'")
+    conn.execute("PRAGMA user_version=2")
+
+
+def _upgrade_v2(conn):
+    conn.execute("ALTER TABLE products ADD COLUMN price_toman INTEGER CHECK(price_toman>0)")
+    conn.execute("ALTER TABLE products ADD COLUMN stars_configured INTEGER NOT NULL DEFAULT 1 CHECK(stars_configured IN (0,1))")
+    conn.execute("ALTER TABLE orders ADD COLUMN price_toman INTEGER CHECK(price_toman>0)")
+    conn.execute("ALTER TABLE orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'STARS' CHECK(payment_method IN ('STARS','RECEIPT'))")
+    conn.execute("""CREATE TABLE receipt_settings (
+        id INTEGER PRIMARY KEY CHECK(id=1), card_number TEXT NOT NULL,
+        card_holder TEXT NOT NULL
+    )""")
+    conn.execute("""CREATE TABLE bank_receipts (
+        id INTEGER PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(id),
+        file_unique_id TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL UNIQUE,
+        photo BLOB NOT NULL CHECK(length(photo) BETWEEN 1 AND 2097152),
+        state TEXT NOT NULL DEFAULT 'PENDING' CHECK(state IN ('PENDING','APPROVED','REJECTED')),
+        reviewer_id INTEGER, reason TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        reviewed_at TEXT
+    )""")
+    conn.execute("CREATE UNIQUE INDEX receipt_open_order ON bank_receipts(order_id) WHERE state IN ('PENDING','APPROVED')")
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -48,11 +69,16 @@ def initialize(conn):
         tables = {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
         expected = {"customers", "products", "orders"}
-        if app_id == APP_ID and version == SCHEMA_VERSION and tables == expected | {"payments"}:
+        if app_id == APP_ID and version == SCHEMA_VERSION and tables == expected | {"payments","receipt_settings","bank_receipts"}:
             conn.commit()
             return
         if app_id == APP_ID and version == 1 and tables == expected:
             _upgrade_v1(conn)
+            _upgrade_v2(conn)
+            conn.commit()
+            return
+        if app_id == APP_ID and version == 2 and tables == expected | {"payments"}:
+            _upgrade_v2(conn)
             conn.commit()
             return
         if app_id != 0 or version != 0 or tables:
@@ -93,6 +119,7 @@ def initialize(conn):
         conn.execute("CREATE INDEX orders_customer ON orders(customer_id, created_at)")
         conn.execute(f"PRAGMA application_id={APP_ID}")
         _upgrade_v1(conn)
+        _upgrade_v2(conn)
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -126,13 +153,22 @@ def _rows(conn, query, params=()):
     return [dict(zip(names, row)) for row in cur.fetchall()]
 
 
-def publish_product(conn, *, title, service_type, duration_days, price_stars,
-                    quota_bytes=None, users_limit=None, replaces_id=None):
+def publish_product(conn, *, title, service_type, duration_days, price_stars=None,
+                    price_toman=None, quota_bytes=None, users_limit=None, replaces_id=None):
     """Trusted admin use only. Price is explicit; no Legacy price import."""
     if (type(title) is not str or not title.strip() or len(title) > 80
             or any(ord(c) < 32 or ord(c) == 127 for c in title)):
         raise ValueError("invalid title")
-    core._integer(price_stars, "price_stars")
+    if price_stars is not None:
+        core._integer(price_stars, "price_stars")
+    if price_toman is not None:
+        core._integer(price_toman, "price_toman")
+    if price_stars is None and price_toman is None:
+        raise ValueError("explicit price required")
+    # Keep the existing NOT NULL Stars column compatible; a placeholder
+    # is never eligible for Stars checkout when stars_configured=0.
+    stars_configured = int(price_stars is not None)
+    price_stars = price_stars if stars_configured else 1
     # Reuse the existing contract instead of duplicating product validation.
     core.OperationRequest(operation_id=str(uuid.uuid4()), order_id=str(uuid.uuid4()),
         customer_id=1, product_version_id=1, service_type=service_type, action="create",
@@ -144,9 +180,9 @@ def publish_product(conn, *, title, service_type, duration_days, price_stars,
                             (replaces_id,)).rowcount != 1:
                 raise ValueError("active version not found")
         cur = conn.execute("""INSERT INTO products
-            (title,service_type,duration_days,quota_bytes,users_limit,price_stars,active,replaces_id)
-            VALUES (?,?,?,?,?,?,1,?)""",
-            (title.strip(),service_type,duration_days,quota_bytes,users_limit,price_stars,replaces_id))
+            (title,service_type,duration_days,quota_bytes,users_limit,price_stars,active,replaces_id,price_toman,stars_configured)
+            VALUES (?,?,?,?,?,?,1,?,?,?)""",
+            (title.strip(),service_type,duration_days,quota_bytes,users_limit,price_stars,replaces_id,price_toman,stars_configured))
         return cur.lastrowid
 
 
@@ -160,30 +196,37 @@ def retire_product(conn, product_id):
 def catalog(conn):
     _check(conn)
     return _rows(conn, """SELECT id,title,service_type,duration_days,quota_bytes,
-                          users_limit,price_stars FROM products WHERE active=1 ORDER BY id""")
+                          users_limit,price_stars,price_toman,stars_configured FROM products WHERE active=1 ORDER BY id""")
 
 
-def create_order(conn, *, telegram_user_id, product_id, order_id, checkout_mode='PREVIEW'):
+def create_order(conn, *, telegram_user_id, product_id, order_id, checkout_mode='PREVIEW',
+                 payment_method='STARS'):
     """Use a server-issued UUID. A retry returns the original snapshot."""
     core._integer(telegram_user_id, "telegram_user_id")
     core._integer(product_id, "product_id")
     core._uuid(order_id, "order_id")
     if type(checkout_mode) is not str or checkout_mode not in ("PREVIEW", "LIVE"):
         raise ValueError("invalid checkout mode")
-    # LIVE is for the future trusted checkout handler only.
+    if payment_method not in ("STARS", "RECEIPT"):
+        raise ValueError("invalid payment method")
+    # LIVE is for trusted checkout handlers only.
     with _write(conn):
         existing = _rows(conn, """SELECT o.*,c.telegram_user_id FROM orders o
             JOIN customers c ON c.id=o.customer_id WHERE o.id=?""", (order_id,))
         if existing:
             row = existing[0]
             if (row["telegram_user_id"] != telegram_user_id or row["product_id"] != product_id
-                    or row["checkout_mode"] != checkout_mode):
+                    or row["checkout_mode"] != checkout_mode or row["payment_method"] != payment_method):
                 raise core.OperationConflict("order identity conflict")
             return row
         product = _rows(conn, "SELECT * FROM products WHERE id=? AND active=1", (product_id,))
         if not product:
             raise ValueError("product unavailable")
         p = product[0]
+        if payment_method == "RECEIPT" and p["price_toman"] is None:
+            raise ValueError("receipt price unavailable")
+        if payment_method == "STARS" and not p["stars_configured"]:
+            raise ValueError("Stars price unavailable")
         conn.execute("INSERT INTO customers(telegram_user_id) VALUES (?) ON CONFLICT DO NOTHING",
                      (telegram_user_id,))
         customer_id = conn.execute("SELECT id FROM customers WHERE telegram_user_id=?",
@@ -191,10 +234,10 @@ def create_order(conn, *, telegram_user_id, product_id, order_id, checkout_mode=
         operation_id = str(uuid.uuid4())
         conn.execute("""INSERT INTO orders
             (id,operation_id,customer_id,product_id,title,service_type,duration_days,
-             quota_bytes,users_limit,price_stars,checkout_mode)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+             quota_bytes,users_limit,price_stars,checkout_mode,price_toman,payment_method)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (order_id,operation_id,customer_id,product_id,p["title"],p["service_type"],
-             p["duration_days"],p["quota_bytes"],p["users_limit"],p["price_stars"],checkout_mode))
+             p["duration_days"],p["quota_bytes"],p["users_limit"],p["price_stars"],checkout_mode,p["price_toman"],payment_method))
         return _rows(conn, """SELECT o.*,c.telegram_user_id FROM orders o
             JOIN customers c ON c.id=o.customer_id WHERE o.id=?""", (order_id,))[0]
 
@@ -213,6 +256,8 @@ def cancel_order(conn, telegram_user_id, order_id):
     with _write(conn):
         return conn.execute("""UPDATE orders SET state='CANCELED'
             WHERE id=? AND state='PENDING_PAYMENT' AND payment_state='UNPAID'
-            AND checkout_id IS NULL AND customer_id IN
+            AND checkout_id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM bank_receipts r WHERE r.order_id=orders.id AND r.state IN ('PENDING','APPROVED'))
+            AND customer_id IN
             (SELECT id FROM customers WHERE telegram_user_id=?)""",
             (order_id,telegram_user_id)).rowcount == 1

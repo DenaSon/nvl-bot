@@ -1,8 +1,8 @@
 """Trusted Core-side fulfillment of approved Retail receipt orders.
 
 No daemon or live configuration is installed by this module. The worker
-runs outside the public bot and reuses the fenced Marzban adapter. SSH and
-Stars are deliberately not admitted by this worker yet.
+runs outside the public bot and reuses the fenced Marzban adapter. SSH
+has a separate adapter; Stars is not admitted by either worker yet.
 """
 import base64
 import time
@@ -16,16 +16,25 @@ import nvl_retail_marzban_execution as execution
 
 _ELIGIBLE = """o.checkout_mode='LIVE' AND o.payment_method='RECEIPT'
     AND o.payment_state='PAID' AND o.state='PENDING_PAYMENT'
-    AND o.service_type IN ('v2ray','v2ray_vol')
     AND o.price_toman>0 AND EXISTS (SELECT 1 FROM bank_receipts r
         WHERE r.order_id=o.id AND r.state='APPROVED' AND r.reviewer_id>0)"""
 
 
-def _load(conn, order_id):
+_V2RAY = ("v2ray","v2ray_vol")
+_SSH = ("ssh",)
+
+
+def _type_filter(service_types):
+    if service_types not in (_V2RAY,_SSH):
+        raise ValueError("unsupported fulfillment type")
+    return " AND o.service_type IN ("+",".join("?" for _ in service_types)+")"
+
+
+def _load(conn, order_id, service_types=_V2RAY):
     store._check(conn)
     rows=store._rows(conn, """SELECT o.*,c.telegram_user_id FROM orders o
-        JOIN customers c ON c.id=o.customer_id WHERE o.id=? AND """+_ELIGIBLE,
-        (order_id,))
+        JOIN customers c ON c.id=o.customer_id WHERE o.id=? AND """+_ELIGIBLE+
+        _type_filter(service_types),(order_id,*service_types))
     return rows[0] if rows else None
 
 
@@ -43,16 +52,16 @@ def _identity(req):
     return "rt_"+encoded, "retail:"+req.operation_id
 
 
-def pending(conn):
+def pending(conn, service_types=_V2RAY):
     store._check(conn)
     return [r[0] for r in conn.execute(
-        "SELECT o.id FROM orders o WHERE "+_ELIGIBLE+
-        " AND o.fulfillment_state='WAITING' ORDER BY o.created_at,o.id LIMIT 20")]
+        "SELECT o.id FROM orders o WHERE "+_ELIGIBLE+_type_filter(service_types)+
+        " AND o.fulfillment_state='WAITING' ORDER BY o.created_at,o.id LIMIT 20",service_types)]
 
 
-def _claim(conn, order_id):
+def _claim(conn, order_id, service_types=_V2RAY):
     with store._write(conn):
-        order=_load(conn,order_id)
+        order=_load(conn,order_id,service_types)
         if not order or order["fulfillment_state"]!="WAITING":
             return None
         req=_request(order)
@@ -67,7 +76,7 @@ def _finish(conn, req, state, service_ref=None):
     if state not in ("HOLD","READY") or (state=="READY")!=(service_ref is not None):
         raise ValueError("invalid fulfillment result")
     with store._write(conn):
-        order=_load(conn,req.order_id)
+        order=_load(conn,req.order_id,_SSH if req.service_type=="ssh" else _V2RAY)
         if (not order or _request(order)!=req
                 or order["fulfillment_state"]!="RUNNING"):
             raise core.OperationConflict("fulfillment binding changed")

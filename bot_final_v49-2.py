@@ -1461,14 +1461,13 @@ def init_db():
         # Retail's durable reservations are not orphaned merely because the
         # administrative bot restarted. The optional schema is installed only
         # by a separately approved retail migration.
-        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='retail_master_ownership'").fetchone():
-            n_cleaned = c.execute("""
-                DELETE FROM ssh_accounts WHERE status='⏳ درحال ساخت'
-                AND NOT EXISTS (SELECT 1 FROM retail_master_ownership r
-                                WHERE r.username=ssh_accounts.username)
-            """).rowcount
-        else:
-            n_cleaned = c.execute("DELETE FROM ssh_accounts WHERE status='⏳ درحال ساخت'").rowcount
+        reservation_cleanup = "DELETE FROM ssh_accounts WHERE status='⏳ درحال ساخت'"
+        # Only protect durable reservations when the explicitly installed
+        # Retail tables exist. Legacy-only databases retain the same DELETE.
+        for table in ("retail_master_ownership", "retail_ssh_ownership"):
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                reservation_cleanup += f" AND NOT EXISTS (SELECT 1 FROM {table} r WHERE r.username=ssh_accounts.username)"
+        n_cleaned = c.execute(reservation_cleanup).rowcount
         if n_cleaned:
             log.warning("%s ردیف رزرو نیمه‌کاره (باقی‌مانده از اجرای قبلی) پاک‌سازی شد.", n_cleaned)
         

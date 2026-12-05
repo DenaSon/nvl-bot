@@ -14,7 +14,7 @@ import nvl_retail_fenced_adapter as fenced
 import nvl_retail_master_adapter as master
 import nvl_retail_marzban_execution as execution
 
-_ELIGIBLE = """o.checkout_mode='LIVE' AND o.payment_method='RECEIPT'
+_ELIGIBLE = """o.action='create' AND o.checkout_mode='LIVE' AND o.payment_method='RECEIPT'
     AND o.payment_state='PAID' AND o.state='PENDING_PAYMENT'
     AND o.price_toman>0 AND EXISTS (SELECT 1 FROM bank_receipts r
         WHERE r.order_id=o.id AND r.state='APPROVED' AND r.reviewer_id>0)"""

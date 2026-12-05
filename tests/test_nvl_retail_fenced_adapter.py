@@ -128,6 +128,24 @@ class FencedRetailTests(unittest.IsolatedAsyncioTestCase):
                          "RESERVED")
         self.assertEqual(ex.state(self.db, self.req.operation_id, 7), "VERIFIED_PENDING_FINALIZE")
 
+    async def test_renewal_acquires_new_fence_and_releases_after_commit(self):
+        adapter = self.prepare()
+        await adapter.execute(self.db, self.req.operation_id, 7, self.port)
+        await adapter.finalize(self.db, self.req.operation_id, 7, self.port)
+        expiry = adapter.owned_service(self.db, 7, "core:fixture")["expiry_epoch"]
+        renew = request(action="renew", duration_days=None, users_limit=None,
+                        service_ref="core:fixture", value_kind="expiry_epoch",
+                        expected_value=expiry, target_value=expiry+86400)
+        newer = self.prepare(renew, anchor_epoch=None, inbound_tags=None)
+        self.assertEqual(self.count_fences(), 1)
+        await newer.execute(self.db, renew.operation_id, 7, self.port)
+        self.assertEqual(self.count_fences(), 1)
+        self.assertEqual((await newer.finalize(self.db, renew.operation_id, 7, self.port)).state,
+                         "SUCCEEDED")
+        self.assertEqual(self.count_fences(), 0)
+        self.assertEqual(newer.owned_service(self.db, 7, "core:fixture")["expiry_epoch"],
+                         renew.target_value)
+
     async def test_wrong_customer_and_operation_never_dispatch(self):
         adapter = self.prepare()
         with self.assertRaises(fence.FenceConflict):

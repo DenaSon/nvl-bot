@@ -30,10 +30,16 @@ def preflight(retail_path,master_path):
     rp,mp=Path(retail_path),Path(master_path)
     if not rp.is_absolute() or not mp.is_absolute() or rp.resolve()==mp.resolve():
         raise ValueError("separate absolute database paths required")
-    with retail.connect(rp) as conn:
+    if rp.exists() and mp.exists() and rp.samefile(mp):
+        raise ValueError("database files must be distinct")
+    conn=sqlite3.connect(rp.resolve().as_uri()+"?mode=ro",uri=True,timeout=3)
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
         store._check(conn)
         if conn.execute("PRAGMA quick_check(1)").fetchone()[0]!="ok":
             raise RuntimeError("retail database integrity check failed")
+    finally:
+        conn.close()
     db=sqlite3.connect(mp.resolve().as_uri()+"?mode=ro",uri=True,timeout=3)
     try:
         tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -144,6 +150,10 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
     preflight(cfg["retail_path"],master_path)
     if app.bot_data.get("retail_stage_task"):
         return
+    with master_connection() as conn:
+        guard(conn)
+        if not route(conn):
+            raise RuntimeError("Core route unavailable")
     credentials=tuple(setting(k,"") for k in ("marzban_url","marzban_username","marzban_password"))
     transport=marzban.HttpxMarzbanTransport(*credentials)
     port=marzban.MarzbanRetailPort(cfg["backend_id"],transport)
@@ -165,8 +175,8 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
         approved_subscription_origins=[cfg["base"]],authorize=authorize),
         inbound_tags=cfg["tags"],ready=ready)
     bot=Bot(cfg["token"])
-    await bot.initialize()
     try:
+        await bot.initialize()
         if bot.id==app.bot.id:
             raise ValueError("Retail identity must differ from the main bot")
 

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import nvl_retail_store as store
 import nvl_retail_bot as bot
+import nvl_retail_receipts as receipts
 
 
 class RetailBotTests(unittest.IsolatedAsyncioTestCase):
@@ -18,7 +19,7 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         try:
             store.initialize(conn)
             self.pid = store.publish_product(conn, title="پلن تست", service_type="v2ray",
-                duration_days=30, users_limit=2, price_stars=100)
+                duration_days=30, users_limit=2, price_stars=100, price_toman=125000)
         finally:
             conn.close()
         self.ui = bot.RetailUI(self.path, preview_orders=True)
@@ -70,6 +71,28 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         bot.db_call(self.path, store.retire_product, product_id=self.pid)
         await self.ui.callback(self.update(f"retail:confirm:{self.pid}"), None)
         self.assertEqual(self.orders(), [])
+
+    async def test_receipt_checkout_and_photo_submission(self):
+        bot.db_call(self.path,receipts.set_card,card_number="1234567890123456",card_holder="test")
+        ui=bot.RetailUI(self.path,receipt_checkout=True)
+        ctx=SimpleNamespace(user_data={})
+        update=self.update(f"retail:confirm:{self.pid}")
+        await ui.callback(update,ctx)
+        self.assertIn("125,000 تومان",update.callback_query.edit_message_text.call_args.args[0])
+        self.assertNotIn("ستاره",update.callback_query.edit_message_text.call_args.args[0])
+        self.assertEqual(self.orders()[0]["payment_method"],"RECEIPT")
+        remote=SimpleNamespace(file_size=8,download_as_bytearray=AsyncMock(return_value=bytearray(b"\xff\xd8test\xff\xd9")))
+        photo=SimpleNamespace(file_size=8,file_unique_id="photo1",get_file=AsyncMock(return_value=remote))
+        update.effective_message=SimpleNamespace(photo=[photo],reply_text=AsyncMock())
+        await ui.photo(update,ctx)
+        self.assertIn("در انتظار بررسی",update.effective_message.reply_text.call_args.args[0])
+        self.assertEqual(len(bot.db_call(self.path,receipts.pending)),1)
+        self.assertEqual(self.orders()[0]["payment_state"],"UNPAID")
+
+    async def test_receipt_checkout_requires_card(self):
+        ui=bot.RetailUI(self.path,receipt_checkout=True)
+        await ui.callback(self.update(f"retail:confirm:{self.pid}"),SimpleNamespace(user_data={}))
+        self.assertEqual(self.orders(),[])
 
     def test_refuses_missing_and_legacy_databases(self):
         with self.assertRaises(sqlite3.OperationalError):

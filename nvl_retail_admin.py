@@ -5,6 +5,7 @@ Retail database; the existing superadmin authority is read on every update.
 """
 import asyncio
 import logging
+from io import BytesIO
 from pathlib import Path
 import sqlite3
 
@@ -13,6 +14,7 @@ from telegram.ext import CallbackQueryHandler, CommandHandler
 
 import nvl_retail_bot as retail
 import nvl_retail_store as store
+import nvl_retail_receipts as receipts
 import nvl_retail_core_contract as core
 from nvl_superadmin_access import is_private_superadmin
 
@@ -21,14 +23,15 @@ _PREFIX = "nvlretailadmin:"
 _HELP = (
     "مدیریت پلن‌ها\n\n"
     "ثبت پلن مدت‌دار:\n"
-    "/retail add ssh 30 2 100 نام پلن\n"
-    "/retail add v2ray 30 2 100 نام پلن\n\n"
+    "/retail add ssh 30 2 100000 نام پلن\n"
+    "/retail add v2ray 30 2 100000 نام پلن\n\n"
     "ثبت پلن حجمی (اعتبار، حجم گیگابایت، قیمت):\n"
-    "/retail add v2ray_vol 30 50 100 نام پلن\n"
+    "/retail add v2ray_vol 30 50 100000 نام پلن\n"
     "اعتبار صفر فقط برای پلن حجمی مجاز است.\n\n"
     "تغییر قیمت: /retail price شناسه قیمت\n"
     "توقف فروش: /retail retire شناسه\n\n"
-    "اعداد بالا صرفاً نمونه‌اند. قیمت برحسب ستاره تلگرام است."
+    "تنظیم کارت: /retail card شماره‌کارت نام‌صاحب‌کارت\n\n"
+    "اعداد بالا صرفاً نمونه‌اند. قیمت برحسب تومان است."
 )
 
 
@@ -36,6 +39,7 @@ def menu():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("پلن‌های فعال", callback_data=_PREFIX+"plans:0")],
         [InlineKeyboardButton("گزارش سفارش‌ها", callback_data=_PREFIX+"report")],
+        [InlineKeyboardButton("رسیدهای در انتظار", callback_data=_PREFIX+"receipts")],
         [InlineKeyboardButton("مدیریت پلن‌ها", callback_data=_PREFIX+"help")],
     ])
 
@@ -47,20 +51,23 @@ def back():
 def report(conn):
     store._check(conn)
     customers = conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
-    states = dict(conn.execute("SELECT state, COUNT(*) FROM orders GROUP BY state"))
+    states = dict(conn.execute("""SELECT CASE WHEN payment_state='PAID' THEN 'PAID'
+        ELSE state END, COUNT(*) FROM orders GROUP BY 1"""))
+    states["RECEIPTS_PENDING"]=conn.execute("SELECT COUNT(*) FROM bank_receipts WHERE state='PENDING'").fetchone()[0]
     return customers, states
 
 
-def reprice(conn, *, product_id, price_stars):
+def reprice(conn, *, product_id, price_toman):
     plan = next((p for p in store.catalog(conn) if p["id"] == product_id), None)
     if plan is None:
         raise ValueError("active product not found")
-    if plan["price_stars"] == price_stars:
+    if plan["price_toman"] == price_toman:
         raise ValueError("same price")
     return store.publish_product(conn, title=plan["title"],
         service_type=plan["service_type"], duration_days=plan["duration_days"],
         quota_bytes=plan["quota_bytes"], users_limit=plan["users_limit"],
-        price_stars=price_stars, replaces_id=product_id)
+        price_stars=plan["price_stars"] if plan["stars_configured"] else None,
+        price_toman=price_toman, replaces_id=product_id)
 
 
 def parse_action(args):
@@ -77,12 +84,14 @@ def parse_action(args):
         else:
             raise ValueError("invalid service type")
         return "add", store.publish_product, dict(title=title, service_type=kind,
-            duration_days=duration, quota_bytes=quota, users_limit=users, price_stars=price)
+            duration_days=duration, quota_bytes=quota, users_limit=users, price_toman=price)
     if len(args) == 3 and args[0] == "price":
         pid, price = map(int, args[1:])
         core._integer(pid, "product_id")
-        core._integer(price, "price_stars")
-        return "price", reprice, dict(product_id=pid, price_stars=price)
+        core._integer(price, "price_toman")
+        return "price", reprice, dict(product_id=pid, price_toman=price)
+    if len(args)>=3 and args[0]=="card":
+        return "card", receipts.set_card, dict(card_number=args[1],card_holder=" ".join(args[2:]))
     if len(args) == 2 and args[0] == "retire":
         pid = int(args[1])
         core._integer(pid, "product_id")
@@ -117,7 +126,9 @@ class RetailAdmin:
         try:
             action, fn, kwargs = parse_action(context.args)
             value = await self.call(fn, **kwargs)
-            if action == "retire":
+            if action == "card":
+                result = "اطلاعات کارت فروشگاه ثبت شد."
+            elif action == "retire":
                 result = "فروش پلن متوقف شد." if value else "پلن فعال یافت نشد."
             else:
                 result = f"پلن با شناسه {value} ثبت شد."
@@ -147,15 +158,52 @@ class RetailAdmin:
                 await q.edit_message_text(
                     f"گزارش آزمایشی فروشگاه\nمشتریان: {customers}\n"
                     f"در انتظار پرداخت: {states.get('PENDING_PAYMENT',0)}\n"
-                    f"لغو شده: {states.get('CANCELED',0)}\n\nپرداخت واقعی فعال نیست.",
+                    f"لغو شده: {states.get('CANCELED',0)}\n"
+                    f"پرداخت تأییدشده: {states.get('PAID',0)}\n"
+                    f"رسید در انتظار: {states.get('RECEIPTS_PENDING',0)}",
                     reply_markup=back())
+            elif data=="receipts":
+                items=await self.call(receipts.pending)
+                buttons=[[InlineKeyboardButton(f"#{r['id']} | {r['price_toman']:,} تومان",
+                    callback_data=_PREFIX+f"receipt:{r['id']}")] for r in items]
+                buttons.append([InlineKeyboardButton("بازگشت",callback_data=_PREFIX+"home")])
+                await q.edit_message_text("رسیدهای در انتظار بررسی" if items else "رسید در انتظاری وجود ندارد.",
+                    reply_markup=InlineKeyboardMarkup(buttons))
+            elif data.startswith("receipt:"):
+                rid=int(data.removeprefix("receipt:"))
+                r=await self.call(receipts.detail,receipt_id=rid)
+                if not r or r["state"]!="PENDING":
+                    await q.edit_message_text("رسید قبلاً بررسی شده یا موجود نیست.",reply_markup=back())
+                    return
+                # Telegram file_id belongs to the Retail bot. Send stored bytes
+                # using the authenticated admin bot, without sharing tokens.
+                photo=BytesIO(r["photo"])
+                photo.name="receipt.jpg"
+                await context.bot.send_photo(chat_id=update.effective_chat.id,photo=photo,
+                    caption=f"رسید #{rid}\nپلن: {r['title']}\nمبلغ: {r['price_toman']:,} تومان\n"
+                    f"مشتری: {r['telegram_user_id']}\nفقط پس از تطبیق واریز بانکی تأیید کنید.",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("تأیید واریز",callback_data=_PREFIX+f"approve:{rid}"),
+                         InlineKeyboardButton("رد رسید",callback_data=_PREFIX+f"reject:{rid}")]]))
+            elif data.startswith(("approve:","reject:")):
+                action,raw=data.split(":",1)
+                rid=int(raw)
+                if not await self.allowed(update):
+                    return
+                changed=await self.call(receipts.review,receipt_id=rid,reviewer_id=update.effective_user.id,
+                    approve=action=="approve",reason=None if action=="approve" else "واریز بانکی تأیید نشد")
+                await q.edit_message_caption(
+                    "پرداخت تأیید شد؛ سفارش در انتظار پردازش است." if changed and action=="approve"
+                    else "رسید رد شد." if changed else "رسید قبلاً بررسی شده یا معتبر نیست.",
+                    reply_markup=None)
             elif data.startswith("plans:"):
                 page = int(data.removeprefix("plans:"))
                 if not 0 <= page <= 100000:
                     raise ValueError("invalid page")
                 plans = await self.call(store.catalog)
                 start = page * 8
-                lines = [f"#{p['id']} | {p['title']}\n{p['price_stars']} ستاره"
+                lines = [f"#{p['id']} | {p['title']}\n" +
+                         (f"{p['price_toman']:,} تومان" if p["price_toman"] else "قیمت تومانی تعیین نشده")
                          for p in plans[start:start+8]]
                 buttons = []
                 nav = []

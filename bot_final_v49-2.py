@@ -32562,6 +32562,12 @@ async def cmd_daily_business_report(update: Update, context: ContextTypes.DEFAUL
     )
 
 async def _post_init(app):
+    if app.bot_data.get("retail_admin_path"):
+        try:
+            from nvl_retail_notifications import start, admin_tick
+            start(app, admin_tick, app.bot_data["retail_admin_path"], DB_PATH)
+        except Exception:
+            log.error("RETAIL_NOTICES_UNAVAILABLE")
     _manual_auto_relay.stopping = False
     app.bot_data["auto_relay_task"] = spawn_bg_task(_manual_auto_relay.loop())
     # K2 Single shares this application's existing root process and 6G.
@@ -32613,6 +32619,12 @@ async def _post_init(app):
     app.bot_data['weekly_accounting_task'] = asyncio.create_task(_weekly_accounting_report_loop(app))
 
 async def _cd_post_stop(app):
+    if app.bot_data.get("retail_notice_task"):
+        try:
+            from nvl_retail_notifications import stop
+            await stop(app)
+        except Exception:
+            log.warning("RETAIL_NOTICES_STOP_FAILED")
     _manual_auto_relay.stopping = True
     # PTB has stopped update admission and drained its own handlers. Keep
     # the bot API initialized while registered detached work finishes.
@@ -32688,6 +32700,7 @@ if __name__ == '__main__':
             from nvl_retail_admin import register as register_retail_admin
             register_retail_admin(app, master_path=DB_PATH,
                                   retail_path=os.environ.get("NVL_RETAIL_DB"))
+            app.bot_data["retail_admin_path"] = os.environ.get("NVL_RETAIL_DB")
         except Exception:
             log.error("RETAIL_ADMIN_UNAVAILABLE")
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))

@@ -257,7 +257,13 @@ def build_application(token, path, *, preview_orders=False, receipt_checkout=Fal
     with connect(path):
         pass
     ui = RetailUI(path, preview_orders=preview_orders, receipt_checkout=receipt_checkout)
-    app = Application.builder().token(token).concurrent_updates(False).build()
+    builder = Application.builder().token(token).concurrent_updates(False)
+    if receipt_checkout:
+        from nvl_retail_notifications import start, stop, customer_tick
+        async def post_init(app):
+            start(app, customer_tick, path)
+        builder = builder.post_init(post_init).post_stop(stop)
+    app = builder.build()
     app.add_handler(CommandHandler("start", ui.start))
     app.add_handler(CallbackQueryHandler(ui.callback, pattern=r"^retail:"))
     app.add_handler(MessageHandler(filters.PHOTO,ui.photo))

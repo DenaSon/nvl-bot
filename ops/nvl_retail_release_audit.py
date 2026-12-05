@@ -17,7 +17,7 @@ _MASTER={"ssh_accounts","settings","host_pool","failover_operations",
          "bot_access","retail_core_operations","retail_master_ownership",
          "retail_marzban_execution","retail_ssh_ownership","nvl_shared_account_fence"}
 _RETAIL={"customers","products","orders","payments","receipt_settings",
-         "bank_receipts","receipt_admin_notices","retail_redelivery"}
+         "bank_receipts","receipt_admin_notices","retail_redelivery","retail_change_options"}
 
 
 @contextmanager

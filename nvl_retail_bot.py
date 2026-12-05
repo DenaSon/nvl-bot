@@ -124,7 +124,8 @@ def customer_order_detail(conn, *, telegram_user_id, order_id):
     core._integer(telegram_user_id,"telegram_user_id")
     core._uuid(order_id,"order_id")
     rows=store._rows(conn, """SELECT o.*,
-        (SELECT state FROM bank_receipts r WHERE r.order_id=o.id ORDER BY r.id DESC LIMIT 1) AS receipt_state
+        (SELECT state FROM bank_receipts r WHERE r.order_id=o.id ORDER BY r.id DESC LIMIT 1) AS receipt_state,
+        (SELECT state FROM retail_redelivery d WHERE d.order_id=o.id) AS redelivery_state
         FROM orders o JOIN customers c ON c.id=o.customer_id
         WHERE c.telegram_user_id=? AND o.id=?""",(telegram_user_id,order_id))
     return rows[0] if rows else None
@@ -222,12 +223,15 @@ class RetailUI:
                     await q.edit_message_text("سفارش در دسترس نیست.",reply_markup=menu())
                     return
                 buttons=[]
+                notice=""
                 if (uid==self.redelivery_customer_id and order["checkout_mode"]=="LIVE"
                         and order["payment_method"]=="RECEIPT" and order["payment_state"]=="PAID"
                         and order["fulfillment_state"]=="DELIVERED" and order["service_ref"]
                         and order["receipt_state"]=="APPROVED"):
                     buttons.append([InlineKeyboardButton("دریافت اطلاعات اتصال",
                         callback_data=f"retail:resend:{oid}")])
+                    if order["redelivery_state"]=="FAILED":
+                        notice="\nارسال ناموفق بود؛ دوباره تلاش کنید."
                 if (order["state"]=="PENDING_PAYMENT" and order["payment_state"]=="UNPAID"
                         and order["receipt_state"]!="PENDING" and order["checkout_id"] is None):
                     if self.receipt_checkout and order["checkout_mode"]=="LIVE" and order["payment_method"]=="RECEIPT":
@@ -235,7 +239,7 @@ class RetailUI:
                     buttons.append([InlineKeyboardButton("لغو سفارش",callback_data=f"retail:cancel:{oid}")])
                 buttons.append([InlineKeyboardButton("سفارش‌های من",callback_data="retail:orders")])
                 buttons.append([home_button()])
-                await q.edit_message_text(plan_text(order)+"\nوضعیت: "+order_status(order),
+                await q.edit_message_text(plan_text(order)+"\nوضعیت: "+order_status(order)+notice,
                     parse_mode="HTML",reply_markup=InlineKeyboardMarkup(buttons))
                 return
             if data.startswith("retail:resend:"):

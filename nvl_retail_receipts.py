@@ -33,7 +33,10 @@ def order(conn, *, telegram_user_id, order_id):
     store._check(conn)
     core._integer(telegram_user_id, "telegram_user_id")
     core._uuid(order_id, "order_id")
-    rows = store._rows(conn, """SELECT o.* FROM orders o JOIN customers c ON c.id=o.customer_id
+    rows = store._rows(conn, """SELECT o.*,
+        (SELECT state FROM bank_receipts r WHERE r.order_id=o.id ORDER BY r.id DESC LIMIT 1) AS receipt_state,
+        (SELECT reason FROM bank_receipts r WHERE r.order_id=o.id ORDER BY r.id DESC LIMIT 1) AS receipt_reason
+        FROM orders o JOIN customers c ON c.id=o.customer_id
         WHERE o.id=? AND c.telegram_user_id=? AND o.payment_method='RECEIPT'""",
         (order_id,telegram_user_id))
     return rows[0] if rows else None

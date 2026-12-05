@@ -5580,6 +5580,24 @@ async def _delete_marzban_user_consistent(username: str):
     return True, "حذف با موفقیت انجام شد.", refund_note
 
 
+async def _delete_marzban_user_guarded(username: str):
+    """Use the shared fence only after explicit, offline schema installation."""
+    with db_conn() as conn:
+        has_schema = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name IN "
+            "('nvl_shared_account_fence','retail_master_ownership') LIMIT 1"
+        ).fetchone()
+    if not has_schema:
+        return await _delete_marzban_user_consistent(username)
+    # Lazy import keeps old, unmigrated runtime deployments unchanged.
+    try:
+        from nvl_legacy_delete_fence import guarded_delete
+    except ModuleNotFoundError:
+        log.exception("Shared account fence module is unavailable")
+        return False, "محافظ قفل مشترک آماده نیست؛ حذف انجام نشد.", ""
+    return await guarded_delete(db_conn, username, _delete_marzban_user_consistent)
+
+
 def _db_get_agents_with_telegram():
     """🆕 لیست نمایندگانی که chat_id تلگرام معتبر دارند (telegram_id != 0) — مقصد «پیام همگانی»."""
     with db_conn() as conn:
@@ -22550,7 +22568,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif d.startswith('mza_deleteyes_'):
         username = d[len('mza_deleteyes_'):]
-        ok_del, msg, refund_note = await _delete_marzban_user_consistent(username)
+        ok_del, msg, refund_note = await _delete_marzban_user_guarded(username)
         if not ok_del:
             await query.edit_message_text(
                 f"⚠️ {esc(msg)}",
@@ -23132,7 +23150,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not owner:
             return await query.edit_message_text("❌ این کاربر دیگر وجود ندارد.")
 
-        ok_del, msg, refund_note = await _delete_marzban_user_consistent(un)
+        ok_del, msg, refund_note = await _delete_marzban_user_guarded(un)
         if not ok_del:
             return await query.edit_message_text(
                 f"⚠️ {esc(msg)}",

@@ -17,7 +17,7 @@ def _text(value, name, maximum):
 def _order(conn, payload):
     return conn.execute("""SELECT o.id,o.price_stars,o.currency,o.state,
         o.checkout_mode,o.payment_state,o.invoice_issued,o.checkout_id,
-        c.telegram_user_id,p.active,o.title
+        c.telegram_user_id,p.active,o.title,o.payment_method,p.stars_configured
         FROM orders o JOIN customers c ON c.id=o.customer_id
         JOIN products p ON p.id=o.product_id WHERE o.id=?""",
         (payload,)).fetchone()
@@ -33,7 +33,7 @@ def issue_invoice(conn, *, telegram_user_id, order_id, ready=False):
         row = _order(conn, order_id)
         if (row is None or row[8] != telegram_user_id or row[3:6] !=
                 ("PENDING_PAYMENT","LIVE","UNPAID") or row[7] is not None
-                or row[9] != 1):
+                or row[9] != 1 or row[11] != 'STARS' or row[12] != 1):
             raise ValueError("order not available for checkout")
         conn.execute("UPDATE orders SET invoice_issued=1 WHERE id=?", (order_id,))
         return {"payload":order_id, "amount":row[1], "currency":row[2], "title":row[10]}
@@ -52,7 +52,7 @@ def approve_checkout(conn, *, telegram_user_id, payload, amount, currency,
         row = _order(conn, payload)
         if (row is None or row[8] != telegram_user_id or row[1:3] != (amount,currency)
                 or row[3:6] != ("PENDING_PAYMENT","LIVE","UNPAID")
-                or row[6] != 1 or row[9] != 1):
+                or row[6] != 1 or row[9] != 1 or row[11] != 'STARS' or row[12] != 1):
             return False
         if row[7] is not None:
             return row[7] == checkout_id
@@ -88,7 +88,7 @@ def record_receipt(conn, *, telegram_user_id, payload, amount, currency, charge_
             reason = "UNKNOWN_ORDER"
         elif row[8] != telegram_user_id or row[1:3] != (amount,currency) or currency != "XTR":
             reason = "BINDING_MISMATCH"
-        elif row[4] != "LIVE" or row[6] != 1 or row[7] is None:
+        elif row[4] != "LIVE" or row[6] != 1 or row[7] is None or row[11] != "STARS" or row[12] != 1:
             reason = "NO_APPROVED_CHECKOUT"
         elif row[3] != "PENDING_PAYMENT":
             reason = "ORDER_NOT_PENDING"

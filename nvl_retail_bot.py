@@ -19,6 +19,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Mess
 import nvl_retail_core_contract as core
 import nvl_retail_store as store
 import nvl_retail_receipts as receipts
+import nvl_retail_redelivery as redelivery
 
 _NAMESPACE = uuid.UUID("61ccda5a-9b07-4c5d-82b5-95694f85da5b")
 _TYPES = {"ssh": "SSH", "v2ray": "V2Ray نامحدود", "v2ray_vol": "V2Ray حجمی"}
@@ -142,12 +143,16 @@ def plan_text(plan):
 
 
 class RetailUI:
-    def __init__(self, path, *, preview_orders=False, receipt_checkout=False):
+    def __init__(self, path, *, preview_orders=False, receipt_checkout=False,
+                 redelivery_customer_id=None):
         if preview_orders and receipt_checkout:
             raise ValueError("preview and real checkout cannot run together")
         self.path = path
         self.preview_orders = preview_orders
         self.receipt_checkout = receipt_checkout
+        if redelivery_customer_id is not None:
+            core._integer(redelivery_customer_id,"telegram_user_id")
+        self.redelivery_customer_id=redelivery_customer_id
 
     async def read(self, fn, **kwargs):
         return await asyncio.to_thread(db_call, self.path, fn, **kwargs)
@@ -217,6 +222,12 @@ class RetailUI:
                     await q.edit_message_text("سفارش در دسترس نیست.",reply_markup=menu())
                     return
                 buttons=[]
+                if (uid==self.redelivery_customer_id and order["checkout_mode"]=="LIVE"
+                        and order["payment_method"]=="RECEIPT" and order["payment_state"]=="PAID"
+                        and order["fulfillment_state"]=="DELIVERED" and order["service_ref"]
+                        and order["receipt_state"]=="APPROVED"):
+                    buttons.append([InlineKeyboardButton("دریافت اطلاعات اتصال",
+                        callback_data=f"retail:resend:{oid}")])
                 if (order["state"]=="PENDING_PAYMENT" and order["payment_state"]=="UNPAID"
                         and order["receipt_state"]!="PENDING" and order["checkout_id"] is None):
                     if self.receipt_checkout and order["checkout_mode"]=="LIVE" and order["payment_method"]=="RECEIPT":
@@ -226,6 +237,18 @@ class RetailUI:
                 buttons.append([home_button()])
                 await q.edit_message_text(plan_text(order)+"\nوضعیت: "+order_status(order),
                     parse_mode="HTML",reply_markup=InlineKeyboardMarkup(buttons))
+                return
+            if data.startswith("retail:resend:"):
+                oid=data.removeprefix("retail:resend:")
+                if uid!=self.redelivery_customer_id:
+                    await q.edit_message_text("درخواست در دسترس نیست.",reply_markup=menu())
+                    return
+                result=await self.read(redelivery.request,telegram_user_id=uid,order_id=oid)
+                message={"QUEUED":"درخواست ارسال اطلاعات اتصال ثبت شد.",
+                         "PENDING":"درخواست شما در حال بررسی است.",
+                         "COOLDOWN":"لطفاً کمی بعد دوباره تلاش کنید."}.get(result,"اشتراک در دسترس نیست.")
+                await q.edit_message_text(message,reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("اشتراک‌های من",callback_data="retail:services")],[home_button()]]))
                 return
             if data.startswith("retail:cancel:"):
                 oid = data.removeprefix("retail:cancel:")
@@ -342,13 +365,15 @@ class RetailUI:
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("پیگیری سفارش",callback_data=f"retail:order:{oid}")],[home_button()]]))
 
 
-def build_application(token, path, *, preview_orders=False, receipt_checkout=False):
+def build_application(token, path, *, preview_orders=False, receipt_checkout=False,
+                      redelivery_customer_id=None):
     # Do not silently use the Legacy token or database.
     if not token or not path:
         raise ValueError("explicit Retail token and DB required")
     with connect(path):
         pass
-    ui = RetailUI(path, preview_orders=preview_orders, receipt_checkout=receipt_checkout)
+    ui = RetailUI(path, preview_orders=preview_orders, receipt_checkout=receipt_checkout,
+                  redelivery_customer_id=redelivery_customer_id)
     builder = Application.builder().token(token).concurrent_updates(False)
     if receipt_checkout:
         from nvl_retail_notifications import start, stop, customer_tick
@@ -394,8 +419,16 @@ def main():
         parser.error("NVL_RETAIL_TOKEN is required")
     if os.environ.get("NVL_RETAIL_PREVIEW") != "1":
         parser.error("preview runtime requires NVL_RETAIL_PREVIEW=1")
+    redelivery_uid=None
+    if os.environ.get("NVL_RETAIL_STAGE_ENABLED")=="1" and os.environ.get("NVL_RETAIL_STAGE_REDELIVERY")=="1":
+        try:
+            redelivery_uid=int(os.environ["NVL_RETAIL_STAGE_CUSTOMER_ID"])
+            core._integer(redelivery_uid,"telegram_user_id")
+        except (KeyError,ValueError):
+            parser.error("explicit staging customer ID required")
     app = build_application(token, path,
-        preview_orders=os.environ.get("NVL_RETAIL_PREVIEW_ORDERS") == "1")
+        preview_orders=os.environ.get("NVL_RETAIL_PREVIEW_ORDERS") == "1",
+        redelivery_customer_id=redelivery_uid)
     app.run_polling(allowed_updates=["message", "callback_query"])
 
 

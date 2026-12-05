@@ -32,9 +32,12 @@ def private_user(update):
     return user.id
 
 
-def preview_order_id(user_id, message_id, product_id):
-    """Same confirmation message cannot create multiple orders on replay."""
-    return str(uuid.uuid5(_NAMESPACE, f"{user_id}:{message_id}:{product_id}"))
+def preview_order_id(user_id, message_id, product_id, nonce=None):
+    """Same confirmation is idempotent; a new selection can start a new order."""
+    key = f"{user_id}:{message_id}:{product_id}"
+    if nonce is not None:
+        key += ":" + nonce
+    return str(uuid.uuid5(_NAMESPACE, key))
 
 
 @contextmanager
@@ -57,7 +60,8 @@ def db_call(path, fn, **kwargs):
 def menu():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("خرید اشتراک", callback_data="retail:catalog")],
-        [InlineKeyboardButton("سفارش‌های من", callback_data="retail:orders")],
+        [InlineKeyboardButton("اشتراک‌های من", callback_data="retail:services"),
+         InlineKeyboardButton("سفارش‌های من", callback_data="retail:orders")],
         [InlineKeyboardButton("راهنما", callback_data="retail:help")],
     ])
 
@@ -66,15 +70,74 @@ def home_button():
     return InlineKeyboardButton("بازگشت به منو", callback_data="retail:home")
 
 
+def money(value):
+    return f"{value:,} تومان" if value is not None else "—"
+
+
+def order_status(order):
+    if order["state"] == "CANCELED":
+        return "لغو شده"
+    if order["payment_state"] == "PAID":
+        return {"WAITING": "در انتظار ساخت", "RUNNING": "در حال ساخت",
+                "HOLD": "نیازمند بررسی", "READY": "آماده تحویل",
+                "DELIVERED": "تحویل داده شد"}.get(order["fulfillment_state"], "در حال بررسی")
+    return {"PENDING": "رسید در انتظار بررسی", "REJECTED": "رسید رد شد"}.get(
+        order.get("receipt_state"), "در انتظار پرداخت")
+
+
+def page_keyboard(rows, *, page, total, prefix, back=None):
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("قبلی", callback_data=f"{prefix}:{page-1}"))
+    if (page+1)*8 < total:
+        nav.append(InlineKeyboardButton("بعدی", callback_data=f"{prefix}:{page+1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([back or home_button()])
+    return InlineKeyboardMarkup(rows)
+
+
+def page_number(raw):
+    page = int(raw)
+    if not 0 <= page <= 100000:
+        raise ValueError("invalid page")
+    return page
+
+
+def customer_order_list(conn, *, telegram_user_id, delivered=False, page=0):
+    """Owner-scoped pages; no credentials or Core reads in the public bot."""
+    store._check(conn)
+    core._integer(telegram_user_id, "telegram_user_id")
+    suffix = (" AND o.checkout_mode='LIVE' AND o.payment_state='PAID'"
+              " AND o.fulfillment_state='DELIVERED' AND o.service_ref IS NOT NULL") if delivered else ""
+    where = " FROM orders o JOIN customers c ON c.id=o.customer_id WHERE c.telegram_user_id=?" + suffix
+    total = conn.execute("SELECT COUNT(*)"+where,(telegram_user_id,)).fetchone()[0]
+    rows = store._rows(conn, """SELECT o.*,
+        (SELECT state FROM bank_receipts r WHERE r.order_id=o.id ORDER BY r.id DESC LIMIT 1) AS receipt_state"""
+        +where+" ORDER BY o.created_at DESC,o.id DESC LIMIT 8 OFFSET ?",(telegram_user_id,page*8))
+    return rows,total
+
+
+def customer_order_detail(conn, *, telegram_user_id, order_id):
+    store._check(conn)
+    core._integer(telegram_user_id,"telegram_user_id")
+    core._uuid(order_id,"order_id")
+    rows=store._rows(conn, """SELECT o.*,
+        (SELECT state FROM bank_receipts r WHERE r.order_id=o.id ORDER BY r.id DESC LIMIT 1) AS receipt_state
+        FROM orders o JOIN customers c ON c.id=o.customer_id
+        WHERE c.telegram_user_id=? AND o.id=?""",(telegram_user_id,order_id))
+    return rows[0] if rows else None
+
+
 def plan_text(plan):
-    lines = [plan["title"], _TYPES[plan["service_type"]]]
+    lines = [plan["title"], "", f"نوع: {_TYPES[plan['service_type']]}"]
     days = plan["duration_days"]
     lines.append(f"اعتبار: {days} روز" if days else "اعتبار: بدون محدودیت زمانی")
     if plan["quota_bytes"] is not None:
         lines.append(f"حجم: {plan['quota_bytes'] / 1024**3:g} گیگابایت")
     if plan["users_limit"] is not None:
         lines.append(f"تعداد کاربر: {plan['users_limit']}")
-    lines.append(f"قیمت: {plan['price_toman']:,} تومان" if plan.get("price_toman") else "قیمت تومانی تعیین نشده")
+    lines.extend(["", f"مبلغ: {money(plan.get('price_toman'))}"])
     return "\n".join(lines)
 
 
@@ -93,8 +156,7 @@ class RetailUI:
         if private_user(update) is None:
             return
         await update.effective_message.reply_text(
-            "به فروشگاه NVL خوش آمدید." if self.receipt_checkout else
-            "به فروشگاه NVL خوش آمدید.\nنسخه آزمایشی؛ پرداخت و تحویل هنوز فعال نیست.",
+            "به فروشگاه NVL خوش آمدید.",
             reply_markup=menu())
 
     async def callback(self, update, context):
@@ -105,45 +167,63 @@ class RetailUI:
             return
         await q.answer()
         data = q.data
+        # A receipt is only associated with the explicitly selected order.
+        if context is not None and not data.startswith("retail:receipt:"):
+            context.user_data.pop("receipt_order",None)
         try:
             if data == "retail:home":
                 await q.edit_message_text("فروشگاه NVL", reply_markup=menu())
                 return
             if data == "retail:help":
                 await q.edit_message_text(
-                    "پلن را انتخاب کنید و رسید را برای بررسی ارسال کنید." if self.receipt_checkout else
-                    "نسخه آزمایشی فروشگاه؛ هیچ مبلغی دریافت نمی‌شود.",
+                    "پلن موردنظر را انتخاب کنید. پس از پرداخت، تصویر رسید را ارسال کنید.\n"
+                    "وضعیت خرید از بخش سفارش‌های من قابل پیگیری است." if self.receipt_checkout else
+                    "پلن‌ها را مشاهده کنید. پرداخت فعلاً در دسترس نیست.",
                     reply_markup=InlineKeyboardMarkup([[home_button()]]))
                 return
-            if data == "retail:catalog":
-                plans = [p for p in await self.read(store.catalog) if p["price_toman"] is not None]
-                # Keep the first screen bounded for the MVP.
-                rows = [[InlineKeyboardButton(f"{p['title']} | {p['price_toman']:,} تومان",
-                        callback_data=f"retail:plan:{p['id']}")] for p in plans[:20]]
-                rows.append([home_button()])
+            if data == "retail:catalog" or data.startswith("retail:catalog:"):
+                page=page_number(data.split(":")[-1]) if data!="retail:catalog" else 0
+                plans=[p for p in await self.read(store.catalog) if p["price_toman"] is not None]
+                plans.sort(key=lambda p:(list(_TYPES).index(p["service_type"]),p["price_toman"],p["id"]))
+                rows=[[InlineKeyboardButton(
+                    f"{_TYPES[p['service_type']]} · {p['title']} | {money(p['price_toman'])}",
+                    callback_data=f"retail:plan:{p['id']}")] for p in plans[page*8:page*8+8]]
                 await q.edit_message_text("پلن‌های فروشگاه" if plans else "فعلاً پلنی فعال نیست.",
-                                          reply_markup=InlineKeyboardMarkup(rows))
+                    reply_markup=page_keyboard(rows,page=page,total=len(plans),prefix="retail:catalog"))
                 return
-            if data == "retail:orders":
-                orders = await self.read(store.customer_orders, telegram_user_id=uid)
-                # Bounded Telegram message; no private data beyond this owner.
-                rows = orders[:10]
-                content = "\n\n".join(
-                    f"{i+1}. {o['title']}\n{(format(o['price_toman'], ',')+' تومان') if o['price_toman'] else 'سفارش قدیمی'} | "
-                    + ({"WAITING":"پرداخت تأیید شد؛ در انتظار ساخت","RUNNING":"در حال ساخت",
-                        "HOLD":"نیازمند بررسی","READY":"آماده تحویل","DELIVERED":"تحویل داده شد"}
-                        .get(o["fulfillment_state"],"در حال بررسی") if o["payment_state"]=="PAID"
-                       else _STATES.get(o['state'], 'در حال بررسی'))
-                    for i,o in enumerate(rows))
-                buttons = []
-                for i,o in enumerate(rows):
-                    if o["state"] == "PENDING_PAYMENT" and o["payment_state"] == "UNPAID":
-                        if self.receipt_checkout and o["checkout_mode"]=="LIVE" and o["payment_method"]=="RECEIPT":
-                            buttons.append([InlineKeyboardButton(f"ارسال رسید سفارش {i+1}",callback_data=f"retail:receipt:{o['id']}")])
-                        buttons.append([InlineKeyboardButton(f"لغو سفارش {i+1}",callback_data=f"retail:cancel:{o['id']}")])
+            if (data in ("retail:orders","retail:services")
+                    or data.startswith(("retail:orders:","retail:services:"))):
+                delivered=data.startswith("retail:services")
+                prefix="retail:services" if delivered else "retail:orders"
+                page=page_number(data.rsplit(":",1)[1]) if data!=prefix else 0
+                rows,total=await self.read(customer_order_list,telegram_user_id=uid,
+                                           delivered=delivered,page=page)
+                buttons=[[InlineKeyboardButton(f"{o['title']} | {order_status(o)}",
+                    callback_data=f"retail:order:{o['id']}")] for o in rows]
+                heading="اشتراک‌های من" if delivered else "سفارش‌های من"
+                if not rows:
+                    heading += "\n\n"+("اشتراکی تحویل داده نشده است." if delivered else "سفارشی ثبت نشده است.")
+                    if page==0:
+                        buttons.append([InlineKeyboardButton("خرید اشتراک",callback_data="retail:catalog")])
+                await q.edit_message_text(heading,reply_markup=page_keyboard(
+                    buttons,page=page,total=total,prefix=prefix))
+                return
+            if data.startswith("retail:order:"):
+                oid=data.removeprefix("retail:order:")
+                order=await self.read(customer_order_detail,telegram_user_id=uid,order_id=oid)
+                if order is None:
+                    await q.edit_message_text("سفارش در دسترس نیست.",reply_markup=menu())
+                    return
+                buttons=[]
+                if (order["state"]=="PENDING_PAYMENT" and order["payment_state"]=="UNPAID"
+                        and order["receipt_state"]!="PENDING" and order["checkout_id"] is None):
+                    if self.receipt_checkout and order["checkout_mode"]=="LIVE" and order["payment_method"]=="RECEIPT":
+                        buttons.append([InlineKeyboardButton("ارسال رسید",callback_data=f"retail:receipt:{oid}")])
+                    buttons.append([InlineKeyboardButton("لغو سفارش",callback_data=f"retail:cancel:{oid}")])
+                buttons.append([InlineKeyboardButton("سفارش‌های من",callback_data="retail:orders")])
                 buttons.append([home_button()])
-                await q.edit_message_text(content or "سفارشی ثبت نشده است.",
-                                          reply_markup=InlineKeyboardMarkup(buttons))
+                await q.edit_message_text(plan_text(order)+"\nوضعیت: "+order_status(order),
+                    reply_markup=InlineKeyboardMarkup(buttons))
                 return
             if data.startswith("retail:cancel:"):
                 oid = data.removeprefix("retail:cancel:")
@@ -158,7 +238,15 @@ class RetailUI:
             for prefix in ("retail:plan:", "retail:confirm:"):
                 if not data.startswith(prefix):
                     continue
-                pid = int(data.removeprefix(prefix))
+                raw=data.removeprefix(prefix)
+                pieces=raw.split(":")
+                if len(pieces)>2 or (prefix=="retail:plan:" and len(pieces)!=1):
+                    raise ValueError("invalid selection")
+                pid=int(pieces[0])
+                nonce=pieces[1] if len(pieces)==2 else None
+                if nonce is not None:
+                    if len(nonce)!=16 or any(ch not in "0123456789abcdef" for ch in nonce):
+                        raise ValueError("invalid selection token")
                 core._integer(pid, "product_id")
                 if prefix == "retail:plan:":
                     plans = await self.read(store.catalog)
@@ -168,16 +256,16 @@ class RetailUI:
                         return
                     buttons = []
                     if self.preview_orders or self.receipt_checkout:
-                        buttons.append([InlineKeyboardButton("ثبت سفارش" if self.receipt_checkout else "ثبت سفارش آزمایشی",
-                            callback_data=f"retail:confirm:{pid}")])
-                    buttons.append([home_button()])
+                        buttons.append([InlineKeyboardButton("خرید اشتراک" if self.receipt_checkout else "ثبت سفارش آزمایشی",
+                            callback_data=f"retail:confirm:{pid}:{uuid.uuid4().hex[:16]}")])
+                    buttons.append([InlineKeyboardButton("بازگشت به پلن‌ها",callback_data="retail:catalog")])
                     await q.edit_message_text(plan_text(plan) + ("" if self.receipt_checkout else "\n\nپرداخت فعال نیست."),
                         reply_markup=InlineKeyboardMarkup(buttons))
                     return
                 if not self.preview_orders and not self.receipt_checkout:
                     await q.edit_message_text("ثبت سفارش هنوز فعال نیست.", reply_markup=menu())
                     return
-                oid = preview_order_id(uid, q.message.message_id, pid)
+                oid = preview_order_id(uid, q.message.message_id, pid, nonce)
                 if self.receipt_checkout and not await self.read(receipts.card):
                     await q.edit_message_text("پرداخت فعلاً در دسترس نیست.",reply_markup=menu())
                     return
@@ -189,7 +277,7 @@ class RetailUI:
                     await self.receipt_prompt(q,context,uid,oid)
                     return
                 await q.edit_message_text(
-                    plan_text(order) + "\n\nسفارش آزمایشی ثبت شد. هیچ پرداختی انجام نشده است."
+                    plan_text(order) + "\n\nسفارش آزمایشی ثبت شد؛ مبلغی دریافت نمی‌شود."
                     if order["state"] == "PENDING_PAYMENT" else "این سفارش قبلاً لغو شده است.",
                     reply_markup=menu())
                 return
@@ -215,10 +303,10 @@ class RetailUI:
             return
         context.user_data["receipt_order"] = oid
         await q.edit_message_text(
-            f"{plan_text(order)}\n\nشماره کارت: {card[0]}\nبه نام: {card[1]}\n"
+            f"پرداخت سفارش\n\n{order['title']}\nمبلغ: {money(order['price_toman'])}\n\nشماره کارت: {card[0]}\nبه نام: {card[1]}\n"
             + ("رسید قبلی رد شده است. از پرداخت مجدد خودداری کنید و ابتدا وضعیت واریز را بررسی کنید.\n"
              if order["receipt_state"]=="REJECTED" else "")
-            + "پس از پرداخت، تصویر رسید را برای همین سفارش ارسال کنید.",
+            + "پس از پرداخت، تصویر رسید را ارسال کنید.",
             reply_markup=InlineKeyboardMarkup([[home_button()]]))
 
     async def photo(self,update,context):
@@ -247,7 +335,8 @@ class RetailUI:
             await msg.reply_text("ثبت رسید موقتاً در دسترس نیست.",reply_markup=menu())
             return
         context.user_data.pop("receipt_order",None)
-        await msg.reply_text("رسید ثبت شد و در انتظار بررسی سوپرادمین است.",reply_markup=menu())
+        await msg.reply_text("رسید ثبت شد و در انتظار بررسی است.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("پیگیری سفارش",callback_data=f"retail:order:{oid}")],[home_button()]]))
 
 
 def build_application(token, path, *, preview_orders=False, receipt_checkout=False):

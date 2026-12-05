@@ -70,6 +70,11 @@ class RedeliveryTests(unittest.TestCase):
     def test_upgrade_v5_preserves_existing_orders(self):
         oid=self.order()
         with self.db:
+            self.db.execute("DROP INDEX retail_change_source")
+            self.db.execute("ALTER TABLE orders DROP COLUMN change_option_id")
+            self.db.execute("ALTER TABLE orders DROP COLUMN source_order_id")
+            self.db.execute("ALTER TABLE orders DROP COLUMN action")
+            self.db.execute("DROP TABLE retail_change_options")
             self.db.execute("DROP TABLE retail_redelivery")
             self.db.execute("PRAGMA user_version=5")
         store.initialize(self.db)

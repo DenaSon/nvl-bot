@@ -1,0 +1,100 @@
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import nvl_retail_admin as admin
+import nvl_retail_store as store
+import nvl_retail_bot as retail
+
+
+class AdminTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.master = str(Path(directory.name)/"master.db")
+        self.path = str(Path(directory.name)/"retail.db")
+        with sqlite3.connect(self.master) as conn:
+            conn.execute("CREATE TABLE bot_access(telegram_id INTEGER, role TEXT, active INTEGER)")
+            conn.executemany("INSERT INTO bot_access VALUES (?,?,?)",
+                [(123,"super_admin",1),(456,"admin",1),(789,"super_admin",0)])
+        conn = sqlite3.connect(self.path)
+        try:
+            store.initialize(conn)
+        finally:
+            conn.close()
+        self.ui = admin.RetailAdmin(self.master,self.path)
+
+    def update(self, user=123, chat_type="private", data="nvlretailadmin:report"):
+        return SimpleNamespace(effective_user=SimpleNamespace(id=user),
+            effective_chat=SimpleNamespace(id=user,type=chat_type),
+            effective_message=SimpleNamespace(reply_text=AsyncMock()),
+            callback_query=SimpleNamespace(data=data,answer=AsyncMock(),
+                edit_message_text=AsyncMock()))
+
+    async def command(self, args, **kwargs):
+        update = self.update(**kwargs)
+        await self.ui.command(update,SimpleNamespace(args=args.split()))
+        return update
+
+    def catalog(self):
+        return retail.db_call(self.path,store.catalog)
+
+    async def test_only_active_private_superadmin_can_add(self):
+        args="add ssh 30 2 100 test"
+        for kw in (dict(user=456),dict(user=789),dict(chat_type="group")):
+            await self.command(args,**kw)
+        self.assertEqual(self.catalog(),[])
+        await self.command(args)
+        self.assertEqual(len(self.catalog()),1)
+
+    async def test_revocation_rechecked_on_every_callback(self):
+        update=self.update()
+        await self.ui.callback(update,None)
+        self.assertIn("گزارش",update.callback_query.edit_message_text.call_args.args[0])
+        with sqlite3.connect(self.master) as conn:
+            conn.execute("UPDATE bot_access SET active=0 WHERE telegram_id=123")
+        update=self.update()
+        await self.ui.callback(update,None)
+        update.callback_query.edit_message_text.assert_not_awaited()
+
+    async def test_reprice_preserves_previous_order_and_retire(self):
+        await self.command("add v2ray 30 2 100 test")
+        old=self.catalog()[0]["id"]
+        import uuid
+        retail.db_call(self.path,store.create_order,telegram_user_id=800,
+            product_id=old,order_id=str(uuid.uuid4()))
+        await self.command(f"price {old} 200")
+        new=self.catalog()[0]
+        self.assertNotEqual(new["id"],old)
+        self.assertEqual(new["price_stars"],200)
+        orders=retail.db_call(self.path,store.customer_orders,telegram_user_id=800)
+        self.assertEqual(orders[0]["price_stars"],100)
+        await self.command(f"retire {new['id']}")
+        self.assertEqual(self.catalog(),[])
+
+    async def test_volume_and_bad_inputs(self):
+        await self.command("add v2ray_vol 0 50 100 volume")
+        self.assertEqual(self.catalog()[0]["quota_bytes"],50*1024**3)
+        await self.command("add ssh 30 -1 100 invalid")
+        self.assertEqual(len(self.catalog()),1)
+
+    async def test_missing_database_does_not_create_file(self):
+        self.ui.retail_path=self.path+".missing"
+        update=await self.command("add ssh 30 2 100 test")
+        self.assertIn("در دسترس نیست",update.effective_message.reply_text.call_args.args[0])
+        self.assertFalse(Path(self.ui.retail_path).exists())
+
+    def test_registration_is_namespaced_and_rejects_master_path(self):
+        app=Mock()
+        with self.assertRaises(ValueError):
+            admin.register(app,master_path=self.master,retail_path=self.master)
+        app.add_handler.assert_not_called()
+        admin.register(app,master_path=self.master,retail_path=self.path)
+        self.assertEqual(app.add_handler.call_count,2)
+
+
+if __name__ == "__main__":
+    unittest.main()

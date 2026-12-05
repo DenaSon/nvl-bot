@@ -50,11 +50,37 @@ def back():
 
 def report(conn):
     store._check(conn)
-    customers = conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
-    states = dict(conn.execute("""SELECT CASE WHEN payment_state='PAID' THEN 'PAID'
-        ELSE state END, COUNT(*) FROM orders GROUP BY 1"""))
-    states["RECEIPTS_PENDING"]=conn.execute("SELECT COUNT(*) FROM bank_receipts WHERE state='PENDING'").fetchone()[0]
-    return customers, states
+    # Read a consistent snapshot; money is counted once per approved order,
+    # never by uploaded receipt count or by the current product price.
+    if conn.in_transaction:
+        raise RuntimeError("idle report connection required")
+    conn.execute("BEGIN")
+    try:
+        customers=conn.execute("""SELECT COUNT(DISTINCT customer_id) FROM orders
+            WHERE checkout_mode='LIVE' AND payment_method='RECEIPT'""").fetchone()[0]
+        states=dict(conn.execute("""SELECT state,COUNT(*) FROM orders
+            WHERE checkout_mode='LIVE' AND payment_method='RECEIPT' AND payment_state='UNPAID'
+            GROUP BY state"""))
+        states["RECEIPTS_PENDING"]=conn.execute("""SELECT COUNT(*) FROM bank_receipts r
+            JOIN orders o ON o.id=r.order_id WHERE r.state='PENDING'
+            AND o.checkout_mode='LIVE' AND o.payment_method='RECEIPT'""").fetchone()[0]
+        eligible="""FROM orders o WHERE o.checkout_mode='LIVE'
+            AND o.payment_method='RECEIPT' AND o.payment_state='PAID'
+            AND o.state='PENDING_PAYMENT' AND o.price_toman>0
+            AND EXISTS (SELECT 1 FROM bank_receipts r WHERE r.order_id=o.id
+                        AND r.state='APPROVED' AND r.reviewer_id>0)"""
+        states["PAID"],states["TOTAL_TOMAN"]=conn.execute(
+            "SELECT COUNT(*),COALESCE(SUM(o.price_toman),0) "+eligible).fetchone()
+        for phase,count,amount in conn.execute(
+                "SELECT o.fulfillment_state,COUNT(*),SUM(o.price_toman) "+eligible+" GROUP BY o.fulfillment_state"):
+            states[phase]=count
+            states[phase+"_TOMAN"]=amount
+        states["PREVIEW"]=conn.execute("SELECT COUNT(*) FROM orders WHERE checkout_mode='PREVIEW'").fetchone()[0]
+        conn.commit()
+        return customers,states
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 def reprice(conn, *, product_id, price_toman):
@@ -156,11 +182,22 @@ class RetailAdmin:
             elif data == "report":
                 customers, states = await self.call(report)
                 await q.edit_message_text(
-                    f"گزارش آزمایشی فروشگاه\nمشتریان: {customers}\n"
+                    f"گزارش مستقل فروشگاه | از ابتدا\n\n"
+                    f"مبلغ ناخالص تأییدشده: {states.get('TOTAL_TOMAN',0):,} تومان\n"
+                    f"مشتریان دارای سفارش: {customers}\n"
+                    f"پرداخت تأییدشده: {states.get('PAID',0)}\n"
+                    f"تحویل‌شده: {states.get('DELIVERED',0)}\n"
+                    f"مبلغ تحویل‌شده: {states.get('DELIVERED_TOMAN',0):,} تومان\n"
+                    f"آماده تحویل: {states.get('READY',0)}\n"
+                    f"در حال ساخت: {states.get('RUNNING',0)}\n"
+                    f"در انتظار ساخت: {states.get('WAITING',0)}\n"
+                    f"نیازمند بررسی: {states.get('HOLD',0)}\n"
+                    f"مبلغ نیازمند بررسی: {states.get('HOLD_TOMAN',0):,} تومان\n"
                     f"در انتظار پرداخت: {states.get('PENDING_PAYMENT',0)}\n"
                     f"لغو شده: {states.get('CANCELED',0)}\n"
-                    f"پرداخت تأییدشده: {states.get('PAID',0)}\n"
-                    f"رسید در انتظار: {states.get('RECEIPTS_PENDING',0)}",
+                    f"رسید در انتظار: {states.get('RECEIPTS_PENDING',0)}\n"
+                    f"سفارش‌های پیش‌نمایش (جدا): {states.get('PREVIEW',0)}\n\n"
+                    "مبالغ بر اساس تأیید دستی رسید هستند؛ در محیط تست درآمد واقعی محسوب نمی‌شوند.",
                     reply_markup=back())
             elif data=="receipts":
                 items=await self.call(receipts.pending)

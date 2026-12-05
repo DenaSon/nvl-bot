@@ -80,10 +80,10 @@ def audit(retail_path,master_path):
             AND (o.payment_state<>'PAID' OR o.checkout_mode<>'LIVE'
                  OR o.payment_method<>'RECEIPT' OR o.price_toman IS NULL
                  OR o.price_toman<=0 OR b.reviewer_id IS NULL OR b.reviewer_id<=0)""")
-        # Until the change executor is installed, any paid change is a
-        # release blocker, not a new account request.
+        # Unfinished paid changes must be reconciled before release.
         counts["paid_change_orders"]=_count(r,"""SELECT COUNT(*) FROM orders
-            WHERE action IN ('renew','add_volume') AND payment_state='PAID'""")
+            WHERE action IN ('renew','add_volume') AND payment_state='PAID'
+            AND fulfillment_state<>'DELIVERED'""")
         counts["invalid_change_binding"]=_count(r,"""SELECT COUNT(*) FROM orders o
             LEFT JOIN orders s ON s.id=o.source_order_id
             LEFT JOIN retail_change_options c ON c.id=o.change_option_id
@@ -111,7 +111,7 @@ def audit(retail_path,master_path):
         counts["ready_without_verified_core"]=0
         # Cross-database comparison without ATTACH/write-capable connection.
         for oid,op,cid,stype,ref in r.execute("""SELECT id,operation_id,customer_id,service_type,service_ref
-            FROM orders WHERE fulfillment_state IN ('READY','DELIVERED')"""):
+            FROM orders WHERE action='create' AND fulfillment_state IN ('READY','DELIVERED')"""):
             row=m.execute("""SELECT order_id,customer_id,state,service_ref
                 FROM retail_core_operations WHERE operation_id=?""",(op,)).fetchone()
             if not ref or row is None or tuple(row)!=(oid,cid,"SUCCEEDED",ref):
@@ -131,7 +131,29 @@ def audit(retail_path,master_path):
                     AND e.customer_id=s.customer_id AND e.username=s.username
                     AND e.backend_id=s.backend_id""",(ref,op,cid)).fetchone()
             if owner is None or tuple(owner)!=("ACTIVE",stype,0):
-                counts["ready_without_verified_core"]+=1
+                counts["ready_without_verified_core"]+=1 
+        # Historical changes reference the original service, not a new account.
+        counts["change_without_verified_core"]=0
+        for oid,op,cid,stype,ref in r.execute("""SELECT o.id,o.operation_id,o.customer_id,o.service_type,s.service_ref
+            FROM orders o JOIN orders s ON s.id=o.source_order_id
+            WHERE o.action<>'create' AND o.fulfillment_state IN ('READY','DELIVERED')"""):
+            row=m.execute("""SELECT order_id,customer_id,state,service_ref,target_ref
+                FROM retail_core_operations WHERE operation_id=?""",(op,)).fetchone()
+            if not ref or row is None or tuple(row)!=(oid,cid,"SUCCEEDED",ref,ref):
+                counts["change_without_verified_core"]+=1
+                continue
+            if stype in ("v2ray","v2ray_vol"):
+                final=m.execute("""SELECT 1 FROM retail_marzban_execution e
+                    JOIN retail_master_ownership s ON s.service_ref=e.service_ref
+                    WHERE e.operation_id=? AND e.customer_id=? AND e.service_ref=?
+                    AND e.state='FINALIZED' AND s.customer_id=e.customer_id
+                    AND s.username=e.username AND s.backend_id=e.backend_id
+                    AND s.service_type=? AND s.state='ACTIVE'""",(op,cid,ref,stype)).fetchone()
+                if not final:
+                    counts["change_without_verified_core"]+=1
+            else:
+                # The SSH change executor is not installed yet.
+                counts["change_without_verified_core"]+=1
     blockers.extend(k for k,v in checks.items() if not v)
     blockers.extend(k for k,v in counts.items() if k!="active_superadmins" and v)
     if not counts["active_superadmins"]:

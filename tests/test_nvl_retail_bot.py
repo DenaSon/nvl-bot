@@ -174,6 +174,33 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("&lt;b&gt;Test &amp; name&lt;/b&gt;",call.args[0])
         self.assertEqual(call.kwargs["parse_mode"],"HTML")
 
+    async def test_resend_button_only_for_enabled_owner_and_approved_delivery(self):
+        import uuid
+        oid=str(uuid.uuid4())
+        bot.db_call(self.path,store.create_order,telegram_user_id=123,product_id=self.pid,
+            order_id=oid,checkout_mode="LIVE",payment_method="RECEIPT")
+        rid=bot.db_call(self.path,receipts.submit,telegram_user_id=123,order_id=oid,
+            file_unique_id="photo",photo=b"\xff\xd8test\xff\xd9")
+        bot.db_call(self.path,receipts.review,receipt_id=rid,reviewer_id=7,approve=True)
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("UPDATE orders SET fulfillment_state='DELIVERED',service_ref=? WHERE id=?",
+                         ("retail:"+oid,oid))
+        ui=bot.RetailUI(self.path,redelivery_customer_id=123)
+        for instance,expected in ((self.ui,False),(ui,True)):
+            update=self.update(f"retail:order:{oid}")
+            await instance.callback(update,None)
+            keyboard=update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+            callbacks=[b.callback_data for row in keyboard.inline_keyboard for b in row]
+            self.assertEqual(f"retail:resend:{oid}" in callbacks,expected)
+        await ui.callback(self.update(f"retail:resend:{oid}",user=456),None)
+        with sqlite3.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM retail_redelivery").fetchone()[0],0)
+        update=self.update(f"retail:resend:{oid}")
+        await ui.callback(update,None)
+        self.assertIn("درخواست ارسال اطلاعات اتصال ثبت شد",update.callback_query.edit_message_text.call_args.args[0])
+        with sqlite3.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM retail_redelivery").fetchone()[0],1)
+
     def test_refuses_missing_and_legacy_databases(self):
         with self.assertRaises(sqlite3.OperationalError):
             with bot.connect(self.path + ".missing"):

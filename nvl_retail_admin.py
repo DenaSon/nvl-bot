@@ -1,0 +1,184 @@
+"""Optional superadmin-only storefront management in the existing NVL bot.
+
+No Legacy state or schema writes. All management operations use the separate
+Retail database; the existing superadmin authority is read on every update.
+"""
+import asyncio
+import logging
+from pathlib import Path
+import sqlite3
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import CallbackQueryHandler, CommandHandler
+
+import nvl_retail_bot as retail
+import nvl_retail_store as store
+import nvl_retail_core_contract as core
+from nvl_superadmin_access import is_private_superadmin
+
+log = logging.getLogger(__name__)
+_PREFIX = "nvlretailadmin:"
+_HELP = (
+    "مدیریت پلن‌ها\n\n"
+    "ثبت پلن مدت‌دار:\n"
+    "/retail add ssh 30 2 100 نام پلن\n"
+    "/retail add v2ray 30 2 100 نام پلن\n\n"
+    "ثبت پلن حجمی (اعتبار، حجم گیگابایت، قیمت):\n"
+    "/retail add v2ray_vol 30 50 100 نام پلن\n"
+    "اعتبار صفر فقط برای پلن حجمی مجاز است.\n\n"
+    "تغییر قیمت: /retail price شناسه قیمت\n"
+    "توقف فروش: /retail retire شناسه\n\n"
+    "اعداد بالا صرفاً نمونه‌اند. قیمت برحسب ستاره تلگرام است."
+)
+
+
+def menu():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("پلن‌های فعال", callback_data=_PREFIX+"plans:0")],
+        [InlineKeyboardButton("گزارش سفارش‌ها", callback_data=_PREFIX+"report")],
+        [InlineKeyboardButton("مدیریت پلن‌ها", callback_data=_PREFIX+"help")],
+    ])
+
+
+def back():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت", callback_data=_PREFIX+"home")]])
+
+
+def report(conn):
+    store._check(conn)
+    customers = conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
+    states = dict(conn.execute("SELECT state, COUNT(*) FROM orders GROUP BY state"))
+    return customers, states
+
+
+def reprice(conn, *, product_id, price_stars):
+    plan = next((p for p in store.catalog(conn) if p["id"] == product_id), None)
+    if plan is None:
+        raise ValueError("active product not found")
+    if plan["price_stars"] == price_stars:
+        raise ValueError("same price")
+    return store.publish_product(conn, title=plan["title"],
+        service_type=plan["service_type"], duration_days=plan["duration_days"],
+        quota_bytes=plan["quota_bytes"], users_limit=plan["users_limit"],
+        price_stars=price_stars, replaces_id=product_id)
+
+
+def parse_action(args):
+    """Parse only the management commands listed in the help screen."""
+    if len(args) >= 6 and args[0] == "add":
+        kind = args[1]
+        duration, quantity, price = map(int, args[2:5])
+        title = " ".join(args[5:])
+        if kind == "v2ray_vol":
+            core._integer(quantity, "quota_gib")
+            quota, users = quantity * 1024**3, None
+        elif kind in ("ssh", "v2ray"):
+            quota, users = None, quantity
+        else:
+            raise ValueError("invalid service type")
+        return "add", store.publish_product, dict(title=title, service_type=kind,
+            duration_days=duration, quota_bytes=quota, users_limit=users, price_stars=price)
+    if len(args) == 3 and args[0] == "price":
+        pid, price = map(int, args[1:])
+        core._integer(pid, "product_id")
+        core._integer(price, "price_stars")
+        return "price", reprice, dict(product_id=pid, price_stars=price)
+    if len(args) == 2 and args[0] == "retire":
+        pid = int(args[1])
+        core._integer(pid, "product_id")
+        return "retire", store.retire_product, dict(product_id=pid)
+    raise ValueError("invalid action")
+
+
+class RetailAdmin:
+    def __init__(self, master_path, retail_path):
+        self.master_path = master_path
+        self.retail_path = retail_path
+
+    async def allowed(self, update):
+        user, chat = update.effective_user, update.effective_chat
+        if user is None or chat is None:
+            return False
+        return await asyncio.to_thread(is_private_superadmin,
+            self.master_path, user.id, chat.id, chat.type)
+
+    async def call(self, fn, **kwargs):
+        return await asyncio.to_thread(retail.db_call, self.retail_path, fn, **kwargs)
+
+    async def command(self, update, context):
+        if not await self.allowed(update):
+            return
+        msg = update.effective_message
+        if msg is None:
+            return
+        if not context.args:
+            await msg.reply_text("مدیریت فروشگاه NVL\nنسخه آزمایشی", reply_markup=menu())
+            return
+        try:
+            action, fn, kwargs = parse_action(context.args)
+            value = await self.call(fn, **kwargs)
+            if action == "retire":
+                result = "فروش پلن متوقف شد." if value else "پلن فعال یافت نشد."
+            else:
+                result = f"پلن با شناسه {value} ثبت شد."
+            log.info("RETAIL_ADMIN actor=%s action=%s product_id=%s result=%s",
+                     update.effective_user.id, action, kwargs.get("product_id", value), value)
+            await msg.reply_text(result, reply_markup=menu())
+        except (ValueError, core.OperationConflict):
+            await msg.reply_text("اطلاعات نامعتبر است یا پلن در دسترس نیست.\n\n"+_HELP)
+        except (sqlite3.Error, RuntimeError, OSError):
+            log.warning("RETAIL_ADMIN_DB_UNAVAILABLE")
+            await msg.reply_text("فروشگاه در دسترس نیست. عملیات انجام نشد.")
+
+    async def callback(self, update, context):
+        q = update.callback_query
+        if not await self.allowed(update):
+            await q.answer("دسترسی مجاز نیست.", show_alert=True)
+            return
+        await q.answer()
+        data = q.data.removeprefix(_PREFIX)
+        try:
+            if data == "home":
+                await q.edit_message_text("مدیریت فروشگاه NVL", reply_markup=menu())
+            elif data == "help":
+                await q.edit_message_text(_HELP, reply_markup=back())
+            elif data == "report":
+                customers, states = await self.call(report)
+                await q.edit_message_text(
+                    f"گزارش آزمایشی فروشگاه\nمشتریان: {customers}\n"
+                    f"در انتظار پرداخت: {states.get('PENDING_PAYMENT',0)}\n"
+                    f"لغو شده: {states.get('CANCELED',0)}\n\nپرداخت واقعی فعال نیست.",
+                    reply_markup=back())
+            elif data.startswith("plans:"):
+                page = int(data.removeprefix("plans:"))
+                if not 0 <= page <= 100000:
+                    raise ValueError("invalid page")
+                plans = await self.call(store.catalog)
+                start = page * 8
+                lines = [f"#{p['id']} | {p['title']}\n{p['price_stars']} ستاره"
+                         for p in plans[start:start+8]]
+                buttons = []
+                nav = []
+                if page > 0:
+                    nav.append(InlineKeyboardButton("قبلی", callback_data=_PREFIX+f"plans:{page-1}"))
+                if start+8 < len(plans):
+                    nav.append(InlineKeyboardButton("بعدی", callback_data=_PREFIX+f"plans:{page+1}"))
+                if nav:
+                    buttons.append(nav)
+                buttons.append([InlineKeyboardButton("بازگشت", callback_data=_PREFIX+"home")])
+                await q.edit_message_text("\n\n".join(lines) or "پلن فعالی وجود ندارد.",
+                    reply_markup=InlineKeyboardMarkup(buttons))
+        except (ValueError, sqlite3.Error, RuntimeError, OSError):
+            log.warning("RETAIL_ADMIN_REQUEST_UNAVAILABLE")
+            await q.edit_message_text("فروشگاه در دسترس نیست.", reply_markup=back())
+
+
+def register(app, *, master_path, retail_path):
+    if not retail_path or not Path(retail_path).is_absolute():
+        raise ValueError("explicit absolute Retail DB path required")
+    if Path(retail_path).resolve() == Path(master_path).resolve():
+        raise ValueError("Retail database must be separate")
+    ui = RetailAdmin(master_path, retail_path)
+    app.add_handler(CommandHandler("retail", ui.command))
+    app.add_handler(CallbackQueryHandler(ui.callback, pattern=r"^nvlretailadmin:"))
+    return ui

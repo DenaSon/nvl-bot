@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import nvl_retail_admin as admin
 import nvl_retail_store as store
 import nvl_retail_bot as retail
+import nvl_retail_receipts as receipts
 
 
 class AdminTests(unittest.IsolatedAsyncioTestCase):
@@ -32,7 +33,7 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
             effective_chat=SimpleNamespace(id=user,type=chat_type),
             effective_message=SimpleNamespace(reply_text=AsyncMock()),
             callback_query=SimpleNamespace(data=data,answer=AsyncMock(),
-                edit_message_text=AsyncMock()))
+                edit_message_text=AsyncMock(),edit_message_caption=AsyncMock()))
 
     async def command(self, args, **kwargs):
         update = self.update(**kwargs)
@@ -65,13 +66,13 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         old=self.catalog()[0]["id"]
         import uuid
         retail.db_call(self.path,store.create_order,telegram_user_id=800,
-            product_id=old,order_id=str(uuid.uuid4()))
+            product_id=old,order_id=str(uuid.uuid4()),payment_method="RECEIPT")
         await self.command(f"price {old} 200")
         new=self.catalog()[0]
         self.assertNotEqual(new["id"],old)
-        self.assertEqual(new["price_stars"],200)
+        self.assertEqual(new["price_toman"],200)
         orders=retail.db_call(self.path,store.customer_orders,telegram_user_id=800)
-        self.assertEqual(orders[0]["price_stars"],100)
+        self.assertEqual(orders[0]["price_toman"],100)
         await self.command(f"retire {new['id']}")
         self.assertEqual(self.catalog(),[])
 
@@ -86,6 +87,21 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         update=await self.command("add ssh 30 2 100 test")
         self.assertIn("در دسترس نیست",update.effective_message.reply_text.call_args.args[0])
         self.assertFalse(Path(self.ui.retail_path).exists())
+
+    async def test_receipt_review_authorization(self):
+        await self.command("add ssh 30 1 125000 test")
+        import uuid
+        order=retail.db_call(self.path,store.create_order,telegram_user_id=800,
+            product_id=self.catalog()[0]["id"],order_id=str(uuid.uuid4()),
+            checkout_mode="LIVE",payment_method="RECEIPT")
+        rid=retail.db_call(self.path,receipts.submit,telegram_user_id=800,
+            order_id=order["id"],file_unique_id="photo",photo=b"\xff\xd8test\xff\xd9")
+        data=f"nvlretailadmin:approve:{rid}"
+        await self.ui.callback(self.update(user=456,data=data),None)
+        self.assertEqual(len(retail.db_call(self.path,receipts.pending)),1)
+        await self.ui.callback(self.update(data=data),None)
+        self.assertEqual(retail.db_call(self.path,receipts.pending),[])
+        self.assertEqual(retail.db_call(self.path,store.customer_orders,telegram_user_id=800)[0]["payment_state"],"PAID")
 
     def test_registration_is_namespaced_and_rejects_master_path(self):
         app=Mock()

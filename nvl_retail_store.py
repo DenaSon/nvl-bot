@@ -11,7 +11,7 @@ import uuid
 import nvl_retail_core_contract as core
 
 APP_ID = 0x4E564C52  # NVLR
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 def _upgrade_v1(conn):
@@ -90,6 +90,28 @@ def _upgrade_v5(conn):
         state TEXT NOT NULL CHECK(state IN ('PENDING','SENT','FAILED'))
     )""")
     conn.execute("CREATE INDEX retail_redelivery_pending ON retail_redelivery(state,requested_at)")
+    conn.execute("PRAGMA user_version=6")
+
+
+def _upgrade_v6(conn):
+    # Independent immutable prices for changes. A change order must never be
+    # interpreted as a new account by the existing fulfillment worker.
+    conn.execute("""CREATE TABLE retail_change_options (
+        id INTEGER PRIMARY KEY,
+        service_type TEXT NOT NULL CHECK(service_type IN ('ssh','v2ray','v2ray_vol')),
+        action TEXT NOT NULL CHECK(action IN ('renew','add_volume')),
+        quantity INTEGER NOT NULL CHECK(quantity>0),
+        price_toman INTEGER NOT NULL CHECK(price_toman>0),
+        active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CHECK ((action='renew' AND service_type IN ('ssh','v2ray'))
+            OR (action='add_volume' AND service_type='v2ray_vol'))
+    )""")
+    conn.execute("""ALTER TABLE orders ADD COLUMN action TEXT NOT NULL DEFAULT 'create'
+        CHECK(action IN ('create','renew','add_volume'))""")
+    conn.execute("ALTER TABLE orders ADD COLUMN source_order_id TEXT REFERENCES orders(id)")
+    conn.execute("ALTER TABLE orders ADD COLUMN change_option_id INTEGER REFERENCES retail_change_options(id)")
+    conn.execute("CREATE INDEX retail_change_source ON orders(source_order_id,state,fulfillment_state)")
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -105,7 +127,7 @@ def initialize(conn):
         tables = {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
         expected = {"customers", "products", "orders"}
-        if app_id == APP_ID and version == SCHEMA_VERSION and tables == expected | {"payments","receipt_settings","bank_receipts","receipt_admin_notices","retail_redelivery"}:
+        if app_id == APP_ID and version == SCHEMA_VERSION and tables == expected | {"payments","receipt_settings","bank_receipts","receipt_admin_notices","retail_redelivery","retail_change_options"}:
             conn.commit()
             return
         if app_id == APP_ID and version == 1 and tables == expected:
@@ -114,6 +136,7 @@ def initialize(conn):
             _upgrade_v3(conn)
             _upgrade_v4(conn)
             _upgrade_v5(conn)
+            _upgrade_v6(conn)
             conn.commit()
             return
         if app_id == APP_ID and version == 2 and tables == expected | {"payments"}:
@@ -121,21 +144,29 @@ def initialize(conn):
             _upgrade_v3(conn)
             _upgrade_v4(conn)
             _upgrade_v5(conn)
+            _upgrade_v6(conn)
             conn.commit()
             return
         if app_id == APP_ID and version == 3 and tables == expected | {"payments","receipt_settings","bank_receipts"}:
             _upgrade_v3(conn)
             _upgrade_v4(conn)
             _upgrade_v5(conn)
+            _upgrade_v6(conn)
             conn.commit()
             return
         if app_id == APP_ID and version == 4 and tables == expected | {"payments","receipt_settings","bank_receipts"}:
             _upgrade_v4(conn)
             _upgrade_v5(conn)
+            _upgrade_v6(conn)
             conn.commit()
             return
         if app_id == APP_ID and version == 5 and tables == expected | {"payments","receipt_settings","bank_receipts","receipt_admin_notices"}:
             _upgrade_v5(conn)
+            _upgrade_v6(conn)
+            conn.commit()
+            return
+        if app_id == APP_ID and version == 6 and tables == expected | {"payments","receipt_settings","bank_receipts","receipt_admin_notices","retail_redelivery"}:
+            _upgrade_v6(conn)
             conn.commit()
             return
         if app_id != 0 or version != 0 or tables:
@@ -180,6 +211,7 @@ def initialize(conn):
         _upgrade_v3(conn)
         _upgrade_v4(conn)
         _upgrade_v5(conn)
+        _upgrade_v6(conn)
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -275,7 +307,7 @@ def create_order(conn, *, telegram_user_id, product_id, order_id, checkout_mode=
             JOIN customers c ON c.id=o.customer_id WHERE o.id=?""", (order_id,))
         if existing:
             row = existing[0]
-            if (row["telegram_user_id"] != telegram_user_id or row["product_id"] != product_id
+            if (row["action"] != "create" or row["telegram_user_id"] != telegram_user_id or row["product_id"] != product_id
                     or row["checkout_mode"] != checkout_mode or row["payment_method"] != payment_method):
                 raise core.OperationConflict("order identity conflict")
             return row

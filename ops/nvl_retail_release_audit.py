@@ -80,6 +80,19 @@ def audit(retail_path,master_path):
             AND (o.payment_state<>'PAID' OR o.checkout_mode<>'LIVE'
                  OR o.payment_method<>'RECEIPT' OR o.price_toman IS NULL
                  OR o.price_toman<=0 OR b.reviewer_id IS NULL OR b.reviewer_id<=0)""")
+        # Until the change executor is installed, any paid change is a
+        # release blocker, not a new account request.
+        counts["paid_change_orders"]=_count(r,"""SELECT COUNT(*) FROM orders
+            WHERE action IN ('renew','add_volume') AND payment_state='PAID'""")
+        counts["invalid_change_binding"]=_count(r,"""SELECT COUNT(*) FROM orders o
+            LEFT JOIN orders s ON s.id=o.source_order_id
+            LEFT JOIN retail_change_options c ON c.id=o.change_option_id
+            WHERE (o.action='create' AND (o.source_order_id IS NOT NULL OR o.change_option_id IS NOT NULL))
+            OR (o.action<>'create' AND (s.id IS NULL OR c.id IS NULL
+                OR s.action<>'create' OR s.customer_id<>o.customer_id
+                OR s.service_type<>o.service_type OR c.service_type<>o.service_type
+                OR c.action<>o.action OR o.price_toman IS NULL OR c.price_toman<>o.price_toman
+                OR o.service_ref IS NOT NULL))""")
         counts["held_orders"]=_count(r,"SELECT COUNT(*) FROM orders WHERE fulfillment_state='HOLD'")
         counts["running_orders"]=_count(r,"SELECT COUNT(*) FROM orders WHERE fulfillment_state='RUNNING'")
         counts["held_core_operations"]=_count(m,"SELECT COUNT(*) FROM retail_core_operations WHERE state='HOLD_RECONCILE'")

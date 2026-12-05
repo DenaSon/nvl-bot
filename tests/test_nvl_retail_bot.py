@@ -165,6 +165,15 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(f"retail:receipt:{oid}",callbacks)
         self.assertNotIn("receipt_order",ctx.user_data)
 
+    async def test_rich_plan_escapes_catalog_title(self):
+        pid=bot.db_call(self.path,store.publish_product,title="<b>Test & name</b>",
+            service_type="ssh",duration_days=30,users_limit=1,price_toman=100000)
+        update=self.update(f"retail:plan:{pid}")
+        await self.ui.callback(update,None)
+        call=update.callback_query.edit_message_text.call_args
+        self.assertIn("&lt;b&gt;Test &amp; name&lt;/b&gt;",call.args[0])
+        self.assertEqual(call.kwargs["parse_mode"],"HTML")
+
     def test_refuses_missing_and_legacy_databases(self):
         with self.assertRaises(sqlite3.OperationalError):
             with bot.connect(self.path + ".missing"):

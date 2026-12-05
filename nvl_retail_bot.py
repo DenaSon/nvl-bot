@@ -130,7 +130,9 @@ class RetailUI:
                 rows = orders[:10]
                 content = "\n\n".join(
                     f"{i+1}. {o['title']}\n{(format(o['price_toman'], ',')+' تومان') if o['price_toman'] else 'سفارش قدیمی'} | "
-                    + ("پرداخت تأیید شد؛ در انتظار ساخت" if o["payment_state"]=="PAID"
+                    + ({"WAITING":"پرداخت تأیید شد؛ در انتظار ساخت","RUNNING":"در حال ساخت",
+                        "HOLD":"نیازمند بررسی","READY":"آماده تحویل","DELIVERED":"تحویل داده شد"}
+                        .get(o["fulfillment_state"],"در حال بررسی") if o["payment_state"]=="PAID"
                        else _STATES.get(o['state'], 'در حال بررسی'))
                     for i,o in enumerate(rows))
                 buttons = []

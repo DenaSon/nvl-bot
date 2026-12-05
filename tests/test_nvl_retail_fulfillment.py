@@ -1,0 +1,143 @@
+import asyncio
+import sqlite3
+import unittest
+import uuid
+
+import nvl_retail_store as store
+import nvl_retail_receipts as receipts
+import nvl_retail_fulfillment as fulfillment
+import nvl_retail_master_adapter as master
+import nvl_shared_account_fence as fence
+from test_nvl_retail_master_adapter import Port
+
+
+class FulfillmentTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.db=sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        store.initialize(self.db)
+        self.master=sqlite3.connect(":memory:")
+        self.addCleanup(self.master.close)
+        self.master.execute("PRAGMA foreign_keys=ON")
+        self.master.execute("""CREATE TABLE ssh_accounts (
+          username TEXT PRIMARY KEY,password TEXT,expire_date TEXT,creation_date TEXT,
+          users_limit INTEGER,status TEXT,agent_id INTEGER DEFAULT 0,conn_mode TEXT,
+          service_type TEXT,data_limit REAL,sub_url TEXT,hold_active INTEGER,
+          hold_deadline TEXT,hold_duration_days INTEGER)""")
+        master.install_schema(self.master)
+        fence.install_schema(self.master)
+        self.master.commit()
+        self.ready=True
+        self.authorized=True
+        self.worker=fulfillment.MarzbanFulfillment(
+            adapter_options=dict(backend_id="mb:fixture",calendar_zone="UTC",
+                subscription_base="https://sub.example.test",
+                approved_subscription_origins=["https://sub.example.test"],
+                authorize=lambda *a:self.authorized),
+            inbound_tags=["a"],ready=lambda:self.ready)
+        self.port=Port()
+        self.sent=[]
+
+    def order(self,service_type="v2ray",mode="LIVE",approved=True):
+        pid=store.publish_product(self.db,title="test",service_type=service_type,
+            duration_days=0 if service_type=="v2ray_vol" else 30,
+            users_limit=None if service_type=="v2ray_vol" else 2,
+            quota_bytes=10*1024**3 if service_type=="v2ray_vol" else None,
+            price_toman=125000)
+        row=store.create_order(self.db,telegram_user_id=123,product_id=pid,
+            order_id=str(uuid.uuid4()),checkout_mode=mode,payment_method="RECEIPT")
+        if approved:
+            rid=receipts.submit(self.db,telegram_user_id=123,order_id=row["id"],
+                file_unique_id=row["id"],photo=b"\xff\xd8"+row["id"].encode()+b"\xff\xd9")
+            receipts.review(self.db,receipt_id=rid,reviewer_id=7,approve=True)
+        return row
+
+    async def process(self,row):
+        return await self.worker.process(self.db,self.master,row["id"],self.port)
+
+    def state(self,row):
+        return self.db.execute("SELECT fulfillment_state FROM orders WHERE id=?",(row["id"],)).fetchone()[0]
+
+    async def send(self,uid,link):
+        self.sent.append((uid,link))
+        return True
+
+    async def test_approved_purchase_and_delivery_once(self):
+        row=self.order()
+        self.assertEqual(fulfillment.pending(self.db),[row["id"]])
+        self.assertEqual(await self.process(row),"READY")
+        self.assertEqual(await self.process(row),"NOT_CLAIMED")
+        self.assertEqual(self.port.calls.count("create"),1)
+        self.assertTrue(await self.worker.deliver(self.db,self.master,row["id"],self.send))
+        self.assertEqual(self.state(row),"DELIVERED")
+        self.assertEqual(self.sent,[(123,"https://sub.example.test/sub/fixture")])
+        self.assertFalse(await self.worker.deliver(self.db,self.master,row["id"],self.send))
+
+    async def test_volume_order(self):
+        row=self.order("v2ray_vol")
+        self.assertEqual(await self.process(row),"READY")
+        self.assertEqual(self.port.payload["data_limit"],10*1024**3)
+
+    async def test_unpaid_preview_and_ssh_not_dispatched(self):
+        rows=[self.order(approved=False),self.order(mode="PREVIEW",approved=False),self.order("ssh")]
+        for row in rows:
+            self.assertEqual(await self.process(row),"NOT_CLAIMED")
+        self.assertEqual(fulfillment.pending(self.db),[])
+        self.assertEqual(self.port.calls,[])
+
+    async def test_readiness_and_policy(self):
+        row=self.order()
+        self.ready=False
+        self.assertEqual(await self.process(row),"UNAVAILABLE")
+        self.assertEqual(self.state(row),"WAITING")
+        self.ready=True
+        self.authorized=False
+        self.assertEqual(await self.process(row),"HOLD")
+        self.assertEqual(self.port.calls,[])
+        self.assertEqual(self.master.execute("SELECT COUNT(*) FROM ssh_accounts").fetchone()[0],0)
+
+    async def test_uncertain_create_no_replay(self):
+        row=self.order()
+        async def fail(*a,**kw):
+            self.port.calls.append("create")
+            raise TimeoutError()
+        self.port.create=fail
+        self.assertEqual(await self.process(row),"HOLD")
+        self.assertEqual(await self.process(row),"NOT_CLAIMED")
+        self.assertFalse(await self.worker.deliver(self.db,self.master,row["id"],self.send))
+        self.assertEqual(self.port.calls.count("create"),1)
+
+    async def test_delivery_retry_does_not_create_again(self):
+        row=self.order()
+        await self.process(row)
+        async def fail(*a):
+            raise TimeoutError()
+        self.assertFalse(await self.worker.deliver(self.db,self.master,row["id"],fail))
+        self.assertEqual(self.state(row),"READY")
+        self.assertTrue(await self.worker.deliver(self.db,self.master,row["id"],self.send))
+        self.assertEqual(self.port.calls.count("create"),1)
+
+    async def test_recover_committed_core_without_replay(self):
+        row=self.order()
+        await self.process(row)
+        # Simulate interruption after the Core commit but before Retail commit.
+        self.db.execute("UPDATE orders SET fulfillment_state='RUNNING',service_ref=NULL WHERE id=?",(row["id"],))
+        self.db.commit()
+        self.assertTrue(self.worker.recover_completed(self.db,self.master,row["id"]))
+        self.assertEqual(self.state(row),"READY")
+        self.assertEqual(self.port.calls.count("create"),1)
+
+    async def test_changed_master_link_not_delivered(self):
+        row=self.order()
+        await self.process(row)
+        self.master.execute("UPDATE ssh_accounts SET sub_url='https://unapproved.test/secret'")
+        self.master.commit()
+        self.assertFalse(await self.worker.deliver(self.db,self.master,row["id"],self.send))
+        self.assertEqual(self.sent,[])
+        self.assertEqual(self.state(row),"READY")
+
+    async def test_concurrent_claim(self):
+        row=self.order()
+        first,second=await asyncio.gather(self.process(row),self.process(row))
+        self.assertEqual({first,second},{"READY","NOT_CLAIMED"})
+        self.assertEqual(self.port.calls.count("create"),1)

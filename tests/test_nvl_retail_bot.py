@@ -94,6 +94,86 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         await ui.callback(self.update(f"retail:confirm:{self.pid}"),SimpleNamespace(user_data={}))
         self.assertEqual(self.orders(),[])
 
+    async def test_main_menu_is_minimal(self):
+        update=self.update("retail:home")
+        await self.ui.callback(update,None)
+        call=update.callback_query.edit_message_text.call_args
+        self.assertEqual(call.args[0],"فروشگاه NVL")
+        labels=[b.text for row in call.kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertEqual(labels,["خرید اشتراک","اشتراک‌های من","سفارش‌های من","راهنما"])
+
+    async def test_catalog_pagination_and_hidden_stars_only_product(self):
+        for i in range(9):
+            bot.db_call(self.path,store.publish_product,title=f"SSH {i}",service_type="ssh",
+                duration_days=30,users_limit=1,price_toman=100000+i)
+        hidden=bot.db_call(self.path,store.publish_product,title="hidden",service_type="ssh",
+            duration_days=30,users_limit=1,price_stars=100)
+        seen=[]
+        for data in ("retail:catalog","retail:catalog:1"):
+            update=self.update(data)
+            await self.ui.callback(update,None)
+            keyboard=update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+            seen.extend(b.callback_data for row in keyboard.inline_keyboard for b in row
+                if b.callback_data.startswith("retail:plan:"))
+        self.assertEqual(len(seen),10)
+        self.assertNotIn(f"retail:plan:{hidden}",seen)
+
+    async def test_new_selection_allows_new_order_but_replay_does_not(self):
+        for _ in range(2):
+            update=self.update(f"retail:plan:{self.pid}")
+            await self.ui.callback(update,None)
+            button=update.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0]
+            self.assertLessEqual(len(button.callback_data.encode()),64)
+            for _ in range(2):
+                await self.ui.callback(self.update(button.callback_data),None)
+        self.assertEqual(len(self.orders()),2)
+
+    async def test_order_detail_and_services_owner_scope(self):
+        import uuid
+        for uid in (123,456):
+            oid=str(uuid.uuid4())
+            bot.db_call(self.path,store.create_order,telegram_user_id=uid,product_id=self.pid,
+                order_id=oid,checkout_mode="LIVE",payment_method="RECEIPT")
+            with sqlite3.connect(self.path) as conn:
+                conn.execute("UPDATE orders SET payment_state='PAID',fulfillment_state='DELIVERED',service_ref=? WHERE id=?",
+                    ("retail:"+oid,oid))
+        own=self.orders()[0]["id"]
+        foreign=self.orders(456)[0]["id"]
+        update=self.update("retail:services")
+        await self.ui.callback(update,None)
+        buttons=update.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
+        self.assertIn(f"retail:order:{own}",[b.callback_data for row in buttons for b in row])
+        self.assertNotIn(f"retail:order:{foreign}",[b.callback_data for row in buttons for b in row])
+        update=self.update(f"retail:order:{foreign}")
+        await self.ui.callback(update,None)
+        self.assertIn("در دسترس نیست",update.callback_query.edit_message_text.call_args.args[0])
+
+    async def test_pending_receipt_has_no_cancel_or_pay_again_action(self):
+        bot.db_call(self.path,receipts.set_card,card_number="1234567890123456",card_holder="test")
+        ui=bot.RetailUI(self.path,receipt_checkout=True)
+        ctx=SimpleNamespace(user_data={})
+        await ui.callback(self.update(f"retail:confirm:{self.pid}"),ctx)
+        oid=self.orders()[0]["id"]
+        bot.db_call(self.path,receipts.submit,telegram_user_id=123,order_id=oid,
+            file_unique_id="photo",photo=b"\xff\xd8test\xff\xd9")
+        update=self.update(f"retail:order:{oid}")
+        await ui.callback(update,ctx)
+        call=update.callback_query.edit_message_text.call_args
+        self.assertIn("رسید در انتظار بررسی",call.args[0])
+        callbacks=[b.callback_data for row in call.kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertNotIn(f"retail:cancel:{oid}",callbacks)
+        self.assertNotIn(f"retail:receipt:{oid}",callbacks)
+        self.assertNotIn("receipt_order",ctx.user_data)
+
+    async def test_rich_plan_escapes_catalog_title(self):
+        pid=bot.db_call(self.path,store.publish_product,title="<b>Test & name</b>",
+            service_type="ssh",duration_days=30,users_limit=1,price_toman=100000)
+        update=self.update(f"retail:plan:{pid}")
+        await self.ui.callback(update,None)
+        call=update.callback_query.edit_message_text.call_args
+        self.assertIn("&lt;b&gt;Test &amp; name&lt;/b&gt;",call.args[0])
+        self.assertEqual(call.kwargs["parse_mode"],"HTML")
+
     def test_refuses_missing_and_legacy_databases(self):
         with self.assertRaises(sqlite3.OperationalError):
             with bot.connect(self.path + ".missing"):

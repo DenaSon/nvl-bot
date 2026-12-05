@@ -11,6 +11,7 @@ from pathlib import Path
 import sqlite3
 
 import nvl_retail_store as store
+from nvl_superadmin_access import REVOKED_LEGACY_ADMIN_ID
 
 _MASTER={"ssh_accounts","settings","host_pool","failover_operations",
          "bot_access","retail_core_operations","retail_master_ownership",
@@ -46,7 +47,10 @@ def audit(retail_path,master_path):
     if not rp.is_absolute() or not mp.is_absolute() or rp.samefile(mp):
         raise ValueError("two distinct absolute database files required")
     result={"checks":{},"counts":{},"blockers":[],
-            "production_ready":False,
+            "production_ready":False,"local_data_clear":False,
+            "external_gates":["legacy_account_mutation_coverage",
+                "real_backend_and_relay_validation","release_manifest_and_runtime_isolation",
+                "controlled_purchase_and_delivery_test","owner_approval"],
             "scope":"read-only local data; run with writers stopped or on coordinated backups"}
     checks,counts,blockers=result["checks"],result["counts"],result["blockers"]
     with _read(rp) as r,_read(mp) as m:
@@ -63,7 +67,8 @@ def audit(retail_path,master_path):
         checks["retail_foreign_keys"]=r.execute("PRAGMA foreign_key_check").fetchone() is None
         checks["master_foreign_keys"]=m.execute("PRAGMA foreign_key_check").fetchone() is None
         counts["active_superadmins"]=_count(m,"""SELECT COUNT(DISTINCT telegram_id) FROM bot_access
-            WHERE role='super_admin' AND active=1 AND telegram_id>0""")
+            WHERE role='super_admin' AND active=1 AND telegram_id>0
+            AND telegram_id<>?""",(REVOKED_LEGACY_ADMIN_ID,))
         counts["active_failovers"]=_count(m,"SELECT COUNT(*) FROM failover_operations WHERE upper(status)='RUNNING'")
         counts["preview_paid"]=_count(r,"SELECT COUNT(*) FROM orders WHERE checkout_mode='PREVIEW' AND payment_state='PAID'")
         counts["paid_receipt_without_approval"]=_count(r,"""SELECT COUNT(*) FROM orders o
@@ -86,12 +91,10 @@ def audit(retail_path,master_path):
             LEFT JOIN ssh_accounts a ON a.username=owners.username
             WHERE a.username IS NULL""")
         counts["owner_name_collisions"]=_count(m,"""SELECT COUNT(*) FROM (
-            SELECT lower(username) AS k FROM retail_master_ownership UNION ALL
-            SELECT lower(username) AS k FROM retail_ssh_ownership
-            GROUP BY lower(username)) x JOIN (
-            SELECT lower(username) AS k FROM retail_master_ownership
-            INTERSECT SELECT lower(username) AS k FROM retail_ssh_ownership
-            ) y ON x.k=y.k""")
+            SELECT k FROM (
+                SELECT lower(username) AS k FROM retail_master_ownership UNION ALL
+                SELECT lower(username) AS k FROM retail_ssh_ownership
+            ) GROUP BY k HAVING COUNT(*)>1)""")
         counts["ready_without_verified_core"]=0
         # Cross-database comparison without ATTACH/write-capable connection.
         for oid,op,cid,stype,ref in r.execute("""SELECT id,operation_id,customer_id,service_type,service_ref
@@ -122,9 +125,6 @@ def audit(retail_path,master_path):
         blockers.append("no_active_superadmin")
     result["local_data_clear"]=not blockers
     # Deliberately never promote a passing local snapshot to a release permit.
-    result["external_gates"]=["legacy_account_mutation_coverage",
-        "real_backend_and_relay_validation","release_manifest_and_runtime_isolation",
-        "controlled_purchase_and_delivery_test","owner_approval"]
     return result
 
 

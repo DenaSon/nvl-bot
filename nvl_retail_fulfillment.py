@@ -192,3 +192,17 @@ class MarzbanFulfillment:
             return retail_db.execute("""UPDATE orders SET fulfillment_state='DELIVERED'
                 WHERE id=? AND fulfillment_state='READY' AND service_ref=?""",
                 (order_id,order["service_ref"])).rowcount==1
+
+    async def redeliver(self, retail_db, master_db, order_id, send_private):
+        """Read existing verified ownership; never create or change a service."""
+        order=_load(retail_db,order_id)
+        if not order or order["fulfillment_state"]!="DELIVERED" or self.ready() is not True:
+            return False
+        req=_request(order)
+        link=self._verified_link(master_db,req,order["service_ref"])
+        if link is None:
+            return False
+        try:
+            return await send_private(order["telegram_user_id"],link) is True
+        except Exception:
+            return False

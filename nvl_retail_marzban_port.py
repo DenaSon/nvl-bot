@@ -116,7 +116,7 @@ class HttpxMarzbanTransport:
                 async with session.stream(
                     method, self._base + path, json=json_data,
                     headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
-                    allow_redirects=False,
+                    follow_redirects=False,
                 ) as response:
                     return HttpResult(response.status_code, await _decode(response))
         except Exception:

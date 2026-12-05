@@ -73,6 +73,20 @@ class FulfillmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent,[(123,"https://sub.example.test/sub/fixture")])
         self.assertFalse(await self.worker.deliver(self.db,self.master,row["id"],self.send))
 
+    async def test_redelivery_uses_existing_verified_link(self):
+        row=self.order()
+        self.assertEqual(await self.process(row),"READY")
+        self.assertFalse(await self.worker.redeliver(self.db,self.master,row["id"],self.send))
+        self.assertTrue(await self.worker.deliver(self.db,self.master,row["id"],self.send))
+        self.assertTrue(await self.worker.redeliver(self.db,self.master,row["id"],self.send))
+        self.assertEqual(len(self.sent),2)
+        self.assertEqual(self.port.calls.count("create"),1)
+        self.assertEqual(self.state(row),"DELIVERED")
+        self.master.execute("UPDATE ssh_accounts SET sub_url='https://unapproved.test/secret'")
+        self.master.commit()
+        self.assertFalse(await self.worker.redeliver(self.db,self.master,row["id"],self.send))
+        self.assertEqual(len(self.sent),2)
+
     async def test_volume_order(self):
         row=self.order("v2ray_vol")
         self.assertEqual(await self.process(row),"READY")

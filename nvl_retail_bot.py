@@ -12,6 +12,7 @@ import sqlite3
 import uuid
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
 import nvl_retail_core_contract as core
@@ -207,10 +208,15 @@ class RetailUI:
                 or order["state"]!="PENDING_PAYMENT" or order["payment_state"]!="UNPAID"):
             await q.edit_message_text("سفارش قابل پرداخت نیست.",reply_markup=menu())
             return
+        if order["receipt_state"]=="PENDING":
+            await q.edit_message_text("رسید این سفارش در انتظار بررسی است. دوباره پرداخت نکنید.",reply_markup=menu())
+            return
         context.user_data["receipt_order"] = oid
         await q.edit_message_text(
             f"{plan_text(order)}\n\nشماره کارت: {card[0]}\nبه نام: {card[1]}\n"
-            "پس از پرداخت، تصویر رسید را برای همین سفارش ارسال کنید.",
+            ("رسید قبلی رد شده است. در صورت پرداخت مجدد خودداری کنید و ابتدا وضعیت واریز را بررسی کنید.\n"
+             if order["receipt_state"]=="REJECTED" else "")
+            + "پس از پرداخت، تصویر رسید را برای همین سفارش ارسال کنید.",
             reply_markup=InlineKeyboardMarkup([[home_button()]]))
 
     async def photo(self,update,context):
@@ -235,7 +241,7 @@ class RetailUI:
         except (ValueError,core.OperationConflict):
             await msg.reply_text("رسید قابل ثبت نیست؛ سفارش و تصویر را بررسی کنید.",reply_markup=menu())
             return
-        except (sqlite3.Error,RuntimeError,OSError):
+        except (sqlite3.Error,RuntimeError,OSError,TelegramError):
             await msg.reply_text("ثبت رسید موقتاً در دسترس نیست.",reply_markup=menu())
             return
         context.user_data.pop("receipt_order",None)

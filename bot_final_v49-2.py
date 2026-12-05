@@ -32683,6 +32683,14 @@ if __name__ == '__main__':
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("marzban_monitor", cmd_marzban_monitor))
     app.add_handler(CommandHandler("daily_business_report", cmd_daily_business_report))
+    # Optional Retail management; keep existing admin/agent routing unchanged.
+    if os.environ.get("NVL_RETAIL_ADMIN_ENABLED") == "1":
+        try:
+            from nvl_retail_admin import register as register_retail_admin
+            register_retail_admin(app, master_path=DB_PATH,
+                                  retail_path=os.environ.get("NVL_RETAIL_DB"))
+        except Exception:
+            log.error("RETAIL_ADMIN_UNAVAILABLE")
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
     app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
     app.add_handler(CallbackQueryHandler(callback_handler))

@@ -63,13 +63,14 @@ def acquire_in_transaction(conn, username, *, actor, operation_id):
         raise ValueError("invalid operation identifier")
     lease = Lease(key, actor, operation_id, secrets.token_hex(32))
     if actor == 'legacy':
-        exists = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='retail_master_ownership'"
-        ).fetchone()
-        if exists and conn.execute(
-            "SELECT 1 FROM retail_master_ownership WHERE lower(username)=?", (key,)
-        ).fetchone():
-            raise FenceConflict("account is reserved for retail")
+        for table in ("retail_master_ownership", "retail_ssh_ownership"):
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+            ).fetchone()
+            if exists and conn.execute(
+                f"SELECT 1 FROM {table} WHERE lower(username)=?", (key,)
+            ).fetchone():
+                raise FenceConflict("account is reserved for retail")
     try:
         conn.execute("""
             INSERT INTO nvl_shared_account_fence(username_key,actor,operation_id,token)

@@ -105,12 +105,12 @@ class JournalTests(unittest.TestCase):
         self.assertIsNone(core.get_operation(self.conn, op, owner + 1))
         self.assertFalse(self.tx(core.claim, op, owner + 1))
         self.assertTrue(self.tx(core.claim, op, owner))
-        with sqlite3.connect(self.path) as second:
-            try:
-                self.assertFalse(self.tx(core.claim, op, owner, conn=second))
-                self.assertEqual(core.get_operation(second, op, owner).state, "RUNNING")
-            finally:
-                second.close()
+        second = sqlite3.connect(self.path)
+        try:
+            self.assertFalse(self.tx(core.claim, op, owner, conn=second))
+            self.assertEqual(core.get_operation(second, op, owner).state, "RUNNING")
+        finally:
+            second.close()
 
     def test_verified_success_replay_and_wrong_owner(self):
         self.register()

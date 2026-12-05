@@ -110,7 +110,7 @@ def customer_order_list(conn, *, telegram_user_id, delivered=False, page=0):
     """Owner-scoped pages; no credentials or Core reads in the public bot."""
     store._check(conn)
     core._integer(telegram_user_id, "telegram_user_id")
-    suffix = (" AND o.checkout_mode='LIVE' AND o.payment_state='PAID'"
+    suffix = (" AND o.action='create' AND o.checkout_mode='LIVE' AND o.payment_state='PAID'"
               " AND o.fulfillment_state='DELIVERED' AND o.service_ref IS NOT NULL") if delivered else ""
     where = " FROM orders o JOIN customers c ON c.id=o.customer_id WHERE c.telegram_user_id=?" + suffix
     total = conn.execute("SELECT COUNT(*)"+where,(telegram_user_id,)).fetchone()[0]
@@ -135,9 +135,14 @@ def customer_order_detail(conn, *, telegram_user_id, order_id):
 def plan_text(plan):
     lines = [f"<b>{escape(plan['title'])}</b>", "", f"نوع: {_TYPES[plan['service_type']]}"]
     days = plan["duration_days"]
-    lines.append(f"اعتبار: {days} روز" if days else "اعتبار: بدون محدودیت زمانی")
+    action=plan.get("action","create")
+    if action=="renew":
+        lines.append(f"مدت تمدید: {days} روز")
+    elif action=="create":
+        lines.append(f"اعتبار: {days} روز" if days else "اعتبار: بدون محدودیت زمانی")
     if plan["quota_bytes"] is not None:
-        lines.append(f"حجم: {plan['quota_bytes'] / 1024**3:g} گیگابایت")
+        label="حجم افزوده" if action=="add_volume" else "حجم"
+        lines.append(f"{label}: {plan['quota_bytes'] / 1024**3:g} گیگابایت")
     if plan["users_limit"] is not None:
         lines.append(f"تعداد کاربر: {plan['users_limit']}")
     lines.extend(["", f"مبلغ: <b>{money(plan.get('price_toman'))}</b>"])
@@ -227,7 +232,7 @@ class RetailUI:
                     return
                 buttons=[]
                 notice=""
-                if (uid==self.redelivery_customer_id and order["checkout_mode"]=="LIVE"
+                if (order["action"]=="create" and uid==self.redelivery_customer_id and order["checkout_mode"]=="LIVE"
                         and order["payment_method"]=="RECEIPT" and order["payment_state"]=="PAID"
                         and order["fulfillment_state"]=="DELIVERED" and order["service_ref"]
                         and order["receipt_state"]=="APPROVED"):
@@ -237,10 +242,10 @@ class RetailUI:
                         notice="\nارسال ناموفق بود؛ دوباره تلاش کنید."
                 if (order["state"]=="PENDING_PAYMENT" and order["payment_state"]=="UNPAID"
                         and order["receipt_state"]!="PENDING" and order["checkout_id"] is None):
-                    if self.receipt_checkout and order["checkout_mode"]=="LIVE" and order["payment_method"]=="RECEIPT":
+                    if order["action"]=="create" and self.receipt_checkout and order["checkout_mode"]=="LIVE" and order["payment_method"]=="RECEIPT":
                         buttons.append([InlineKeyboardButton("ارسال رسید",callback_data=f"retail:receipt:{oid}")])
                     buttons.append([InlineKeyboardButton("لغو سفارش",callback_data=f"retail:cancel:{oid}")])
-                if order["fulfillment_state"]=="DELIVERED":
+                if order["action"]=="create" and order["fulfillment_state"]=="DELIVERED":
                     kind="ssh" if order["service_type"]=="ssh" else "v2ray"
                     buttons.append([InlineKeyboardButton("آموزش اتصال",callback_data=f"retail:help:{kind}")])
                 buttons.append([InlineKeyboardButton("سفارش‌های من",callback_data="retail:orders")])
@@ -329,7 +334,7 @@ class RetailUI:
             return
         order = await self.read(receipts.order,telegram_user_id=uid,order_id=oid)
         card = await self.read(receipts.card)
-        if (not order or not card or order["checkout_mode"]!="LIVE"
+        if (not order or order["action"]!="create" or not card or order["checkout_mode"]!="LIVE"
                 or order["state"]!="PENDING_PAYMENT" or order["payment_state"]!="UNPAID"):
             await q.edit_message_text("سفارش قابل پرداخت نیست.",reply_markup=menu())
             return

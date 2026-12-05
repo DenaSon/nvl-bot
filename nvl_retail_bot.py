@@ -21,7 +21,6 @@ import nvl_retail_receipts as receipts
 
 _NAMESPACE = uuid.UUID("61ccda5a-9b07-4c5d-82b5-95694f85da5b")
 _TYPES = {"ssh": "SSH", "v2ray": "V2Ray نامحدود", "v2ray_vol": "V2Ray حجمی"}
-_STATES = {"PENDING_PAYMENT": "در انتظار پرداخت", "CANCELED": "لغو شده"}
 
 
 def private_user(update):
@@ -155,6 +154,8 @@ class RetailUI:
     async def start(self, update, context):
         if private_user(update) is None:
             return
+        if context is not None:
+            context.user_data.pop("receipt_order",None)
         await update.effective_message.reply_text(
             "به فروشگاه NVL خوش آمدید.",
             reply_markup=menu())
@@ -168,7 +169,7 @@ class RetailUI:
         await q.answer()
         data = q.data
         # A receipt is only associated with the explicitly selected order.
-        if context is not None and not data.startswith("retail:receipt:"):
+        if context is not None:
             context.user_data.pop("receipt_order",None)
         try:
             if data == "retail:home":

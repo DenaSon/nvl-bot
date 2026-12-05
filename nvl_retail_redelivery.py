@@ -9,7 +9,7 @@ import uuid
 import nvl_retail_core_contract as core
 import nvl_retail_store as store
 
-_ELIGIBLE = """o.checkout_mode='LIVE' AND o.payment_method='RECEIPT'
+_ELIGIBLE = """o.action='create' AND o.checkout_mode='LIVE' AND o.payment_method='RECEIPT'
     AND o.payment_state='PAID' AND o.state='PENDING_PAYMENT'
     AND o.fulfillment_state='DELIVERED' AND o.service_ref IS NOT NULL
     AND EXISTS (SELECT 1 FROM bank_receipts b WHERE b.order_id=o.id

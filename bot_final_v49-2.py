@@ -1951,7 +1951,7 @@ def _get_super_admin_stats(aid=None):
         else:
             cr_tdy, cr_yest, cr_week, cr_month = 0, 0, 0, 0
             rn_tdy, rn_yest, rn_week, rn_month, rn_last_month = 0, 0, 0, 0, 0
-            creations = c.execute("SELECT creation_date FROM ssh_accounts WHERE agent_id=0 AND status != '⏳ درحال ساخت'").fetchall()
+            creations = c.execute("SELECT creation_date FROM ssh_accounts WHERE agent_id=0 AND status != '⏳ درحال ساخت'" + _legacy_sales_account_filter(c)).fetchall()
             for (cd,) in creations:
                 if not cd: continue
                 if cd[:10] == today: cr_tdy += 1
@@ -1977,6 +1977,15 @@ def _get_super_admin_stats(aid=None):
                 except: pass
             return cr_tdy, cr_yest, cr_week, cr_month, rn_tdy, rn_yest, rn_week, rn_month, rn_last_month
 # --- توابع دیتابیس ---
+def _legacy_sales_account_filter(conn):
+    """Exclude Retail ownership from Legacy sales reports, not network totals."""
+    clauses = []
+    for table in ("retail_master_ownership", "retail_ssh_ownership"):
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            clauses.append(f" AND NOT EXISTS (SELECT 1 FROM {table} r WHERE r.username=ssh_accounts.username)")
+    return "".join(clauses)
+
+
 def _db_get_setting(k, d):
     with db_conn() as conn:
         row = conn.execute("SELECT value FROM settings WHERE key=?", (k,)).fetchone()
@@ -32190,14 +32199,15 @@ async def _build_daily_sales_report_csv(report_date_str: str):
             grand_total_today = 0
             active_sellers = 0
             # ردیف مخصوص فروش مستقیم ادمین (agent_id = 0)
+            legacy_filter = _legacy_sales_account_filter(conn)
             for aid, name in [(0, "مستقیم توسط ادمین")] + [(a[0], a[1]) for a in agents]:
                 today_cnt = c.execute(
-                    "SELECT COUNT(*) FROM ssh_accounts WHERE creation_date = ? AND agent_id = ? AND status != '⏳ درحال ساخت'",
+                    "SELECT COUNT(*) FROM ssh_accounts WHERE creation_date = ? AND agent_id = ? AND status != '⏳ درحال ساخت'" + legacy_filter,
                     (report_date_str, aid)).fetchone()[0]
                 total_cnt = c.execute(
-                    "SELECT COUNT(*) FROM ssh_accounts WHERE agent_id = ? AND status != '⏳ درحال ساخت'", (aid,)).fetchone()[0]
+                    "SELECT COUNT(*) FROM ssh_accounts WHERE agent_id = ? AND status != '⏳ درحال ساخت'" + legacy_filter, (aid,)).fetchone()[0]
                 active_cnt = c.execute(
-                    "SELECT COUNT(*) FROM ssh_accounts WHERE agent_id = ? AND status = '🟢 فعال'", (aid,)).fetchone()[0]
+                    "SELECT COUNT(*) FROM ssh_accounts WHERE agent_id = ? AND status = '🟢 فعال'" + legacy_filter, (aid,)).fetchone()[0]
                 if today_cnt > 0 or total_cnt > 0:
                     rows.append((name, today_cnt, total_cnt, active_cnt))
                     grand_total_today += today_cnt

@@ -1458,7 +1458,17 @@ def init_db():
         # و تکمیل نهایی) کرش کند یا ری‌استارت شود، یک ردیف با وضعیت «⏳ درحال ساخت» باقی می‌ماند که
         # یوزرنیمش را برای همیشه اشغال نگه می‌دارد. چون چنین ردیفی هرگز نمی‌تواند واقعاً «در حال پردازش»
         # در یک پردازش تازه‌شروع‌شده باشد، در ابتدای هر اجرا حذف می‌شود تا آن یوزرنیم‌ها آزاد شوند.
-        n_cleaned = c.execute("DELETE FROM ssh_accounts WHERE status='⏳ درحال ساخت'").rowcount
+        # Retail's durable reservations are not orphaned merely because the
+        # administrative bot restarted. The optional schema is installed only
+        # by a separately approved retail migration.
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='retail_master_ownership'").fetchone():
+            n_cleaned = c.execute("""
+                DELETE FROM ssh_accounts WHERE status='⏳ درحال ساخت'
+                AND NOT EXISTS (SELECT 1 FROM retail_master_ownership r
+                                WHERE r.username=ssh_accounts.username)
+            """).rowcount
+        else:
+            n_cleaned = c.execute("DELETE FROM ssh_accounts WHERE status='⏳ درحال ساخت'").rowcount
         if n_cleaned:
             log.warning("%s ردیف رزرو نیمه‌کاره (باقی‌مانده از اجرای قبلی) پاک‌سازی شد.", n_cleaned)
         

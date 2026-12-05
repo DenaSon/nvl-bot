@@ -150,11 +150,11 @@ def _begin(conn):
     conn.execute("BEGIN IMMEDIATE")
 
 
-def _dispatch(conn, operation_id, customer_id, backend_id):
+def _dispatch(conn, operation_id, customer_id, backend_id, before_dispatch=None):
     """Atomically claim and persist DISPATCHED; no retry on crash."""
     _begin(conn)
     try:
-        row = conn.execute("""SELECT e.backend_id,e.intent_json,o.request_json
+        row = conn.execute("""SELECT e.backend_id,e.intent_json,o.request_json,e.username,e.service_ref
                             FROM retail_marzban_execution e JOIN retail_core_operations o
                             ON o.operation_id=e.operation_id AND o.customer_id=e.customer_id
                             WHERE e.operation_id=? AND e.customer_id=? AND e.state='PREPARED'""",
@@ -171,6 +171,8 @@ def _dispatch(conn, operation_id, customer_id, backend_id):
             intent = verify.CreateIntent(**data)
         else:
             intent = verify.ChangeIntent(**data)
+        if before_dispatch is not None and before_dispatch(conn, req, backend_id, row[3], row[4]) is not True:
+            raise AdmissionDenied("dispatch not admitted")
         if not core.claim(conn, operation_id, customer_id):
             raise core.OperationConflict("claim conflict")
         changed = conn.execute("""UPDATE retail_marzban_execution SET state='DISPATCHED'
@@ -202,7 +204,7 @@ def _record(conn, operation_id, customer_id, result, reason=None):
     return result
 
 
-async def execute(conn, operation_id, customer_id, port):
+async def execute(conn, operation_id, customer_id, port, *, before_dispatch=None):
     """One dispatch against a trusted pinned backend port.
 
     port.backend_id is a trusted configured identity. The port must provide
@@ -215,7 +217,7 @@ async def execute(conn, operation_id, customer_id, port):
     if core.get_operation(conn, operation_id, customer_id) is None:
         return None
     backend_id = _identifier(port.backend_id)
-    intent = _dispatch(conn, operation_id, customer_id, backend_id)
+    intent = _dispatch(conn, operation_id, customer_id, backend_id, before_dispatch)
     if intent is None:
         return state(conn, operation_id, customer_id)
 

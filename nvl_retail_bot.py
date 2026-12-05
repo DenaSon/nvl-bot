@@ -110,7 +110,7 @@ def customer_order_list(conn, *, telegram_user_id, delivered=False, page=0):
     """Owner-scoped pages; no credentials or Core reads in the public bot."""
     store._check(conn)
     core._integer(telegram_user_id, "telegram_user_id")
-    suffix = (" AND o.checkout_mode='LIVE' AND o.payment_state='PAID'"
+    suffix = (" AND o.action='create' AND o.checkout_mode='LIVE' AND o.payment_state='PAID'"
               " AND o.fulfillment_state='DELIVERED' AND o.service_ref IS NOT NULL") if delivered else ""
     where = " FROM orders o JOIN customers c ON c.id=o.customer_id WHERE c.telegram_user_id=?" + suffix
     total = conn.execute("SELECT COUNT(*)"+where,(telegram_user_id,)).fetchone()[0]

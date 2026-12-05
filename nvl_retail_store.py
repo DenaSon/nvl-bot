@@ -1,6 +1,6 @@
 """Independent SQLite catalog and orders for the NVL Retail MVP.
 
-No Master DB writes, provisioning, payment acceptance or automatic migrations.
+No Master DB writes, provisioning or automatic migrations.
 A published product is an immutable price/parameter version. The pending
 order itself is the durable purchase intent; no extra queue is needed yet.
 """
@@ -11,7 +11,29 @@ import uuid
 import nvl_retail_core_contract as core
 
 APP_ID = 0x4E564C52  # NVLR
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+
+def _upgrade_v1(conn):
+    # Existing preview orders are explicitly ineligible for real payments.
+    conn.execute("ALTER TABLE orders ADD COLUMN checkout_mode TEXT NOT NULL DEFAULT 'PREVIEW' CHECK(checkout_mode IN ('PREVIEW','LIVE'))")
+    conn.execute("ALTER TABLE orders ADD COLUMN payment_state TEXT NOT NULL DEFAULT 'UNPAID' CHECK(payment_state IN ('UNPAID','PAID'))")
+    conn.execute("ALTER TABLE orders ADD COLUMN invoice_issued INTEGER NOT NULL DEFAULT 0 CHECK(invoice_issued IN (0,1))")
+    conn.execute("ALTER TABLE orders ADD COLUMN checkout_id TEXT")
+    conn.execute("CREATE UNIQUE INDEX retail_checkout_id ON orders(checkout_id) WHERE checkout_id IS NOT NULL")
+    conn.execute("""CREATE TABLE payments (
+        charge_id TEXT PRIMARY KEY NOT NULL,
+        order_id TEXT REFERENCES orders(id),
+        invoice_payload TEXT NOT NULL,
+        telegram_user_id INTEGER NOT NULL CHECK(telegram_user_id>0),
+        amount INTEGER NOT NULL CHECK(amount>0),
+        currency TEXT NOT NULL,
+        disposition TEXT NOT NULL CHECK(disposition IN ('ACCEPTED','HOLD')),
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""")
+    conn.execute("CREATE UNIQUE INDEX retail_paid_order ON payments(order_id) WHERE disposition='ACCEPTED'")
+    conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
 def initialize(conn):
@@ -26,7 +48,11 @@ def initialize(conn):
         tables = {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
         expected = {"customers", "products", "orders"}
-        if app_id == APP_ID and version == SCHEMA_VERSION and tables == expected:
+        if app_id == APP_ID and version == SCHEMA_VERSION and tables == expected | {"payments"}:
+            conn.commit()
+            return
+        if app_id == APP_ID and version == 1 and tables == expected:
+            _upgrade_v1(conn)
             conn.commit()
             return
         if app_id != 0 or version != 0 or tables:
@@ -66,7 +92,7 @@ def initialize(conn):
         )""")
         conn.execute("CREATE INDEX orders_customer ON orders(customer_id, created_at)")
         conn.execute(f"PRAGMA application_id={APP_ID}")
-        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        _upgrade_v1(conn)
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -137,17 +163,21 @@ def catalog(conn):
                           users_limit,price_stars FROM products WHERE active=1 ORDER BY id""")
 
 
-def create_order(conn, *, telegram_user_id, product_id, order_id):
+def create_order(conn, *, telegram_user_id, product_id, order_id, checkout_mode='PREVIEW'):
     """Use a server-issued UUID. A retry returns the original snapshot."""
     core._integer(telegram_user_id, "telegram_user_id")
     core._integer(product_id, "product_id")
     core._uuid(order_id, "order_id")
+    if type(checkout_mode) is not str or checkout_mode not in ("PREVIEW", "LIVE"):
+        raise ValueError("invalid checkout mode")
+    # LIVE is for the future trusted checkout handler only.
     with _write(conn):
         existing = _rows(conn, """SELECT o.*,c.telegram_user_id FROM orders o
             JOIN customers c ON c.id=o.customer_id WHERE o.id=?""", (order_id,))
         if existing:
             row = existing[0]
-            if row["telegram_user_id"] != telegram_user_id or row["product_id"] != product_id:
+            if (row["telegram_user_id"] != telegram_user_id or row["product_id"] != product_id
+                    or row["checkout_mode"] != checkout_mode):
                 raise core.OperationConflict("order identity conflict")
             return row
         product = _rows(conn, "SELECT * FROM products WHERE id=? AND active=1", (product_id,))
@@ -161,10 +191,10 @@ def create_order(conn, *, telegram_user_id, product_id, order_id):
         operation_id = str(uuid.uuid4())
         conn.execute("""INSERT INTO orders
             (id,operation_id,customer_id,product_id,title,service_type,duration_days,
-             quota_bytes,users_limit,price_stars)
-            VALUES (?,?,?,?,?,?,?,?,?,?)""",
+             quota_bytes,users_limit,price_stars,checkout_mode)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             (order_id,operation_id,customer_id,product_id,p["title"],p["service_type"],
-             p["duration_days"],p["quota_bytes"],p["users_limit"],p["price_stars"]))
+             p["duration_days"],p["quota_bytes"],p["users_limit"],p["price_stars"],checkout_mode))
         return _rows(conn, """SELECT o.*,c.telegram_user_id FROM orders o
             JOIN customers c ON c.id=o.customer_id WHERE o.id=?""", (order_id,))[0]
 
@@ -182,6 +212,7 @@ def cancel_order(conn, telegram_user_id, order_id):
     core._uuid(order_id, "order_id")
     with _write(conn):
         return conn.execute("""UPDATE orders SET state='CANCELED'
-            WHERE id=? AND state='PENDING_PAYMENT' AND customer_id IN
+            WHERE id=? AND state='PENDING_PAYMENT' AND payment_state='UNPAID'
+            AND checkout_id IS NULL AND customer_id IN
             (SELECT id FROM customers WHERE telegram_user_id=?)""",
             (order_id,telegram_user_id)).rowcount == 1

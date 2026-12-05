@@ -11,7 +11,7 @@ import uuid
 import nvl_retail_core_contract as core
 
 APP_ID = 0x4E564C52  # NVLR
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def _upgrade_v1(conn):
@@ -63,6 +63,21 @@ def _upgrade_v3(conn):
     conn.execute("ALTER TABLE orders ADD COLUMN service_ref TEXT")
     conn.execute("CREATE UNIQUE INDEX retail_order_service ON orders(service_ref) WHERE service_ref IS NOT NULL")
     conn.execute("CREATE INDEX retail_fulfillment_queue ON orders(payment_method,payment_state,fulfillment_state)")
+    conn.execute("PRAGMA user_version=4")
+
+
+def _upgrade_v4(conn):
+    # Small notification markers, no broker or external queue. Receipt
+    # decisions are durable before any Telegram send.
+    conn.execute("ALTER TABLE bank_receipts ADD COLUMN customer_notified_at TEXT")
+    conn.execute("ALTER TABLE bank_receipts ADD COLUMN customer_attempt_at TEXT")
+    conn.execute("""CREATE TABLE receipt_admin_notices (
+        receipt_id INTEGER NOT NULL REFERENCES bank_receipts(id),
+        admin_id INTEGER NOT NULL CHECK(admin_id>0),
+        attempted_at TEXT NOT NULL,
+        sent_at TEXT,
+        PRIMARY KEY(receipt_id,admin_id)
+    )""")
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -78,22 +93,29 @@ def initialize(conn):
         tables = {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
         expected = {"customers", "products", "orders"}
-        if app_id == APP_ID and version == SCHEMA_VERSION and tables == expected | {"payments","receipt_settings","bank_receipts"}:
+        if app_id == APP_ID and version == SCHEMA_VERSION and tables == expected | {"payments","receipt_settings","bank_receipts","receipt_admin_notices"}:
             conn.commit()
             return
         if app_id == APP_ID and version == 1 and tables == expected:
             _upgrade_v1(conn)
             _upgrade_v2(conn)
             _upgrade_v3(conn)
+            _upgrade_v4(conn)
             conn.commit()
             return
         if app_id == APP_ID and version == 2 and tables == expected | {"payments"}:
             _upgrade_v2(conn)
             _upgrade_v3(conn)
+            _upgrade_v4(conn)
             conn.commit()
             return
         if app_id == APP_ID and version == 3 and tables == expected | {"payments","receipt_settings","bank_receipts"}:
             _upgrade_v3(conn)
+            _upgrade_v4(conn)
+            conn.commit()
+            return
+        if app_id == APP_ID and version == 4 and tables == expected | {"payments","receipt_settings","bank_receipts"}:
+            _upgrade_v4(conn)
             conn.commit()
             return
         if app_id != 0 or version != 0 or tables:
@@ -136,6 +158,7 @@ def initialize(conn):
         _upgrade_v1(conn)
         _upgrade_v2(conn)
         _upgrade_v3(conn)
+        _upgrade_v4(conn)
         conn.commit()
     except BaseException:
         conn.rollback()

@@ -199,3 +199,22 @@ class SSHFulfillment:
             return retail_db.execute("""UPDATE orders SET fulfillment_state='DELIVERED'
                 WHERE id=? AND fulfillment_state='READY' AND service_ref=?""",
                 (order_id,order["service_ref"])).rowcount==1
+
+    async def redeliver(self,retail_db,db,order_id,send_private):
+        """Send a fresh invoice only for the existing verified owner."""
+        order=orders._load(retail_db,order_id,orders._SSH)
+        if not order or order["fulfillment_state"]!="DELIVERED" or self.ready() is not True:
+            return False
+        req=orders._request(order)
+        if not self._verified(db,req,order["service_ref"]):
+            return False
+        username,_=orders._identity(req)
+        try:
+            invoice=await self.build_invoice(username)
+            if (not isinstance(invoice,str) or not invoice.strip()
+                    or self.ready() is not True
+                    or not self._verified(db,req,order["service_ref"])):
+                return False
+            return await send_private(order["telegram_user_id"],invoice) is True
+        except Exception:
+            return False

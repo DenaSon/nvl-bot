@@ -11,7 +11,7 @@ import uuid
 import nvl_retail_core_contract as core
 
 APP_ID = 0x4E564C52  # NVLR
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def _upgrade_v1(conn):
@@ -54,6 +54,15 @@ def _upgrade_v2(conn):
         reviewed_at TEXT
     )""")
     conn.execute("CREATE UNIQUE INDEX receipt_open_order ON bank_receipts(order_id) WHERE state IN ('PENDING','APPROVED')")
+    conn.execute("PRAGMA user_version=3")
+
+
+def _upgrade_v3(conn):
+    conn.execute("""ALTER TABLE orders ADD COLUMN fulfillment_state TEXT NOT NULL DEFAULT 'WAITING'
+        CHECK(fulfillment_state IN ('WAITING','RUNNING','HOLD','READY','DELIVERED'))""")
+    conn.execute("ALTER TABLE orders ADD COLUMN service_ref TEXT")
+    conn.execute("CREATE UNIQUE INDEX retail_order_service ON orders(service_ref) WHERE service_ref IS NOT NULL")
+    conn.execute("CREATE INDEX retail_fulfillment_queue ON orders(payment_method,payment_state,fulfillment_state)")
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -75,10 +84,16 @@ def initialize(conn):
         if app_id == APP_ID and version == 1 and tables == expected:
             _upgrade_v1(conn)
             _upgrade_v2(conn)
+            _upgrade_v3(conn)
             conn.commit()
             return
         if app_id == APP_ID and version == 2 and tables == expected | {"payments"}:
             _upgrade_v2(conn)
+            _upgrade_v3(conn)
+            conn.commit()
+            return
+        if app_id == APP_ID and version == 3 and tables == expected | {"payments","receipt_settings","bank_receipts"}:
+            _upgrade_v3(conn)
             conn.commit()
             return
         if app_id != 0 or version != 0 or tables:
@@ -120,6 +135,7 @@ def initialize(conn):
         conn.execute(f"PRAGMA application_id={APP_ID}")
         _upgrade_v1(conn)
         _upgrade_v2(conn)
+        _upgrade_v3(conn)
         conn.commit()
     except BaseException:
         conn.rollback()

@@ -77,6 +77,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(master.cleanup_legacy_reservations(self.db),1)
         self.assertEqual(self.db.execute("SELECT username FROM ssh_accounts").fetchall(),[("retail_test",)])
         self.assertIsNone(self.a.owned_service(self.db,7,"core:fixture"))
+        self.db.commit()
         with self.assertRaises((core.OperationConflict,ex.AdmissionDenied)):
             self.prepare(request(),service_ref="core:other")
 

@@ -136,6 +136,13 @@ class MasterAdapter:
                 (0, req.service_type, "v2ray", _ACTIVE),
                 (0, req.service_type, "v2ray", _INACTIVE)):
             return False
+        local = conn.execute("SELECT expire_date,data_limit FROM ssh_accounts WHERE username=?", (username,)).fetchone()
+        try:
+            expected_date = self._date(row[6]) if row[6] else "نامحدود"
+        except (ValueError, OverflowError, OSError):
+            return False
+        if local is None or tuple(local) != (expected_date, row[7]):
+            return False
         return (row[6] if req.action == "renew" else row[7]) == req.expected_value
 
     def admit(self, conn, req, backend, username, ref):
@@ -261,7 +268,7 @@ class MasterAdapter:
         """Metadata only; no subscription URL or credentials returned."""
         core._integer(customer_id,"customer_id")
         row = _owner(conn, execution._identifier(service_ref))
-        if row is None or row[2] != customer_id or row[5] != "ACTIVE":
+        if row is None or row[1] != self.backend_id or row[2] != customer_id or row[5] != "ACTIVE":
             return None
         acct = _account(conn,row[0])
         if acct not in ((0,row[3],"v2ray",_ACTIVE),(0,row[3],"v2ray",_INACTIVE)):

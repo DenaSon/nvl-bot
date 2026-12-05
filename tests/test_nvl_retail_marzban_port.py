@@ -1,7 +1,8 @@
 import unittest
+import httpx
 
 from nvl_retail_marzban_port import (
-    AiohttpMarzbanTransport, HttpResult, MarzbanRetailPort,
+    HttpxMarzbanTransport, HttpResult, MarzbanRetailPort,
 )
 
 
@@ -79,75 +80,61 @@ class PortTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(t.calls,[])
 
 
-class Body:
-    def __init__(self, data):
-        self.data=data
-    async def iter_chunked(self, size):
-        yield self.data
-
-
-class Response:
-    def __init__(self,status,body):
-        self.status=status
-        self.content=Body(body)
-    async def __aenter__(self):
-        return self
-    async def __aexit__(self,*args):
-        return False
-
-
-class Session:
-    def __init__(self,auth,response):
-        self.auth=auth
-        self.response=response
-        self.calls=[]
-    async def __aenter__(self):
-        return self
-    async def __aexit__(self,*args):
-        return False
-    def post(self,url,**kwargs):
-        self.calls.append(("AUTH",url,kwargs))
-        return self.auth
-    def request(self,method,url,**kwargs):
-        self.calls.append((method,url,kwargs))
-        return self.response
-
-
 class TransportTests(unittest.IsolatedAsyncioTestCase):
-    async def test_auth_then_single_write_no_redirect_or_retry(self):
-        s=Session(Response(200,b'{"access_token":"fixture"}'),Response(401,b'{"detail":"expired"}'))
-        opts={}
+    def make_transport(self, replies):
+        calls=[]
+        options={}
+        async def handler(req):
+            calls.append(req)
+            return replies.pop(0)
         def factory(**kwargs):
-            opts.update(kwargs)
-            return s
-        t=AiohttpMarzbanTransport("https://example.test/api","admin","fixture",session_factory=factory)
-        r=await t.request("POST","/api/user",json_data={"username":"retail_test"})
-        self.assertEqual(r.status,401)
-        self.assertEqual(len(s.calls),2)
-        self.assertEqual(s.calls[0][1],"https://example.test/api/admin/token")
-        self.assertEqual(s.calls[1][1],"https://example.test/api/user")
-        self.assertEqual(s.calls[1][2]["headers"]["Authorization"],"Bearer fixture")
-        self.assertTrue(all(c[2]["allow_redirects"] is False for c in s.calls))
-        self.assertIs(opts["trust_env"],False)
+            options.update(kwargs)
+            # Close the unused concrete transport to avoid resource leaks.
+            # The real implementation selects retries=0; MockTransport only
+            # replaces it for the hermetic HTTP protocol tests.
+            concrete=kwargs.pop("transport")
+            class MockClient(httpx.AsyncClient):
+                async def __aexit__(self,*args):
+                    await concrete.aclose()
+                    return await super().__aexit__(*args)
+            return MockClient(transport=httpx.MockTransport(handler), **kwargs)
+        return HttpxMarzbanTransport("https://example.test/api","admin","fixture",
+                                   client_factory=factory),calls,options
+
+    async def test_auth_then_single_write_no_redirect_or_retry(self):
+        for status in (401,307):
+            t,calls,opts=self.make_transport([
+                httpx.Response(200,json={"access_token":"fixture"}),
+                httpx.Response(status,headers={"Location":"https://other.test"},json={"detail":"expired"}),
+            ])
+            r=await t.request("POST","/api/user",json_data={"username":"retail_test"})
+            self.assertEqual(r.status,status)
+            self.assertEqual(len(calls),2)
+            self.assertEqual(str(calls[0].url),"https://example.test/api/admin/token")
+            self.assertEqual(str(calls[1].url),"https://example.test/api/user")
+            self.assertEqual(calls[1].headers["Authorization"],"Bearer fixture")
+            self.assertIs(opts["follow_redirects"],False)
+            self.assertIs(opts["trust_env"],False)
 
     async def test_auth_failure_is_not_user_404(self):
-        for auth in (Response(404,b'{"detail":"User not found"}'),
-                     Response(302,b''), Response(200,b'{"access_token":"bad token"}')):
-            s=Session(auth,Response(404,b'{"detail":"User not found"}'))
-            t=AiohttpMarzbanTransport("https://example.test","admin","fixture",session_factory=lambda **_:s)
+        for auth in (httpx.Response(404,json={"detail":"User not found"}),
+                     httpx.Response(302,headers={"Location":"https://other.test"}),
+                     httpx.Response(200,json={"access_token":"bad token"})):
+            t,calls,_=self.make_transport([auth])
             r=await t.request("GET","/api/user/retail_test")
             self.assertIsNone(r.status)
-            self.assertEqual(len(s.calls),1)
+            self.assertEqual(len(calls),1)
 
     async def test_oversize_or_non_json_never_absence(self):
         for body in (b"<html>not found</html>",b"x"*(2*1024**2+1)):
-            s=Session(Response(200,b'{"access_token":"fixture"}'),Response(404,body))
-            t=AiohttpMarzbanTransport("https://example.test","admin","fixture",session_factory=lambda **_:s)
+            t,calls,_=self.make_transport([httpx.Response(200,json={"access_token":"fixture"}),
+                                         httpx.Response(404,content=body)])
             p=MarzbanRetailPort("mb:test",t)
             self.assertEqual((await p.read("retail_test")).kind,"UNKNOWN")
+            self.assertEqual(len(calls),2)
 
     def test_https_and_no_url_credentials(self):
         for url in ("http://example.test","https://u:p@example.test","https://example.test?x=1",
                     "https://example.test/../api","https://example.test/%2e%2e"):
             with self.subTest(url=url),self.assertRaises(ValueError):
-                AiohttpMarzbanTransport(url,"admin","fixture")
+                HttpxMarzbanTransport(url,"admin","fixture")

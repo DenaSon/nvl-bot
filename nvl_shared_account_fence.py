@@ -47,40 +47,47 @@ def install_schema(conn):
     """)
 
 
-def acquire(conn, username, *, actor, operation_id):
-    """Commit a durable exclusive lease before any remote I/O.
+def acquire_in_transaction(conn, username, *, actor, operation_id):
+    """Acquire in the caller's BEGIN IMMEDIATE transaction.
 
-    Repeated acquisition, including the same operation ID, is denied.
-    Callers must use a dedicated idle connection to the same Master DB.
+    The lease is not durable until the enclosing transaction commits. No
+    remote calls may run before commit. This permits an atomic Retail
+    reservation + fence + journal, without orphan locks on admission errors.
     """
+    if not conn.in_transaction:
+        raise RuntimeError("acquire requires a write transaction")
     key = _key(username)
     if type(actor) is not str or actor not in ('legacy', 'retail'):
         raise ValueError("invalid fence actor")
     if type(operation_id) is not str or _OPERATION.fullmatch(operation_id) is None:
         raise ValueError("invalid operation identifier")
+    lease = Lease(key, actor, operation_id, secrets.token_hex(32))
+    if actor == 'legacy':
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='retail_master_ownership'"
+        ).fetchone()
+        if exists and conn.execute(
+            "SELECT 1 FROM retail_master_ownership WHERE lower(username)=?", (key,)
+        ).fetchone():
+            raise FenceConflict("account is reserved for retail")
+    try:
+        conn.execute("""
+            INSERT INTO nvl_shared_account_fence(username_key,actor,operation_id,token)
+            VALUES (?,?,?,?)
+        """, (key, actor, operation_id, lease.token))
+    except sqlite3.IntegrityError:
+        raise FenceConflict("account already fenced") from None
+    return lease
+
+
+def acquire(conn, username, *, actor, operation_id):
+    """Commit a durable exclusive lease before any remote I/O."""
     if conn.in_transaction:
         raise RuntimeError("acquire requires an idle connection")
-    lease = Lease(key, actor, operation_id, secrets.token_hex(32))
     conn.execute("BEGIN IMMEDIATE")
     try:
-        # Legacy must not mutate or recreate a Retail-owned account, including
-        # retained ownership tombstones. Ownership schema absence is valid
-        # before Retail installation; this fence schema itself is mandatory.
-        if actor == 'legacy':
-            exists = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='retail_master_ownership'"
-            ).fetchone()
-            if exists and conn.execute(
-                "SELECT 1 FROM retail_master_ownership WHERE lower(username)=?", (key,)
-            ).fetchone():
-                raise FenceConflict("account is reserved for retail")
-        try:
-            conn.execute("""
-                INSERT INTO nvl_shared_account_fence(username_key,actor,operation_id,token)
-                VALUES (?,?,?,?)
-            """, (key, actor, operation_id, lease.token))
-        except sqlite3.IntegrityError:
-            raise FenceConflict("account already fenced") from None
+        lease = acquire_in_transaction(
+            conn, username, actor=actor, operation_id=operation_id)
         conn.commit()
         return lease
     except BaseException:

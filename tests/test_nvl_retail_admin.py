@@ -51,6 +51,18 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         await self.command(args)
         self.assertEqual(len(self.catalog()),1)
 
+    async def test_change_options_only_configured_by_superadmin(self):
+        import nvl_retail_changes as changes
+        await self.command("renew ssh 30 75000",user=456)
+        self.assertEqual(retail.db_call(self.path,changes.options,service_type="ssh"),[])
+        await self.command("renew ssh 30 75000")
+        await self.command("volume 20 50000")
+        option=retail.db_call(self.path,changes.options,service_type="ssh")[0]
+        self.assertEqual(option["price_toman"],75000)
+        self.assertEqual(retail.db_call(self.path,changes.options,service_type="v2ray_vol")[0]["quantity"],20)
+        await self.command(f"retire_change {option['id']}")
+        self.assertEqual(retail.db_call(self.path,changes.options,service_type="ssh"),[])
+
     async def test_revocation_rechecked_on_every_callback(self):
         update=self.update()
         await self.ui.callback(update,None)

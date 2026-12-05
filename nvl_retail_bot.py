@@ -6,6 +6,7 @@ Legacy bot, no invoice, provisioning, Core credentials or network tasks.
 import argparse
 import asyncio
 from contextlib import contextmanager
+from html import escape
 import os
 from pathlib import Path
 import sqlite3
@@ -129,14 +130,14 @@ def customer_order_detail(conn, *, telegram_user_id, order_id):
 
 
 def plan_text(plan):
-    lines = [plan["title"], "", f"نوع: {_TYPES[plan['service_type']]}"]
+    lines = [f"<b>{escape(plan['title'])}</b>", "", f"نوع: {_TYPES[plan['service_type']]}"]
     days = plan["duration_days"]
     lines.append(f"اعتبار: {days} روز" if days else "اعتبار: بدون محدودیت زمانی")
     if plan["quota_bytes"] is not None:
         lines.append(f"حجم: {plan['quota_bytes'] / 1024**3:g} گیگابایت")
     if plan["users_limit"] is not None:
         lines.append(f"تعداد کاربر: {plan['users_limit']}")
-    lines.extend(["", f"مبلغ: {money(plan.get('price_toman'))}"])
+    lines.extend(["", f"مبلغ: <b>{money(plan.get('price_toman'))}</b>"])
     return "\n".join(lines)
 
 
@@ -224,7 +225,7 @@ class RetailUI:
                 buttons.append([InlineKeyboardButton("سفارش‌های من",callback_data="retail:orders")])
                 buttons.append([home_button()])
                 await q.edit_message_text(plan_text(order)+"\nوضعیت: "+order_status(order),
-                    reply_markup=InlineKeyboardMarkup(buttons))
+                    parse_mode="HTML",reply_markup=InlineKeyboardMarkup(buttons))
                 return
             if data.startswith("retail:cancel:"):
                 oid = data.removeprefix("retail:cancel:")
@@ -261,7 +262,7 @@ class RetailUI:
                             callback_data=f"retail:confirm:{pid}:{uuid.uuid4().hex[:16]}")])
                     buttons.append([InlineKeyboardButton("بازگشت به پلن‌ها",callback_data="retail:catalog")])
                     await q.edit_message_text(plan_text(plan) + ("" if self.receipt_checkout else "\n\nپرداخت فعال نیست."),
-                        reply_markup=InlineKeyboardMarkup(buttons))
+                        parse_mode="HTML",reply_markup=InlineKeyboardMarkup(buttons))
                     return
                 if not self.preview_orders and not self.receipt_checkout:
                     await q.edit_message_text("ثبت سفارش هنوز فعال نیست.", reply_markup=menu())
@@ -280,7 +281,7 @@ class RetailUI:
                 await q.edit_message_text(
                     plan_text(order) + "\n\nسفارش آزمایشی ثبت شد؛ مبلغی دریافت نمی‌شود."
                     if order["state"] == "PENDING_PAYMENT" else "این سفارش قبلاً لغو شده است.",
-                    reply_markup=menu())
+                    parse_mode="HTML",reply_markup=menu())
                 return
             await q.edit_message_text("گزینه معتبر نیست.", reply_markup=menu())
         except (ValueError, core.OperationConflict):
@@ -304,11 +305,12 @@ class RetailUI:
             return
         context.user_data["receipt_order"] = oid
         await q.edit_message_text(
-            f"پرداخت سفارش\n\n{order['title']}\nمبلغ: {money(order['price_toman'])}\n\nشماره کارت: {card[0]}\nبه نام: {card[1]}\n"
+            f"<b>پرداخت سفارش</b>\n\n{escape(order['title'])}\nمبلغ: <b>{money(order['price_toman'])}</b>\n\n"
+            f"شماره کارت: <code>{escape(card[0])}</code>\nبه نام: {escape(card[1])}\n"
             + ("رسید قبلی رد شده است. از پرداخت مجدد خودداری کنید و ابتدا وضعیت واریز را بررسی کنید.\n"
              if order["receipt_state"]=="REJECTED" else "")
             + "پس از پرداخت، تصویر رسید را ارسال کنید.",
-            reply_markup=InlineKeyboardMarkup([[home_button()]]))
+            parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[home_button()]]))
 
     async def photo(self,update,context):
         uid=private_user(update)

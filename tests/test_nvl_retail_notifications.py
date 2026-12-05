@@ -110,6 +110,11 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
         rid=self.receipt()
         self.review(rid)
         with sqlite3.connect(self.path) as conn:
+            conn.execute("DROP INDEX retail_change_source")
+            conn.execute("ALTER TABLE orders DROP COLUMN change_option_id")
+            conn.execute("ALTER TABLE orders DROP COLUMN source_order_id")
+            conn.execute("ALTER TABLE orders DROP COLUMN action")
+            conn.execute("DROP TABLE retail_change_options")
             conn.execute("DROP TABLE retail_redelivery")
             conn.execute("DROP TABLE receipt_admin_notices")
             conn.execute("ALTER TABLE bank_receipts DROP COLUMN customer_notified_at")

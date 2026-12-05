@@ -151,7 +151,7 @@ CREATE TABLE customers (
         """)
         db.execute(f"PRAGMA application_id={store.APP_ID}")
         store.initialize(db)
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],2)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],store.SCHEMA_VERSION)
         self.assertEqual(db.execute("SELECT checkout_mode,payment_state FROM orders").fetchone(),
                          ("PREVIEW","UNPAID"))
         self.assertEqual(store.customer_orders(db,123)[0]["price_stars"],100)

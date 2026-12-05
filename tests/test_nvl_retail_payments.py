@@ -109,11 +109,44 @@ class PaymentsTests(unittest.TestCase):
         db=sqlite3.connect(":memory:")
         self.addCleanup(db.close)
         db.executescript("""
-            CREATE TABLE customers(id INTEGER PRIMARY KEY);
-            CREATE TABLE products(id INTEGER PRIMARY KEY);
-            CREATE TABLE orders(id TEXT PRIMARY KEY NOT NULL);
-            INSERT INTO orders VALUES ('old-preview');
-            PRAGMA application_id=1314278482;
+CREATE TABLE customers (
+            id INTEGER PRIMARY KEY,
+            telegram_user_id INTEGER NOT NULL UNIQUE CHECK(telegram_user_id>0),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+            CREATE TABLE products (
+            id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            service_type TEXT NOT NULL CHECK(service_type IN ('ssh','v2ray','v2ray_vol')),
+            duration_days INTEGER NOT NULL,
+            quota_bytes INTEGER,
+            users_limit INTEGER,
+            price_stars INTEGER NOT NULL CHECK(price_stars>0),
+            active INTEGER NOT NULL CHECK(active IN (0,1)),
+            replaces_id INTEGER UNIQUE REFERENCES products(id),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+            CREATE TABLE orders (
+            id TEXT PRIMARY KEY NOT NULL,
+            operation_id TEXT NOT NULL UNIQUE,
+            customer_id INTEGER NOT NULL REFERENCES customers(id),
+            product_id INTEGER NOT NULL REFERENCES products(id),
+            title TEXT NOT NULL,
+            service_type TEXT NOT NULL,
+            duration_days INTEGER NOT NULL,
+            quota_bytes INTEGER,
+            users_limit INTEGER,
+            price_stars INTEGER NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'XTR' CHECK(currency='XTR'),
+            state TEXT NOT NULL DEFAULT 'PENDING_PAYMENT'
+                CHECK(state IN ('PENDING_PAYMENT','CANCELED')),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+            INSERT INTO customers(id,telegram_user_id) VALUES(1,123);
+            INSERT INTO products(id,title,service_type,duration_days,users_limit,price_stars,active)
+                VALUES(1,'old','ssh',30,1,100,1);
+            INSERT INTO orders(id,operation_id,customer_id,product_id,title,service_type,duration_days,users_limit,price_stars)
+                VALUES('old-preview','old-operation',1,1,'old','ssh',30,1,100);
             PRAGMA user_version=1;
         """)
         db.execute(f"PRAGMA application_id={store.APP_ID}")
@@ -121,6 +154,7 @@ class PaymentsTests(unittest.TestCase):
         self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],2)
         self.assertEqual(db.execute("SELECT checkout_mode,payment_state FROM orders").fetchone(),
                          ("PREVIEW","UNPAID"))
+        self.assertEqual(store.customer_orders(db,123)[0]["price_stars"],100)
         store.initialize(db)
 
 

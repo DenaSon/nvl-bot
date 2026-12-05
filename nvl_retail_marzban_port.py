@@ -9,7 +9,7 @@ import json
 import re
 from urllib.parse import urlsplit
 
-import aiohttp
+import httpx
 
 from marzban_admin import build_user_inbounds
 from nvl_retail_marzban_execution import Observation
@@ -58,7 +58,7 @@ def _base_url(value):
 async def _decode(response):
     """Bound memory and accept only JSON objects for the typed API."""
     body = bytearray()
-    async for chunk in response.content.iter_chunked(65536):
+    async for chunk in response.aiter_bytes(chunk_size=65536):
         body.extend(chunk)
         if len(body) > _MAX_BODY:
             return None
@@ -69,20 +69,20 @@ async def _decode(response):
     return value if type(value) is dict else None
 
 
-class AiohttpMarzbanTransport:
+class HttpxMarzbanTransport:
     """One authenticated request, fresh token, no retry even on 401.
 
     TLS verification remains enabled. No proxy environment or redirects.
     Token responses and HTTP bodies are never logged. A timeout is UNKNOWN.
     """
 
-    def __init__(self, base_url, username, password, *, session_factory=None):
+    def __init__(self, base_url, username, password, *, client_factory=None):
         self._base = _base_url(base_url)
         if not isinstance(username, str) or not username.strip() or not isinstance(password, str) or not password:
             raise ValueError("backend credentials required")
         self._username = username
         self._password = password
-        self._session_factory = session_factory or aiohttp.ClientSession
+        self._client_factory = client_factory or httpx.AsyncClient
 
     async def request(self, method, path, *, json_data=None):
         allowed = ((method == "GET" and path == "/api/inbounds")
@@ -92,29 +92,33 @@ class AiohttpMarzbanTransport:
                        and _USER.fullmatch(path[len("/api/user/"):]) is not None))
         if not allowed:
             raise ValueError("unsupported retail endpoint")
-        timeout = aiohttp.ClientTimeout(total=15)
+        timeout = httpx.Timeout(15.0)
         try:
-            async with self._session_factory(timeout=timeout, trust_env=False) as session:
-                async with session.post(
+            async with self._client_factory(
+                timeout=timeout, trust_env=False, follow_redirects=False,
+                transport=httpx.AsyncHTTPTransport(retries=0, trust_env=False),
+            ) as session:
+                async with session.stream(
+                    "POST",
                     self._base + "/api/admin/token",
                     data={"username": self._username, "password": self._password,
                           "grant_type": "password", "scope": "", "client_id": "", "client_secret": ""},
                     headers={"Accept": "application/json"},
-                    allow_redirects=False,
+                    follow_redirects=False,
                 ) as auth:
-                    if auth.status != 200:
+                    if auth.status_code != 200:
                         return HttpResult(None)
                     token_payload = await _decode(auth)
                 token = token_payload.get("access_token") if token_payload else None
                 if (type(token) is not str or not token or len(token) > 16384
                         or any(ord(c) < 33 or ord(c) > 126 for c in token)):
                     return HttpResult(None)
-                async with session.request(
+                async with session.stream(
                     method, self._base + path, json=json_data,
                     headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
                     allow_redirects=False,
                 ) as response:
-                    return HttpResult(response.status, await _decode(response))
+                    return HttpResult(response.status_code, await _decode(response))
         except Exception:
             return HttpResult(None)
 

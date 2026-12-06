@@ -21,9 +21,11 @@ import nvl_retail_store as store
 import nvl_retail_receipts as receipts
 import nvl_retail_redelivery as redelivery
 import nvl_retail_guides as guides
+import nvl_retail_changes as changes
 
 _NAMESPACE = uuid.UUID("61ccda5a-9b07-4c5d-82b5-95694f85da5b")
 _TYPES = {"ssh": "SSH", "v2ray": "V2Ray نامحدود", "v2ray_vol": "V2Ray حجمی"}
+_CHANGE_ACTION = {"ssh": "renew", "v2ray": "renew", "v2ray_vol": "add_volume"}
 
 
 def private_user(update):
@@ -80,7 +82,9 @@ def order_status(order):
     if order["state"] == "CANCELED":
         return "لغو شده"
     if order["payment_state"] == "PAID":
-        return {"WAITING": "در انتظار ساخت", "RUNNING": "در حال ساخت",
+        is_change = order.get("action", "create") != "create"
+        return {"WAITING": "در انتظار اعمال تغییر" if is_change else "در انتظار ساخت",
+                "RUNNING": "در حال اعمال تغییر" if is_change else "در حال ساخت",
                 "HOLD": "نیازمند بررسی", "READY": "آماده تحویل",
                 "DELIVERED": "تحویل داده شد"}.get(order["fulfillment_state"], "در حال بررسی")
     return {"PENDING": "رسید در انتظار بررسی", "REJECTED": "رسید رد شد"}.get(
@@ -149,9 +153,25 @@ def plan_text(plan):
     return "\n".join(lines)
 
 
+def customer_change_options(conn, *, telegram_user_id, source_order_id):
+    """Only an owned, paid, delivered and approved original order is eligible."""
+    store._check(conn)
+    core._integer(telegram_user_id, "telegram_user_id")
+    core._uuid(source_order_id, "source_order_id")
+    source = changes._source(conn, telegram_user_id, source_order_id)
+    if source is None:
+        return None, []
+    return source, changes.options(conn, service_type=source["service_type"])
+
+
+def change_order_id(user_id, source_order_id, option_id, nonce):
+    return str(uuid.uuid5(_NAMESPACE, f"change:{user_id}:{source_order_id}:{option_id}:{nonce}"))
+
+
 class RetailUI:
     def __init__(self, path, *, preview_orders=False, receipt_checkout=False,
-                 redelivery_customer_id=None):
+                 redelivery_customer_id=None, change_checkout_customer_id=None,
+                 change_checkout_types=()):
         if preview_orders and receipt_checkout:
             raise ValueError("preview and real checkout cannot run together")
         self.path = path
@@ -160,6 +180,24 @@ class RetailUI:
         if redelivery_customer_id is not None:
             core._integer(redelivery_customer_id,"telegram_user_id")
         self.redelivery_customer_id=redelivery_customer_id
+        self.change_checkout_types = frozenset(change_checkout_types)
+        if not self.change_checkout_types <= _CHANGE_ACTION.keys():
+            raise ValueError("invalid change checkout types")
+        if change_checkout_customer_id is not None:
+            core._integer(change_checkout_customer_id, "telegram_user_id")
+        if self.change_checkout_types and (not receipt_checkout or change_checkout_customer_id is None):
+            raise ValueError("change checkout requires explicit isolated customer and receipt checkout")
+        self.change_checkout_customer_id = change_checkout_customer_id
+
+    def change_enabled(self, uid, service_type):
+        return (self.receipt_checkout and uid == self.change_checkout_customer_id
+                and service_type in self.change_checkout_types)
+
+    def can_pay(self, uid, order):
+        return (self.receipt_checkout and order is not None
+                and (order["action"] == "create"
+                     or (self.change_enabled(uid, order["service_type"])
+                         and order["action"] == _CHANGE_ACTION.get(order["service_type"]))))
 
     async def read(self, fn, **kwargs):
         return await asyncio.to_thread(db_call, self.path, fn, **kwargs)
@@ -169,6 +207,7 @@ class RetailUI:
             return
         if context is not None:
             context.user_data.pop("receipt_order",None)
+            context.user_data.pop("change_offer",None)
         await update.effective_message.reply_text(
             "به فروشگاه NVL خوش آمدید.",
             reply_markup=menu())
@@ -240,9 +279,15 @@ class RetailUI:
                         callback_data=f"retail:resend:{oid}")])
                     if order["redelivery_state"]=="FAILED":
                         notice="\nارسال ناموفق بود؛ دوباره تلاش کنید."
+                if self.change_enabled(uid, order["service_type"]) and order["action"] == "create":
+                    source, options = await self.read(customer_change_options,
+                        telegram_user_id=uid, source_order_id=oid)
+                    if source and options:
+                        label = "افزایش حجم" if order["service_type"] == "v2ray_vol" else "تمدید اشتراک"
+                        buttons.append([InlineKeyboardButton(label, callback_data=f"retail:change:{oid}:0")])
                 if (order["state"]=="PENDING_PAYMENT" and order["payment_state"]=="UNPAID"
                         and order["receipt_state"]!="PENDING" and order["checkout_id"] is None):
-                    if order["action"]=="create" and self.receipt_checkout and order["checkout_mode"]=="LIVE" and order["payment_method"]=="RECEIPT":
+                    if self.can_pay(uid, order) and order["checkout_mode"]=="LIVE" and order["payment_method"]=="RECEIPT":
                         buttons.append([InlineKeyboardButton("ارسال رسید",callback_data=f"retail:receipt:{oid}")])
                     buttons.append([InlineKeyboardButton("لغو سفارش",callback_data=f"retail:cancel:{oid}")])
                 if order["action"]=="create" and order["fulfillment_state"]=="DELIVERED":
@@ -252,6 +297,58 @@ class RetailUI:
                 buttons.append([home_button()])
                 await q.edit_message_text(plan_text(order)+"\nوضعیت: "+order_status(order)+notice,
                     parse_mode="HTML",reply_markup=InlineKeyboardMarkup(buttons))
+                return
+            if data.startswith("retail:change:"):
+                if context is None:
+                    raise ValueError("missing change context")
+                source_id, raw_page = data.removeprefix("retail:change:").split(":")
+                page = page_number(raw_page)
+                source, options = await self.read(customer_change_options,
+                    telegram_user_id=uid, source_order_id=source_id)
+                if not source or not self.change_enabled(uid, source["service_type"]):
+                    raise ValueError("change unavailable")
+                if not await self.read(receipts.card):
+                    await q.edit_message_text("پرداخت فعلاً در دسترس نیست.", reply_markup=menu())
+                    return
+                visible = options[page*8:page*8+8]
+                nonce = uuid.uuid4().hex[:16]
+                context.user_data["change_offer"] = {
+                    "uid": uid, "source": source_id, "nonce": nonce,
+                    "options": [o["id"] for o in visible]}
+                unit = "گیگابایت" if source["service_type"] == "v2ray_vol" else "روز"
+                rows = [[InlineKeyboardButton(
+                    f"{o['quantity']} {unit} | {money(o['price_toman'])}",
+                    callback_data=f"retail:change-buy:{nonce}:{o['id']}")] for o in visible]
+                await q.edit_message_text(
+                    ("تعرفه را انتخاب کنید؛ با انتخاب آن سفارش ثبت می‌شود."
+                     if visible else "تعرفه فعالی در دسترس نیست."),
+                    reply_markup=page_keyboard(rows, page=page, total=len(options),
+                        prefix=f"retail:change:{source_id}",
+                        back=InlineKeyboardButton("بازگشت به اشتراک", callback_data=f"retail:order:{source_id}")))
+                return
+            if data.startswith("retail:change-buy:"):
+                if context is None:
+                    raise ValueError("missing change context")
+                nonce, raw_option = data.removeprefix("retail:change-buy:").split(":")
+                option_id = int(raw_option)
+                core._integer(option_id, "option_id")
+                offer = context.user_data.get("change_offer")
+                if (not offer or offer["uid"] != uid or offer["nonce"] != nonce
+                        or option_id not in offer["options"]):
+                    raise ValueError("expired change selection")
+                source_id = offer["source"]
+                source, _ = await self.read(customer_change_options,
+                    telegram_user_id=uid, source_order_id=source_id)
+                if not source or not self.change_enabled(uid, source["service_type"]):
+                    raise ValueError("change unavailable")
+                if not await self.read(receipts.card):
+                    await q.edit_message_text("پرداخت فعلاً در دسترس نیست.", reply_markup=menu())
+                    return
+                oid = change_order_id(uid, source_id, option_id, nonce)
+                await self.read(changes.create_change_order, telegram_user_id=uid,
+                    source_order_id=source_id, option_id=option_id, order_id=oid,
+                    checkout_mode="LIVE", live_ready=True)
+                await self.receipt_prompt(q, context, uid, oid)
                 return
             if data.startswith("retail:resend:"):
                 oid=data.removeprefix("retail:resend:")
@@ -334,8 +431,9 @@ class RetailUI:
             return
         order = await self.read(receipts.order,telegram_user_id=uid,order_id=oid)
         card = await self.read(receipts.card)
-        if (not order or order["action"]!="create" or not card or order["checkout_mode"]!="LIVE"
-                or order["state"]!="PENDING_PAYMENT" or order["payment_state"]!="UNPAID"):
+        if (not self.can_pay(uid, order) or not card or order["checkout_mode"]!="LIVE"
+                or order["state"]!="PENDING_PAYMENT" or order["payment_state"]!="UNPAID"
+                or order["checkout_id"] is not None or context is None):
             await q.edit_message_text("سفارش قابل پرداخت نیست.",reply_markup=menu())
             return
         if order["receipt_state"]=="PENDING":
@@ -360,6 +458,9 @@ class RetailUI:
             await msg.reply_text("ابتدا سفارش را از بخش سفارش‌های من انتخاب کنید.",reply_markup=menu())
             return
         try:
+            order = await self.read(receipts.order, telegram_user_id=uid, order_id=oid)
+            if not self.can_pay(uid, order):
+                raise ValueError("receipt checkout unavailable")
             photo=msg.photo[-1]
             if photo.file_size is None or not 1<=photo.file_size<=2097152:
                 raise ValueError("invalid size")
@@ -381,14 +482,17 @@ class RetailUI:
 
 
 def build_application(token, path, *, preview_orders=False, receipt_checkout=False,
-                      redelivery_customer_id=None):
+                      redelivery_customer_id=None, change_checkout_customer_id=None,
+                      change_checkout_types=()):
     # Do not silently use the Legacy token or database.
     if not token or not path:
         raise ValueError("explicit Retail token and DB required")
     with connect(path):
         pass
     ui = RetailUI(path, preview_orders=preview_orders, receipt_checkout=receipt_checkout,
-                  redelivery_customer_id=redelivery_customer_id)
+                  redelivery_customer_id=redelivery_customer_id,
+                  change_checkout_customer_id=change_checkout_customer_id,
+                  change_checkout_types=change_checkout_types)
     builder = Application.builder().token(token).concurrent_updates(False)
     if receipt_checkout:
         from nvl_retail_notifications import start, stop, customer_tick

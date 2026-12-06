@@ -147,6 +147,36 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.vw.deliver.assert_awaited_once()
         self.assertEqual(self.vw.deliver.await_args.args[2:],(ready,self.send))
 
+    async def test_v2ray_change_dispatch_only_selected_customer(self):
+        import nvl_retail_changes as changes
+        import uuid
+        opt=bot.db_call(self.rp,changes.publish_option,service_type="v2ray",action="renew",
+                        quantity=30,price_toman=75000)
+        ids=[]
+        for uid in (123,456):
+            source=self.order(kind="v2ray",uid=uid,state="DELIVERED")
+            with sqlite3.connect(self.rp) as conn:
+                op=conn.execute("SELECT operation_id FROM orders WHERE id=?",(source,)).fetchone()[0]
+                conn.execute("UPDATE orders SET service_ref=? WHERE id=?",("retail:"+op,source))
+            row=bot.db_call(self.rp,changes.create_change_order,telegram_user_id=uid,
+                source_order_id=source,option_id=opt,order_id=str(uuid.uuid4()),
+                checkout_mode="LIVE",live_ready=True)
+            rid=bot.db_call(self.rp,receipts.submit,telegram_user_id=uid,order_id=row["id"],
+                file_unique_id=row["id"],photo=b"\xff\xd8"+row["id"].encode()+b"\xff\xd9")
+            bot.db_call(self.rp,receipts.review,receipt_id=rid,reviewer_id=7,approve=True)
+            ids.append(row["id"])
+        change=Mock()
+        change.process=AsyncMock()
+        await self.runner.tick()
+        change.process.assert_not_awaited()
+        self.runner.change_worker=change
+        self.runner.send_change=self.send
+        await self.runner.tick()
+        change.process.assert_awaited_once()
+        self.assertEqual(change.process.await_args.args[2:],(ids[0],123,self.port))
+        self.vw.process.assert_not_awaited()
+        self.sw.process.assert_not_awaited()
+
     async def test_one_failed_order_does_not_stop_cycle(self):
         self.order()
         v=self.order(kind="v2ray")

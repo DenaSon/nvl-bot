@@ -147,8 +147,29 @@ def customer_order_detail(conn, *, telegram_user_id, order_id):
     return rows[0] if rows else None
 
 
+def plan_label(plan, *, include_price=False):
+    """Render actual purchased/available specifications, never a free-text title."""
+    action = plan.get("action", "create")
+    kind = _TYPES[plan["service_type"]]
+    days = plan["duration_days"]
+    parts = [kind]
+    if action == "renew":
+        parts = ["تمدید " + kind, f"{days} روز"]
+    elif action == "add_volume":
+        parts = ["افزایش حجم " + kind]
+    else:
+        parts.append(f"{days} روز" if days else "بدون محدودیت زمانی")
+    if plan["quota_bytes"] is not None:
+        parts.append(f"{plan['quota_bytes'] / 1024**3:g} گیگابایت")
+    if plan["users_limit"] is not None and action == "create":
+        parts.append(f"{plan['users_limit']} کاربر")
+    if include_price:
+        parts.append(money(plan.get("price_toman")))
+    return " | ".join(parts)
+
+
 def plan_text(plan):
-    lines = [f"<b>{escape(plan['title'])}</b>", "", f"🔹 نوع: {_TYPES[plan['service_type']]}"]
+    lines = [f"<b>{escape(plan_label(plan))}</b>", "", f"🔹 نوع: {_TYPES[plan['service_type']]}"]
     days = plan["duration_days"]
     action=plan.get("action","create")
     if action=="renew":
@@ -257,7 +278,7 @@ class RetailUI:
                 plans=[p for p in await self.read(store.catalog) if p["price_toman"] is not None]
                 plans.sort(key=lambda p:(list(_TYPES).index(p["service_type"]),p["price_toman"],p["id"]))
                 rows=[[InlineKeyboardButton(
-                    f"{_TYPES[p['service_type']]} · {p['title']} | {money(p['price_toman'])}", style="primary",
+                    plan_label(p, include_price=True), style="primary",
                     callback_data=f"retail:plan:{p['id']}")] for p in plans[page*8:page*8+8]]
                 await q.edit_message_text("<b>🛒 پلن‌های فروشگاه</b>\n\nپلن موردنظر را انتخاب کنید." if plans else "فعلاً پلنی فعال نیست.",
                     parse_mode="HTML",
@@ -270,7 +291,7 @@ class RetailUI:
                 page=page_number(data.rsplit(":",1)[1]) if data!=prefix else 0
                 rows,total=await self.read(customer_order_list,telegram_user_id=uid,
                                            delivered=delivered,page=page)
-                buttons=[[InlineKeyboardButton(f"{o['title']} | {order_status(o)}", style="primary",
+                buttons=[[InlineKeyboardButton(f"{plan_label(o)} | {order_status(o)}", style="primary",
                     callback_data=f"retail:order:{o['id']}")] for o in rows]
                 heading="<b>📦 اشتراک‌های من</b>" if delivered else "<b>📋 سفارش‌های من</b>"
                 if not rows:
@@ -458,7 +479,7 @@ class RetailUI:
             return
         context.user_data["receipt_order"] = oid
         await q.edit_message_text(
-            f"<b>پرداخت سفارش</b>\n\n{escape(order['title'])}\nمبلغ: <b>{money(order['price_toman'])}</b>\n\n"
+            f"<b>پرداخت سفارش</b>\n\n{escape(plan_label(order))}\nمبلغ: <b>{money(order['price_toman'])}</b>\n\n"
             f"شماره کارت: <code>{escape(card[0])}</code>\nبه نام: {escape(card[1])}\n"
             + ("رسید قبلی رد شده است. از پرداخت مجدد خودداری کنید و ابتدا وضعیت واریز را بررسی کنید.\n"
              if order["receipt_state"]=="REJECTED" else "")

@@ -1,0 +1,20 @@
+# Separate Retail storefront; same existing Core Python environment.
+# Copy into /etc/systemd/system/nvl-retail.service after code deployment.
+# Use the same Retail environment file for the optional Core worker.
+[Unit]
+Description=NVL Retail Telegram Bot
+After=network-online.target nvlbot.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root
+EnvironmentFile=/etc/nvlbot/retail.env
+ExecStart=/root/venv/bin/python3 -m nvl_retail_bot
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

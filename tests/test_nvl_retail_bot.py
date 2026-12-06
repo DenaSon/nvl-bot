@@ -391,11 +391,36 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.db_call(self.path,receipts.pending),[])
 
     def test_change_checkout_requires_explicit_configuration(self):
-        for kwargs in (dict(change_checkout_types=("ssh",),receipt_checkout=True),
-                       dict(change_checkout_types=("ssh",),change_checkout_customer_id=123),
+        for kwargs in (dict(change_checkout_types=("ssh",),change_checkout_customer_id=123),
                        dict(change_checkout_types=("unknown",),receipt_checkout=True,change_checkout_customer_id=123)):
             with self.assertRaises(ValueError):
                 bot.RetailUI(self.path,**kwargs)
+
+
+    async def test_unrestricted_checkout_and_redelivery_for_two_owners(self):
+        bot.db_call(self.path,receipts.set_card,card_number="1234567890123456",card_holder="test")
+        ui=bot.RetailUI(self.path,receipt_checkout=True,
+                        change_checkout_types=("ssh","v2ray","v2ray_vol"),redelivery_enabled=True)
+        for uid,other in ((123,456),(456,123)):
+            oid,opt=self.change_source("v2ray",uid=uid)
+            ctx=SimpleNamespace(user_data={})
+            detail=self.update(f"retail:order:{oid}",user=uid)
+            await ui.callback(detail,ctx)
+            self.assertIn(f"retail:change:{oid}:0",self.callbacks(detail))
+            self.assertIn(f"retail:resend:{oid}",self.callbacks(detail))
+            foreign=self.update(f"retail:order:{oid}",user=other)
+            await ui.callback(foreign,SimpleNamespace(user_data={}))
+            self.assertNotIn(f"retail:change:{oid}:0",self.callbacks(foreign))
+            self.assertNotIn(f"retail:resend:{oid}",self.callbacks(foreign))
+            offer=self.update(f"retail:change:{oid}:0",user=uid)
+            await ui.callback(offer,ctx)
+            button=next(c for c in self.callbacks(offer) if c.startswith("retail:change-buy:"))
+            await ui.callback(self.update(button,user=uid),ctx)
+            change_id=ctx.user_data["receipt_order"]
+            self.assertIsNotNone(bot.db_call(self.path,bot.customer_order_detail,
+                                            telegram_user_id=uid,order_id=change_id))
+            self.assertIsNone(bot.db_call(self.path,bot.customer_order_detail,
+                                         telegram_user_id=other,order_id=change_id))
 
 
 if __name__ == "__main__":

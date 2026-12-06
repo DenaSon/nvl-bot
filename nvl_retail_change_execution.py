@@ -54,13 +54,15 @@ def load(conn,order_id,types=_V2RAY):
 
 def selected(conn,uid,phase,types=_V2RAY):
     store._check(conn)
-    core._integer(uid,"telegram_user_id")
+    if uid is not None:
+        core._integer(uid,"telegram_user_id")
     if phase not in ("WAITING","RUNNING","READY"):
         raise ValueError("invalid phase")
     return [r[0] for r in conn.execute("""SELECT o.id FROM orders o
         JOIN customers c ON c.id=o.customer_id WHERE """+_ELIGIBLE+
-        _type_filter(types)+" AND c.telegram_user_id=? AND o.fulfillment_state=? ORDER BY o.created_at,o.id LIMIT 5",
-        (*types,uid,phase))]
+        _type_filter(types)+(" AND c.telegram_user_id=?" if uid is not None else "")+
+        " AND o.fulfillment_state=? ORDER BY o.created_at,o.id LIMIT 5",
+        (*types,*(() if uid is None else (uid,)),phase))]
 
 
 def claim(conn,order_id,uid,types=_V2RAY):

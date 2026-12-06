@@ -91,13 +91,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     def test_config_default_off_and_distinct_token(self):
         self.assertIsNone(runtime.config({},"legacy"))
-        env={"NVL_RETAIL_STAGE_ENABLED":"1","NVL_RETAIL_TOKEN":"legacy"}
+        env={"NVL_RETAIL_ENABLED":"1","NVL_RETAIL_TOKEN":"legacy"}
         with self.assertRaises(ValueError):
             runtime.config(env,"legacy")
-        env.update(NVL_RETAIL_TOKEN="retail",NVL_RETAIL_STAGE_CUSTOMER_ID="123",
+        env.update(NVL_RETAIL_TOKEN="retail",
             NVL_RETAIL_INBOUND_TAGS='["a"]',NVL_RETAIL_BACKEND_ID="mb:stage",
             NVL_RETAIL_SUBSCRIPTION_BASE="https://sub.example.test",NVL_RETAIL_DB=self.rp)
-        self.assertEqual(runtime.config(env,"legacy")["customer_id"],123)
+        self.assertNotIn("customer_id",runtime.config(env,"legacy"))
+        self.assertIsNone(runtime.config({"NVL_RETAIL_STAGE_ENABLED":"1"},"legacy"))
         env["NVL_RETAIL_INBOUND_TAGS"]="[]"
         with self.assertRaises(ValueError):
             runtime.config(env,"legacy")
@@ -216,3 +217,59 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.sw.process.side_effect=RuntimeError("test")
         await self.runner.tick()
         self.assertEqual(self.vw.process.await_args.args[2],v)
+
+    async def test_unrestricted_runtime_processes_two_customers_without_unpaid_orders(self):
+        self.runner.customer_id=None
+        first=self.order(uid=123)
+        second=self.order(uid=456)
+        self.order(uid=789,paid=False)
+        self.order(uid=789,state="HOLD")
+        await self.runner.tick()
+        self.assertEqual({call.args[2] for call in self.sw.process.await_args_list},{first,second})
+
+    async def test_unrestricted_runtime_resends_for_each_order_owner(self):
+        import nvl_retail_redelivery as resend
+        self.runner.customer_id=None
+        self.runner.redelivery_enabled=True
+        self.sw.redeliver=AsyncMock(return_value=True)
+        ids=[]
+        for uid in (123,456):
+            oid=self.order(uid=uid,state="DELIVERED")
+            ids.append(oid)
+            with sqlite3.connect(self.rp) as conn:
+                op=conn.execute("SELECT operation_id FROM orders WHERE id=?",(oid,)).fetchone()[0]
+                conn.execute("UPDATE orders SET service_ref=? WHERE id=?",("retail:"+op,oid))
+            self.assertEqual(bot.db_call(self.rp,resend.request,telegram_user_id=uid,order_id=oid),"QUEUED")
+        await self.runner.tick()
+        self.assertEqual({call.args[2] for call in self.sw.redeliver.await_args_list},set(ids))
+        self.sw.process.assert_not_awaited()
+        with sqlite3.connect(self.rp) as conn:
+            self.assertEqual(dict(conn.execute("SELECT order_id,state FROM retail_redelivery")),
+                             {oid:"SENT" for oid in ids})
+
+    async def test_unrestricted_change_uses_owner_from_database(self):
+        import nvl_retail_changes as changes
+        self.runner.customer_id=None
+        worker=Mock()
+        worker.process=AsyncMock()
+        self.runner.change_worker=worker
+        self.runner.send_change=self.send
+        opt=bot.db_call(self.rp,changes.publish_option,service_type="v2ray",action="renew",
+                        quantity=30,price_toman=75000)
+        expected=set()
+        for uid in (123,456):
+            source=self.order(kind="v2ray",uid=uid,state="DELIVERED")
+            with sqlite3.connect(self.rp) as conn:
+                op=conn.execute("SELECT operation_id FROM orders WHERE id=?",(source,)).fetchone()[0]
+                conn.execute("UPDATE orders SET service_ref=? WHERE id=?",("retail:"+op,source))
+            row=bot.db_call(self.rp,changes.create_change_order,telegram_user_id=uid,
+                source_order_id=source,option_id=opt,order_id=str(uuid.uuid4()),
+                checkout_mode="LIVE",live_ready=True)
+            rid=bot.db_call(self.rp,receipts.submit,telegram_user_id=uid,order_id=row["id"],
+                file_unique_id=row["id"],photo=b"\xff\xd8"+row["id"].encode()+b"\xff\xd9")
+            bot.db_call(self.rp,receipts.review,receipt_id=rid,reviewer_id=7,approve=True)
+            expected.add((row["id"],uid))
+        await self.runner.tick()
+        self.assertEqual({call.args[2:4] for call in worker.process.await_args_list},expected)
+        self.sw.process.assert_not_awaited()
+        self.vw.process.assert_not_awaited()

@@ -1,4 +1,4 @@
-"""Independent NVL Retail Telegram entrypoint (catalog/order preview only).
+"""Independent NVL Retail Telegram entrypoint.
 
 Requires its own token and pre-initialized database. No imports from the
 Legacy bot, no invoice, provisioning, Core credentials or network tasks.
@@ -171,7 +171,7 @@ def change_order_id(user_id, source_order_id, option_id, nonce):
 class RetailUI:
     def __init__(self, path, *, preview_orders=False, receipt_checkout=False,
                  redelivery_customer_id=None, change_checkout_customer_id=None,
-                 change_checkout_types=()):
+                 change_checkout_types=(), redelivery_enabled=False):
         if preview_orders and receipt_checkout:
             raise ValueError("preview and real checkout cannot run together")
         self.path = path
@@ -180,18 +180,23 @@ class RetailUI:
         if redelivery_customer_id is not None:
             core._integer(redelivery_customer_id,"telegram_user_id")
         self.redelivery_customer_id=redelivery_customer_id
+        self.redelivery_enabled=redelivery_enabled or redelivery_customer_id is not None
         self.change_checkout_types = frozenset(change_checkout_types)
         if not self.change_checkout_types <= _CHANGE_ACTION.keys():
             raise ValueError("invalid change checkout types")
         if change_checkout_customer_id is not None:
             core._integer(change_checkout_customer_id, "telegram_user_id")
-        if self.change_checkout_types and (not receipt_checkout or change_checkout_customer_id is None):
-            raise ValueError("change checkout requires explicit isolated customer and receipt checkout")
+        if self.change_checkout_types and not receipt_checkout:
+            raise ValueError("change checkout requires receipt checkout")
         self.change_checkout_customer_id = change_checkout_customer_id
 
     def change_enabled(self, uid, service_type):
-        return (self.receipt_checkout and uid == self.change_checkout_customer_id
+        return (self.receipt_checkout
+                and (self.change_checkout_customer_id is None or uid == self.change_checkout_customer_id)
                 and service_type in self.change_checkout_types)
+
+    def can_redeliver(self, uid):
+        return self.redelivery_enabled and (self.redelivery_customer_id is None or uid == self.redelivery_customer_id)
 
     def can_pay(self, uid, order):
         return (self.receipt_checkout and order is not None
@@ -271,7 +276,7 @@ class RetailUI:
                     return
                 buttons=[]
                 notice=""
-                if (order["action"]=="create" and uid==self.redelivery_customer_id and order["checkout_mode"]=="LIVE"
+                if (order["action"]=="create" and self.can_redeliver(uid) and order["checkout_mode"]=="LIVE"
                         and order["payment_method"]=="RECEIPT" and order["payment_state"]=="PAID"
                         and order["fulfillment_state"]=="DELIVERED" and order["service_ref"]
                         and order["receipt_state"]=="APPROVED"):
@@ -352,7 +357,7 @@ class RetailUI:
                 return
             if data.startswith("retail:resend:"):
                 oid=data.removeprefix("retail:resend:")
-                if uid!=self.redelivery_customer_id:
+                if not self.can_redeliver(uid):
                     await q.edit_message_text("درخواست در دسترس نیست.",reply_markup=menu())
                     return
                 result=await self.read(redelivery.request,telegram_user_id=uid,order_id=oid)
@@ -483,7 +488,7 @@ class RetailUI:
 
 def build_application(token, path, *, preview_orders=False, receipt_checkout=False,
                       redelivery_customer_id=None, change_checkout_customer_id=None,
-                      change_checkout_types=()):
+                      change_checkout_types=(), redelivery_enabled=False):
     # Do not silently use the Legacy token or database.
     if not token or not path:
         raise ValueError("explicit Retail token and DB required")
@@ -492,7 +497,7 @@ def build_application(token, path, *, preview_orders=False, receipt_checkout=Fal
     ui = RetailUI(path, preview_orders=preview_orders, receipt_checkout=receipt_checkout,
                   redelivery_customer_id=redelivery_customer_id,
                   change_checkout_customer_id=change_checkout_customer_id,
-                  change_checkout_types=change_checkout_types)
+                  change_checkout_types=change_checkout_types, redelivery_enabled=redelivery_enabled)
     builder = Application.builder().token(token).concurrent_updates(False)
     if receipt_checkout:
         from nvl_retail_notifications import start, stop, customer_tick
@@ -507,7 +512,7 @@ def build_application(token, path, *, preview_orders=False, receipt_checkout=Fal
 
 
 def main():
-    parser = argparse.ArgumentParser(description="NVL Retail preview bot")
+    parser = argparse.ArgumentParser(description="NVL Retail bot")
     parser.add_argument("--init-db", action="store_true")
     parser.add_argument("--migrate-db", action="store_true")
     args = parser.parse_args()
@@ -536,18 +541,12 @@ def main():
     token = os.environ.get("NVL_RETAIL_TOKEN")
     if not token:
         parser.error("NVL_RETAIL_TOKEN is required")
-    if os.environ.get("NVL_RETAIL_PREVIEW") != "1":
-        parser.error("preview runtime requires NVL_RETAIL_PREVIEW=1")
-    redelivery_uid=None
-    if os.environ.get("NVL_RETAIL_STAGE_ENABLED")=="1" and os.environ.get("NVL_RETAIL_STAGE_REDELIVERY")=="1":
-        try:
-            redelivery_uid=int(os.environ["NVL_RETAIL_STAGE_CUSTOMER_ID"])
-            core._integer(redelivery_uid,"telegram_user_id")
-        except (KeyError,ValueError):
-            parser.error("explicit staging customer ID required")
+    enabled = os.environ.get("NVL_RETAIL_ENABLED") == "1"
     app = build_application(token, path,
-        preview_orders=os.environ.get("NVL_RETAIL_PREVIEW_ORDERS") == "1",
-        redelivery_customer_id=redelivery_uid)
+        preview_orders=not enabled and os.environ.get("NVL_RETAIL_PREVIEW_ORDERS") == "1",
+        receipt_checkout=enabled,
+        change_checkout_types=tuple(_CHANGE_ACTION) if enabled else (),
+        redelivery_enabled=enabled)
     app.run_polling(allowed_updates=["message", "callback_query"])
 
 

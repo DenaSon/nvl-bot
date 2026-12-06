@@ -82,6 +82,9 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         await ui.callback(update,ctx)
         self.assertIn("125,000 تومان",update.callback_query.edit_message_text.call_args.args[0])
         self.assertNotIn("ستاره",update.callback_query.edit_message_text.call_args.args[0])
+        buttons=[b for row in update.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertEqual(buttons[0].copy_text.text,"1234567890123456")
+        self.assertIsNone(buttons[0].callback_data)
         self.assertEqual(self.orders()[0]["payment_method"],"RECEIPT")
         remote=SimpleNamespace(file_size=8,download_as_bytearray=AsyncMock(return_value=bytearray(b"\xff\xd8test\xff\xd9")))
         photo=SimpleNamespace(file_size=8,file_unique_id="photo1",get_file=AsyncMock(return_value=remote))
@@ -100,9 +103,13 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         update=self.update("retail:home")
         await self.ui.callback(update,None)
         call=update.callback_query.edit_message_text.call_args
-        self.assertEqual(call.args[0],"فروشگاه NVL")
-        labels=[b.text for row in call.kwargs["reply_markup"].inline_keyboard for b in row]
-        self.assertEqual(labels,["خرید اشتراک","اشتراک‌های من","سفارش‌های من","راهنما"])
+        self.assertEqual(call.args[0],bot.WELCOME)
+        self.assertEqual(call.kwargs["parse_mode"],"HTML")
+        buttons=[b for row in call.kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertEqual([b.text for b in buttons],["🛒 خرید اشتراک","📦 اشتراک‌های من","📋 سفارش‌های من","📚 راهنما"])
+        self.assertEqual([b.callback_data for b in buttons],
+                         ["retail:catalog","retail:services","retail:orders","retail:help"])
+        self.assertEqual([b.style for b in buttons],["success","primary","primary",None])
 
     async def test_catalog_pagination_and_hidden_stars_only_product(self):
         for i in range(9):

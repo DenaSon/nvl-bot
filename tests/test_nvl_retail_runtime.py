@@ -379,3 +379,26 @@ class ConnectionSenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await sender(123,self.delivery))
         runner.connection_sender.assert_awaited_once_with(123,self.delivery,
             order_id=self.oid,service_type="ssh",kind="DETAILS")
+
+
+    async def test_v2ray_qr_and_transport_failure_preserve_private_fallback(self):
+        for service_type in ("v2ray","v2ray_vol"):
+            link="https://sub.example.test/sub/fixture"
+            self.bot.send_photo.reset_mock()
+            self.bot.send_message.reset_mock()
+            self.bot.send_photo.side_effect=None
+            self.assertTrue(await self.sender.send(123,link,order_id=self.oid,
+                service_type=service_type,kind="QR"))
+            kw=self.bot.send_photo.await_args.kwargs
+            self.assertEqual(kw["chat_id"],123)
+            self.assertTrue(kw["protect_content"])
+            self.bot.send_message.assert_not_awaited()
+            self.bot.send_photo.side_effect=TimeoutError("fixture")
+            self.assertTrue(await self.sender.send(123,link,order_id=self.oid,
+                service_type=service_type,kind="QR"))
+            kw=self.bot.send_message.await_args.kwargs
+            self.assertIn(link,kw["text"])
+            self.assertTrue(kw["protect_content"])
+            self.assertTrue(kw["disable_web_page_preview"])
+            self.assertEqual(kw["reply_markup"].inline_keyboard[0][0].callback_data,
+                             "retail:link:"+self.oid)

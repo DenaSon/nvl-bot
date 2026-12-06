@@ -1,8 +1,7 @@
-"""Bounded Retail Core runtime for an explicitly selected staging customer.
+"""Retail Core runtime for all paid customers, enabled explicitly by operator.
 
-The public shop never receives Core credentials. This module is not a
-migration, and cannot authorize public checkout. Production readiness still
-requires Legacy ownership protection, a real backend audit and approval.
+The public shop never receives Core credentials. Order ownership and durable
+claims are enforced by the existing workers. No account allowlist.
 """
 import asyncio
 import json
@@ -59,22 +58,25 @@ def preflight(retail_path,master_path):
 
 def selected(conn,customer_id,state,service_types):
     store._check(conn)
-    core._integer(customer_id,"telegram_user_id")
+    if customer_id is not None:
+        core._integer(customer_id,"telegram_user_id")
     if state not in ("WAITING","RUNNING","READY"):
         raise ValueError("invalid runtime state")
     return [r[0] for r in conn.execute(
         """SELECT o.id FROM orders o JOIN customers c ON c.id=o.customer_id WHERE """
         +orders._ELIGIBLE+orders._type_filter(service_types)
-        +" AND c.telegram_user_id=? AND o.fulfillment_state=? ORDER BY o.created_at,o.id LIMIT 5",
-        (*service_types,customer_id,state))]
+        +(" AND c.telegram_user_id=?" if customer_id is not None else "")
+        +" AND o.fulfillment_state=? ORDER BY o.created_at,o.id LIMIT 5",
+        (*service_types,*(() if customer_id is None else (customer_id,)),state))]
 
 
 class Runtime:
-    def __init__(self, *, retail_path, master_connection, customer_id,
+    def __init__(self, *, retail_path, master_connection, customer_id=None,
                  ssh_worker, v2ray_worker, port, send_ssh, send_v2ray,
                  redelivery_enabled=False, change_worker=None, send_change=None,
                  ssh_change_worker=None):
-        core._integer(customer_id,"telegram_user_id")
+        if customer_id is not None:
+            core._integer(customer_id,"telegram_user_id")
         self.path=retail_path
         self.master_connection=master_connection
         self.customer_id=customer_id
@@ -105,7 +107,7 @@ class Runtime:
                             with retail.connect(self.path) as r,self.master_connection() as m:
                                 # Recheck the immutable owner and state before any work.
                                 row=orders._load(r,oid,types)
-                                if (not row or row["telegram_user_id"]!=self.customer_id
+                                if (not row or (self.customer_id is not None and row["telegram_user_id"]!=self.customer_id)
                                         or row["fulfillment_state"]!=phase):
                                     continue
                                 if phase=="RUNNING":
@@ -119,7 +121,7 @@ class Runtime:
                                     await worker.deliver(r,m,oid,sender)
                         except Exception:
                             # Never log backend credentials, links or invoice text.
-                            log.warning("RETAIL_STAGE_ORDER_FAILED order=%s phase=%s",oid,phase)
+                            log.warning("RETAIL_ORDER_FAILED order=%s phase=%s",oid,phase)
             if self.change_worker is not None:
                 await self.change_tick()
             if self.ssh_change_worker is not None:
@@ -137,17 +139,23 @@ class Runtime:
             for oid in ids:
                 try:
                     with retail.connect(self.path) as r,self.master_connection() as m:
+                        binding=change.load(r,oid,types)
+                        if not binding or binding[0]["fulfillment_state"]!=phase:
+                            continue
+                        uid=binding[0]["telegram_user_id"]
+                        if self.customer_id is not None and uid!=self.customer_id:
+                            continue
                         if phase=="RUNNING":
-                            worker.recover_completed(r,m,oid,self.customer_id)
+                            worker.recover_completed(r,m,oid,uid)
                         elif phase=="WAITING":
                             if types==change._SSH:
-                                await worker.process(r,m,oid,self.customer_id)
+                                await worker.process(r,m,oid,uid)
                             else:
-                                await worker.process(r,m,oid,self.customer_id,self.port)
+                                await worker.process(r,m,oid,uid,self.port)
                         else:
-                            await worker.deliver(r,m,oid,self.customer_id,self.send_change)
+                            await worker.deliver(r,m,oid,uid,self.send_change)
                 except Exception:
-                    log.warning("RETAIL_STAGE_CHANGE_FAILED phase=%s",phase)
+                    log.warning("RETAIL_CHANGE_FAILED order=%s phase=%s",oid,phase)
 
     async def redelivery_tick(self):
         with retail.connect(self.path) as r:
@@ -156,7 +164,7 @@ class Runtime:
             oid=item["order_id"]
             try:
                 with retail.connect(self.path) as r:
-                    token=redelivery.claim(r,telegram_user_id=self.customer_id,order_id=oid)
+                    token=redelivery.claim(r,telegram_user_id=item["telegram_user_id"],order_id=oid)
                     if token is None:
                         continue
                     sent=False
@@ -176,24 +184,22 @@ async def loop(runtime):
         try:
             await runtime.tick()
         except Exception:
-            log.warning("RETAIL_STAGE_TICK_FAILED")
+            log.warning("RETAIL_TICK_FAILED")
         await asyncio.sleep(15)
 
 
 def config(env,legacy_token):
     """All values are explicit operator configuration; no fallback to main bot."""
-    if env.get("NVL_RETAIL_STAGE_ENABLED")!="1":
+    if env.get("NVL_RETAIL_ENABLED")!="1":
         return None
     token=env.get("NVL_RETAIL_TOKEN","")
     if not token or token==legacy_token:
         raise ValueError("independent Retail bot token required")
-    uid=int(env["NVL_RETAIL_STAGE_CUSTOMER_ID"])
-    core._integer(uid,"telegram_user_id")
     tags=json.loads(env["NVL_RETAIL_INBOUND_TAGS"])
     if (type(tags) is not list or not tags or any(type(t) is not str or not t.strip() for t in tags)
             or len(set(tags))!=len(tags)):
         raise ValueError("explicit inbound tags required")
-    return dict(token=token,customer_id=uid,tags=tags,
+    return dict(token=token,tags=tags,
         backend_id=env["NVL_RETAIL_BACKEND_ID"],base=env["NVL_RETAIL_SUBSCRIPTION_BASE"],
         retail_path=env["NVL_RETAIL_DB"])
 
@@ -202,8 +208,7 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
                       setting, guard, route, schedule, run_cmd, sync_limit, invoice):
     """Connect existing Core helpers and a dedicated Retail sending client.
 
-    Only called by the existing Core lifecycle on an isolated staging
-    installation. No public checkout is enabled by this flag.
+    Called by the existing Core lifecycle when Retail is enabled.
     """
     cfg=config(env,legacy_token)
     if cfg is None:
@@ -220,12 +225,12 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
     port=marzban.MarzbanRetailPort(cfg["backend_id"],transport)
 
     def ready():
-        # Stop further claims if the staging flag or Marzban binding changes.
-        return (env.get("NVL_RETAIL_STAGE_ENABLED")=="1"
+        # Stop further claims if the Retail flag or Marzban binding changes.
+        return (env.get("NVL_RETAIL_ENABLED")=="1"
                 and tuple(setting(k,"") for k in ("marzban_url","marzban_username","marzban_password"))==credentials)
 
     def authorize(conn,*args):
-        # The existing failover guard and live staging switch are both required.
+        # The existing failover guard and Retail switch are both required.
         guard(conn)
         return ready()
 
@@ -242,39 +247,27 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
             raise ValueError("Retail identity must differ from the main bot")
 
         async def send_ssh(uid,text):
-            if uid!=cfg["customer_id"]:
-                return False
+            core._integer(uid,"telegram_user_id")
             await bot.send_message(chat_id=uid,text=text,parse_mode="HTML",protect_content=True)
             return True
 
         async def send_v2ray(uid,text):
-            if uid!=cfg["customer_id"]:
-                return False
+            core._integer(uid,"telegram_user_id")
             await bot.send_message(chat_id=uid,text="اشتراک شما آماده است.\n"+text,
                                    parse_mode=None,protect_content=True)
             return True
 
         async def send_change(uid,text):
-            if uid!=cfg["customer_id"]:
-                return False
+            core._integer(uid,"telegram_user_id")
             await bot.send_message(chat_id=uid,text=text,parse_mode=None)
             return True
 
-        change_worker=None
-        if env.get("NVL_RETAIL_STAGE_V2RAY_CHANGES")=="1":
-            change_worker=v2changes.Worker(adapter_options=vw.options,
-                ready=lambda: ready() and env.get("NVL_RETAIL_STAGE_V2RAY_CHANGES")=="1")
-
-        ssh_change_worker=None
-        if env.get("NVL_RETAIL_STAGE_SSH_RENEW")=="1":
-            ssh_change_worker=sshchanges.Worker(
-                ready=lambda: ready() and env.get("NVL_RETAIL_STAGE_SSH_RENEW")=="1",
-                guard=guard,route=route,schedule=schedule,run_cmd=run_cmd)
-
+        change_worker=v2changes.Worker(adapter_options=vw.options,ready=ready)
+        ssh_change_worker=sshchanges.Worker(
+            ready=ready,guard=guard,route=route,schedule=schedule,run_cmd=run_cmd)
         runtime=Runtime(retail_path=cfg["retail_path"],master_connection=master_connection,
-            customer_id=cfg["customer_id"],ssh_worker=sw,v2ray_worker=vw,port=port,
-            send_ssh=send_ssh,send_v2ray=send_v2ray,
-            redelivery_enabled=env.get("NVL_RETAIL_STAGE_REDELIVERY")=="1",
+            ssh_worker=sw,v2ray_worker=vw,port=port,
+            send_ssh=send_ssh,send_v2ray=send_v2ray,redelivery_enabled=True,
             change_worker=change_worker,send_change=send_change,
             ssh_change_worker=ssh_change_worker)
         async def run():

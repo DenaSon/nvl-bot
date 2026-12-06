@@ -442,6 +442,22 @@ class RetailUI:
                     checkout_mode="LIVE", live_ready=True)
                 await self.receipt_prompt(q, context, uid, oid)
                 return
+            if data in ("retail:connecthelp:ssh","retail:connecthelp:v2ray"):
+                kind=data.rsplit(":",1)[1]
+                await q.message.reply_text("آموزش اتصال\n\nبرنامه موردنظر را انتخاب کنید.",
+                    reply_markup=guides.menu(kind))
+                return
+            if data.startswith(("retail:qr:","retail:link:")):
+                _,action,oid=data.split(":",2)
+                if not self.can_redeliver(uid):
+                    await q.message.reply_text("درخواست در دسترس نیست.")
+                    return
+                result=await self.read(redelivery.request,telegram_user_id=uid,order_id=oid,kind=action.upper())
+                message={"QUEUED":"درخواست ثبت شد؛ اطلاعات اتصال ارسال می‌شود.",
+                         "PENDING":"درخواست قبلی در حال پردازش است.",
+                         "COOLDOWN":"لطفاً کمی بعد دوباره تلاش کنید."}.get(result,"اشتراک در دسترس نیست.")
+                await q.message.reply_text(message)
+                return
             if data.startswith("retail:resend:"):
                 oid=data.removeprefix("retail:resend:")
                 if not self.can_redeliver(uid):

@@ -9,7 +9,9 @@ import logging
 from pathlib import Path
 import sqlite3
 
-from telegram import Bot
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, CopyTextButton
+from html import escape
+from ssh_credential_ui import SSHDelivery, ssh_connection_action_rows, napsternet_qr_png, subscription_qr_png
 
 import nvl_retail_bot as retail
 import nvl_retail_store as store
@@ -74,7 +76,7 @@ class Runtime:
     def __init__(self, *, retail_path, master_connection, customer_id=None,
                  ssh_worker, v2ray_worker, port, send_ssh, send_v2ray,
                  redelivery_enabled=False, change_worker=None, send_change=None,
-                 ssh_change_worker=None):
+                 ssh_change_worker=None, connection_sender=None):
         if customer_id is not None:
             core._integer(customer_id,"telegram_user_id")
         self.path=retail_path
@@ -85,6 +87,7 @@ class Runtime:
         self.port=port
         self.send_ssh=send_ssh
         self.send_v2ray=send_v2ray
+        self.connection_sender=connection_sender
         self.redelivery_enabled=redelivery_enabled
         if (change_worker is not None or ssh_change_worker is not None) and not callable(send_change):
             raise TypeError("explicit change notification sender required")
@@ -92,6 +95,14 @@ class Runtime:
         self.ssh_change_worker=ssh_change_worker
         self.send_change=send_change
         self.lock=asyncio.Lock()
+
+    def _sender(self, sender, order_id, service_type, kind="DETAILS"):
+        if self.connection_sender is None:
+            return sender
+        async def send(uid, payload):
+            return await self.connection_sender(uid, payload, order_id=order_id,
+                service_type=service_type, kind=kind)
+        return send
 
     async def tick(self):
         if self.lock.locked():
@@ -118,7 +129,7 @@ class Runtime:
                                     else:
                                         await worker.process(r,m,oid,self.port)
                                 else:
-                                    await worker.deliver(r,m,oid,sender)
+                                    await worker.deliver(r,m,oid,self._sender(sender,oid,types[0]))
                         except Exception:
                             # Never log backend credentials, links or invoice text.
                             log.warning("RETAIL_ORDER_FAILED order=%s phase=%s",oid,phase)
@@ -164,19 +175,77 @@ class Runtime:
             oid=item["order_id"]
             try:
                 with retail.connect(self.path) as r:
-                    token=redelivery.claim(r,telegram_user_id=item["telegram_user_id"],order_id=oid)
+                    kind=item["request_kind"]
+                    token=redelivery.claim(r,telegram_user_id=item["telegram_user_id"],order_id=oid,kind=kind)
                     if token is None:
                         continue
                     sent=False
                     try:
                         with self.master_connection() as m:
                             worker,sender=(self.ssh,self.send_ssh) if item["service_type"]=="ssh" else (self.v2ray,self.send_v2ray)
-                            sent=await worker.redeliver(r,m,oid,sender)
+                            sent=await worker.redeliver(r,m,oid,self._sender(sender,oid,item["service_type"],kind))
                     except Exception:
                         log.warning("RETAIL_REDELIVERY_FAILED")
                     redelivery.finish(r,order_id=oid,token=token,sent=sent)
             except Exception:
                 log.warning("RETAIL_REDELIVERY_QUEUE_FAILED")
+
+
+class ConnectionSender:
+    """Core-only sender: payloads are passed in memory, never callback data."""
+
+    def __init__(self, bot):
+        self.bot=bot
+
+    async def send(self, uid, payload, *, order_id, service_type, kind="DETAILS"):
+        core._integer(uid,"telegram_user_id")
+        core._uuid(order_id,"order_id")
+        if kind not in ("DETAILS","QR","LINK"):
+            raise ValueError("invalid connection action")
+        is_ssh=service_type=="ssh"
+        if is_ssh:
+            if not isinstance(payload,SSHDelivery):
+                raise TypeError("structured SSH delivery required")
+            connection=payload.connection
+            link=connection.npv_uri()
+            rows=ssh_connection_action_rows(connection.username,connection.password,
+                connection.host,connection.port,qr_callback=f"retail:qr:{order_id}",
+                text_callback=f"retail:link:{order_id}")
+            rows=[[InlineKeyboardButton("📱 نمایش QR اتصال",style="primary",callback_data=f"retail:qr:{order_id}")],
+                  [InlineKeyboardButton("🔗 دریافت لینک اتصال",style="primary",callback_data=f"retail:link:{order_id}")]]+rows[1:]
+            text=payload.invoice
+            encoder=napsternet_qr_png
+        else:
+            if service_type not in orders._V2RAY or not isinstance(payload,str) or not payload:
+                raise ValueError("invalid subscription delivery")
+            link=payload
+            rows=[[InlineKeyboardButton("📱 نمایش QR اشتراک",style="primary",callback_data=f"retail:qr:{order_id}")]]
+            copy=InlineKeyboardButton("📋 کپی لینک اشتراک",copy_text=CopyTextButton(text=link)) if 1<=len(link)<=256 else InlineKeyboardButton("🔗 دریافت لینک اشتراک",callback_data=f"retail:link:{order_id}")
+            rows.append([copy])
+            text="🌐 <b>اشتراک شما آماده است.</b>\n\n<code>"+escape(link)+"</code>"
+            encoder=subscription_qr_png
+        rows.append([InlineKeyboardButton("📚 راهنمای اتصال",callback_data="retail:connecthelp:"+("ssh" if is_ssh else "v2ray"))])
+        if kind=="DETAILS":
+            await self.bot.send_message(chat_id=uid,text=text,parse_mode="HTML",
+                protect_content=True,reply_markup=InlineKeyboardMarkup(rows))
+            return True
+        if kind=="QR":
+            try:
+                image=await asyncio.to_thread(encoder,link)
+                with image:
+                    await self.bot.send_photo(chat_id=uid,photo=image,
+                        caption="📱 QR اتصال" if is_ssh else "📱 QR اشتراک",
+                        protect_content=True,reply_markup=InlineKeyboardMarkup([
+                            [InlineKeyboardButton("🔗 دریافت لینک",callback_data=f"retail:link:{order_id}")]]))
+                return True
+            except Exception:
+                log.warning("RETAIL_CONNECTION_QR_FAILED")
+        # A long NPV URI exceeds Telegram's copy button limit: send selectable text.
+        # Chunking would corrupt the URI, so never split or truncate it.
+        await self.bot.send_message(chat_id=uid,text=(
+            ("نمایش QR ممکن نشد. لینک اتصال:\n\n" if kind=="QR" else "🔗 لینک اتصال\n\n")
+            +"<code>"+escape(link)+"</code>"),parse_mode="HTML",protect_content=True)
+        return True
 
 
 async def loop(runtime):
@@ -205,7 +274,8 @@ def config(env,legacy_token):
 
 
 async def start_stage(app, *, env, legacy_token, master_path, master_connection,
-                      setting, guard, route, schedule, run_cmd, sync_limit, invoice):
+                      setting, guard, route, schedule, run_cmd, sync_limit, invoice,
+                      build_delivery=None):
     """Connect existing Core helpers and a dedicated Retail sending client.
 
     Called by the existing Core lifecycle when Retail is enabled.
@@ -234,8 +304,11 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
         guard(conn)
         return ready()
 
+    with retail.connect(cfg["retail_path"]) as r:
+        rich_delivery=store.connection_actions_supported(r) and build_delivery is not None
     sw=ssh.SSHFulfillment(ready=ready,assert_write_allowed=guard,route=route,
-        schedule=schedule,run_cmd=run_cmd,sync_limit=sync_limit,build_invoice=invoice)
+        schedule=schedule,run_cmd=run_cmd,sync_limit=sync_limit,build_invoice=invoice,
+        build_delivery=build_delivery if rich_delivery else None)
     vw=orders.MarzbanFulfillment(adapter_options=dict(backend_id=cfg["backend_id"],
         calendar_zone="Asia/Tehran",subscription_base=cfg["base"],
         approved_subscription_origins=[cfg["base"]],authorize=authorize),
@@ -269,7 +342,8 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
             ssh_worker=sw,v2ray_worker=vw,port=port,
             send_ssh=send_ssh,send_v2ray=send_v2ray,redelivery_enabled=True,
             change_worker=change_worker,send_change=send_change,
-            ssh_change_worker=ssh_change_worker)
+            ssh_change_worker=ssh_change_worker,
+            connection_sender=ConnectionSender(bot).send if rich_delivery else None)
         async def run():
             try:
                 await loop(runtime)

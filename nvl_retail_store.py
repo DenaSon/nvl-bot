@@ -11,7 +11,7 @@ import uuid
 import nvl_retail_core_contract as core
 
 APP_ID = 0x4E564C52  # NVLR
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 def _upgrade_v1(conn):
@@ -112,7 +112,18 @@ def _upgrade_v6(conn):
     conn.execute("ALTER TABLE orders ADD COLUMN source_order_id TEXT REFERENCES orders(id)")
     conn.execute("ALTER TABLE orders ADD COLUMN change_option_id INTEGER REFERENCES retail_change_options(id)")
     conn.execute("CREATE INDEX retail_change_source ON orders(source_order_id,state,fulfillment_state)")
-    conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+    conn.execute("PRAGMA user_version=7")
+
+
+def _upgrade_v7(conn):
+    # Only nonsecret delivery intent; existing rows retain normal redelivery.
+    conn.execute("""ALTER TABLE retail_redelivery ADD COLUMN request_kind TEXT NOT NULL
+        DEFAULT 'DETAILS' CHECK(request_kind IN ('DETAILS','QR','LINK'))""")
+    conn.execute("PRAGMA user_version=8")
+
+
+def connection_actions_supported(conn):
+    return conn.execute("PRAGMA user_version").fetchone()[0] == 8
 
 
 def initialize(conn):
@@ -137,6 +148,7 @@ def initialize(conn):
             _upgrade_v4(conn)
             _upgrade_v5(conn)
             _upgrade_v6(conn)
+            _upgrade_v7(conn)
             conn.commit()
             return
         if app_id == APP_ID and version == 2 and tables == expected | {"payments"}:
@@ -145,6 +157,7 @@ def initialize(conn):
             _upgrade_v4(conn)
             _upgrade_v5(conn)
             _upgrade_v6(conn)
+            _upgrade_v7(conn)
             conn.commit()
             return
         if app_id == APP_ID and version == 3 and tables == expected | {"payments","receipt_settings","bank_receipts"}:
@@ -152,21 +165,29 @@ def initialize(conn):
             _upgrade_v4(conn)
             _upgrade_v5(conn)
             _upgrade_v6(conn)
+            _upgrade_v7(conn)
             conn.commit()
             return
         if app_id == APP_ID and version == 4 and tables == expected | {"payments","receipt_settings","bank_receipts"}:
             _upgrade_v4(conn)
             _upgrade_v5(conn)
             _upgrade_v6(conn)
+            _upgrade_v7(conn)
             conn.commit()
             return
         if app_id == APP_ID and version == 5 and tables == expected | {"payments","receipt_settings","bank_receipts","receipt_admin_notices"}:
             _upgrade_v5(conn)
             _upgrade_v6(conn)
+            _upgrade_v7(conn)
             conn.commit()
             return
         if app_id == APP_ID and version == 6 and tables == expected | {"payments","receipt_settings","bank_receipts","receipt_admin_notices","retail_redelivery"}:
             _upgrade_v6(conn)
+            _upgrade_v7(conn)
+            conn.commit()
+            return
+        if app_id == APP_ID and version == 7 and tables == expected | {"payments","receipt_settings","bank_receipts","receipt_admin_notices","retail_redelivery","retail_change_options"}:
+            _upgrade_v7(conn)
             conn.commit()
             return
         if app_id != 0 or version != 0 or tables:
@@ -212,6 +233,7 @@ def initialize(conn):
         _upgrade_v4(conn)
         _upgrade_v5(conn)
         _upgrade_v6(conn)
+        _upgrade_v7(conn)
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -220,7 +242,7 @@ def initialize(conn):
 
 def _check(conn):
     if (conn.execute("PRAGMA application_id").fetchone()[0] != APP_ID
-            or conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION
+            or conn.execute("PRAGMA user_version").fetchone()[0] not in (7, SCHEMA_VERSION)
             or conn.execute("PRAGMA foreign_keys").fetchone()[0] != 1):
         raise RuntimeError("Retail database is not initialized")
 

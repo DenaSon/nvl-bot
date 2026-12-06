@@ -37,7 +37,7 @@ def install_schema(conn):
 
 class SSHFulfillment:
     def __init__(self, *, ready, assert_write_allowed, route, schedule,
-                 run_cmd, sync_limit, build_invoice):
+                 run_cmd, sync_limit, build_invoice, build_delivery=None):
         for callback in (ready,assert_write_allowed,route,schedule,run_cmd,sync_limit,build_invoice):
             if not callable(callback):
                 raise TypeError("explicit Core callback required")
@@ -48,6 +48,9 @@ class SSHFulfillment:
         self.run_cmd=run_cmd
         self.sync_limit=sync_limit
         self.build_invoice=build_invoice
+        self.build_delivery=build_delivery
+        if build_delivery is not None and not callable(build_delivery):
+            raise TypeError("explicit delivery callback required")
 
     def _paid(self, db, req):
         row=orders._load(db,req.order_id,orders._SSH)
@@ -179,6 +182,19 @@ class SSHFulfillment:
         orders._finish(retail_db,req,"READY",ref)
         return True
 
+    async def _delivery(self, db, req, ref, username):
+        from ssh_credential_ui import SSHDelivery
+        invoice=await (self.build_delivery or self.build_invoice)(username)
+        if not self._verified(db,req,ref) or self.ready() is not True:
+            return None
+        if isinstance(invoice,SSHDelivery):
+            row=db.execute("SELECT password FROM ssh_accounts WHERE username=?",(username,)).fetchone()
+            if (not row or invoice.connection.username!=username
+                    or invoice.connection.password!=row[0] or not invoice.invoice.strip()):
+                return None
+            return invoice
+        return invoice if isinstance(invoice,str) and invoice.strip() else None
+
     async def deliver(self,retail_db,db,order_id,send_private):
         order=orders._load(retail_db,order_id,orders._SSH)
         if not order or order["fulfillment_state"]!="READY":
@@ -188,8 +204,8 @@ class SSHFulfillment:
             return False
         username,_=orders._identity(req)
         try:
-            invoice=await self.build_invoice(username)
-            if not isinstance(invoice,str) or not invoice.strip():
+            invoice=await self._delivery(db,req,order["service_ref"],username)
+            if invoice is None:
                 return False
             if await send_private(order["telegram_user_id"],invoice) is not True:
                 return False
@@ -210,10 +226,8 @@ class SSHFulfillment:
             return False
         username,_=orders._identity(req)
         try:
-            invoice=await self.build_invoice(username)
-            if (not isinstance(invoice,str) or not invoice.strip()
-                    or self.ready() is not True
-                    or not self._verified(db,req,order["service_ref"])):
+            invoice=await self._delivery(db,req,order["service_ref"],username)
+            if invoice is None:
                 return False
             return await send_private(order["telegram_user_id"],invoice) is True
         except Exception:

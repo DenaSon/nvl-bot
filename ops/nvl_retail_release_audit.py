@@ -151,8 +151,15 @@ def audit(retail_path,master_path):
                     AND s.service_type=? AND s.state='ACTIVE'""",(op,cid,ref,stype)).fetchone()
                 if not final:
                     counts["change_without_verified_core"]+=1
+            elif stype=="ssh":
+                final=m.execute("""SELECT 1 FROM retail_ssh_ownership s
+                    JOIN ssh_accounts a ON a.username=s.username
+                    WHERE s.service_ref=? AND s.customer_id=? AND s.state='ACTIVE'
+                    AND a.agent_id=0 AND a.service_type='ssh' AND a.conn_mode='direct'""",
+                    (ref,cid)).fetchone()
+                if not final:
+                    counts["change_without_verified_core"]+=1
             else:
-                # The SSH change executor is not installed yet.
                 counts["change_without_verified_core"]+=1
     blockers.extend(k for k,v in checks.items() if not v)
     blockers.extend(k for k,v in counts.items() if k!="active_superadmins" and v)

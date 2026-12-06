@@ -4,6 +4,7 @@ Requires an isolated staging Core until all shared mutation paths participate
 in the fence. Linux reads return only expiry, UID and password status.
 """
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import json
@@ -51,7 +52,8 @@ async def _read_output(*args):
         return out.decode("utf-8",errors="strict")
     finally:
         if process.returncode is None:
-            process.kill()
+            with suppress(ProcessLookupError):
+                process.kill()
             await process.wait()
 
 

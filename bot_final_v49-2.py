@@ -12184,6 +12184,8 @@ async def _apply_user_limit_increase(context, role, ag_id, un, new_limit, emerge
     «شارژ اضطراری» وجود دارد؛ در این حالت ok=False است و باید همان کیبورد به کاربر نشان داده شود
     (context حاوی هدف/تعداد جدید برای اجرای واقعی بعد از تایید نگه داشته می‌شود).
     """
+    if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
+        return False, "⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.", None
     cur = await asyncio.to_thread(_db_get_user, un)
     if not cur:
         return False, "❌ این کاربر دیگر وجود ندارد.", None
@@ -12273,6 +12275,8 @@ async def _apply_user_limit_increase(context, role, ag_id, un, new_limit, emerge
 # ➖ منطق مشترک «کاهش تعداد کاربر مجاز» — دقیقاً برعکس تابع بالا؛ اگر نماینده باشد، مبلغ
 # متناسب با کاربرهای کم‌شده (به‌نسبت روزهای باقی‌ماندهٔ اکانت) به کیف‌پولش بازگردانده می‌شود.
 async def _apply_user_limit_decrease(context, role, ag_id, un, new_limit):
+    if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
+        return False, "⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست."
     cur = await asyncio.to_thread(_db_get_user, un)
     if not cur:
         return False, "❌ این کاربر دیگر وجود ندارد."
@@ -18453,6 +18457,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     [InlineKeyboardButton("↩️ شروع مجدد", callback_data="mza_create")]
                 ]),
             )
+            return
+
+        # Retail's generated identities are reserved for the separate store.
+        if re.fullmatch(r"rt_[a-z2-7]{26}", username, flags=re.IGNORECASE):
+            context.user_data.pop("mza_create_busy", None)
+            await query.edit_message_text("⛔️ این قالب نام کاربری مختص فروشگاه است؛ نام دیگری انتخاب کنید.")
             return
 
         service = await _get_marzban_admin_service()

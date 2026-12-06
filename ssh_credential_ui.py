@@ -54,6 +54,13 @@ class SSHConnection:
         return f"npvt-ssh://{code}"
 
 
+@dataclass(frozen=True, repr=False)
+class SSHDelivery:
+    """Verified private invoice and its resolved connection; never persist."""
+    invoice: str
+    connection: SSHConnection
+
+
 def credential_fields_text(host: str, username: str, password: str, port) -> str:
     """Keep visible credentials available as selectable text alongside copy buttons."""
     return (

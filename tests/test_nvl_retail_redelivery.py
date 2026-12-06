@@ -80,3 +80,33 @@ class RedeliveryTests(unittest.TestCase):
         store.initialize(self.db)
         self.assertEqual(self.db.execute("PRAGMA user_version").fetchone()[0],store.SCHEMA_VERSION)
         self.assertEqual(self.request(oid),"QUEUED")
+
+
+    def test_typed_requests_keep_owner_and_claim_binding(self):
+        oid=self.order()
+        self.assertEqual(resend.request(self.db,telegram_user_id=456,order_id=oid,kind="QR"),"UNAVAILABLE")
+        self.assertEqual(resend.request(self.db,telegram_user_id=123,order_id=oid,kind="QR"),"QUEUED")
+        self.assertEqual(resend.pending(self.db)[0]["request_kind"],"QR")
+        self.assertEqual(resend.request(self.db,telegram_user_id=123,order_id=oid,kind="LINK"),"PENDING")
+        self.assertIsNone(resend.claim(self.db,telegram_user_id=123,order_id=oid,kind="LINK"))
+        token=resend.claim(self.db,telegram_user_id=123,order_id=oid,kind="QR")
+        self.assertTrue(token)
+        self.assertTrue(resend.finish(self.db,order_id=oid,token=token,sent=True))
+        with self.db:
+            self.db.execute("UPDATE retail_redelivery SET requested_at=?",(int(time.time())-61,))
+        self.assertEqual(resend.request(self.db,telegram_user_id=123,order_id=oid,kind="LINK"),"QUEUED")
+        self.assertEqual(resend.pending(self.db)[0]["request_kind"],"LINK")
+
+    def test_v7_works_without_actions_and_explicit_upgrade_preserves_request(self):
+        oid=self.order()
+        with self.db:
+            self.db.execute("ALTER TABLE retail_redelivery DROP COLUMN request_kind")
+            self.db.execute("PRAGMA user_version=7")
+        self.assertFalse(store.connection_actions_supported(self.db))
+        self.assertEqual(resend.request(self.db,telegram_user_id=123,order_id=oid,kind="QR"),"UNAVAILABLE")
+        self.assertEqual(self.request(oid),"QUEUED")
+        self.assertEqual(resend.pending(self.db)[0]["request_kind"],"DETAILS")
+        store.initialize(self.db)
+        self.assertTrue(store.connection_actions_supported(self.db))
+        self.assertEqual(resend.pending(self.db)[0]["request_kind"],"DETAILS")
+        self.assertTrue(resend.claim(self.db,telegram_user_id=123,order_id=oid))

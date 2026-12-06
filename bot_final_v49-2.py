@@ -9455,13 +9455,19 @@ def _db_ssh_invoice_last_renewal_days(un, created):
     return max(candidates, key=lambda item: item[0])[1] if candidates else None
 
 
-async def _build_invoice_text(un: str):
+async def _build_invoice_text(un: str, *, connection=None):
     """Build a fresh, readable SSH invoice from the current account and routing settings."""
     row = await asyncio.to_thread(_db_get_user, un)
     if not row:
         return None
     pw, exp, crt, lim, st, _agid, acc_host, acc_conn_mode = row
-    host, port, mode_label = await _ssh_endpoint_info(acc_host, acc_conn_mode)
+    if connection is None:
+        host, port, mode_label = await _ssh_endpoint_info(acc_host, acc_conn_mode)
+    else:
+        if connection.username != un or connection.password != pw:
+            return None
+        host, port = connection.host, connection.port
+        mode_label = "🔐 TLS (اتصال با گواهی معتبر)" if connection.conn_mode == "tls" else "🔌 مستقیم"
     remaining = get_remaining_days(exp)
     hold_active, _deadline, hold_days = await asyncio.to_thread(_db_get_hold_info, un)
     renewal_days = await asyncio.to_thread(_db_ssh_invoice_last_renewal_days, un, crt)
@@ -9501,6 +9507,18 @@ async def _build_invoice_text(un: str):
         f"🗓 <b>تاریخ ساخت:</b> {esc(format_db_date_to_jalali(crt))}\n"
         f"📍 <b>وضعیت حساب:</b> {esc(st)}{hold_line}"
     )
+
+
+async def _build_retail_ssh_delivery(un: str):
+    """Core-only adapter; the Retail worker verifies ownership before and after."""
+    from ssh_credential_ui import SSHDelivery
+    row = await asyncio.to_thread(_db_get_user, un)
+    if not row:
+        return None
+    host, port, _ = await _ssh_endpoint_info(row[6], row[7])
+    connection = await _build_napsternet_connection(host, port, un, row[0], row[7] or "direct")
+    invoice = await _build_invoice_text(un, connection=connection)
+    return SSHDelivery(invoice, connection) if invoice else None
 
 
 async def _ssh_invoice_markup(un: str, *, back_callback: str | None = None):
@@ -32660,7 +32678,8 @@ async def _post_init(app):
                 guard=_db_assert_account_write_allowed, route=_default_customer_relay_checked,
                 schedule=lambda days, created: calculate_hidden_hold_schedule(
                     days, created_at=created, linux_safety_margin_days=HOLD_EXPIRY_SAFETY_MARGIN_DAYS),
-                run_cmd=run_cmd, sync_limit=_sync_user_limit_file, invoice=_build_invoice_text)
+                run_cmd=run_cmd, sync_limit=_sync_user_limit_file, invoice=_build_invoice_text,
+                 build_delivery=_build_retail_ssh_delivery)
         except Exception as exc:
             log.error("RETAIL_STAGE_UNAVAILABLE (%s)", type(exc).__name__)
     if app.bot_data.get("retail_admin_path"):

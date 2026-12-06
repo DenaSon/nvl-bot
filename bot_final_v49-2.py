@@ -1986,6 +1986,36 @@ def _legacy_sales_account_filter(conn):
     return "".join(clauses)
 
 
+def _legacy_account_is_retail(conn, username):
+    """Read-only ownership check, including an already reserved Retail identity."""
+    for table in ("retail_master_ownership", "retail_ssh_ownership"):
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone() and conn.execute(
+            f"SELECT 1 FROM {table} WHERE username=? COLLATE NOCASE LIMIT 1", (username,)
+        ).fetchone():
+            return True
+    # Check an existing Retail reservation only; never create a Legacy lease.
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='nvl_shared_account_fence'"
+    ).fetchone() and conn.execute(
+        "SELECT 1 FROM nvl_shared_account_fence WHERE username_key=? AND actor='retail'",
+        (username.lower(),)
+    ).fetchone():
+        return True
+    return False
+
+
+def _legacy_account_mutation_allowed(username):
+    """Block only the affected account; old databases need no migration."""
+    try:
+        with db_conn() as conn:
+            return not _legacy_account_is_retail(conn, username)
+    except Exception:
+        log.exception("Legacy ownership check failed for account=%s", username)
+        return False
+
+
 def _db_get_setting(k, d):
     with db_conn() as conn:
         row = conn.execute("SELECT value FROM settings WHERE key=?", (k,)).fetchone()
@@ -5514,6 +5544,9 @@ async def _delete_marzban_user_consistent(username: str):
     balance is changed.  Refund calculation is done before the remote delete
     because volumetric plans need Marzban usage data.
     """
+    if not await asyncio.to_thread(_legacy_account_mutation_allowed, username):
+        return False, "حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.", ""
+
     def _get_local_v2():
         with db_conn() as conn:
             return conn.execute(
@@ -14011,14 +14044,18 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         }
         
         success_count = 0
+        skipped_count = 0
         for (un,) in v2_users:
+            if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
+                skipped_count += 1
+                continue
             # ارسال صریح inbounds برای بازنویسی کامل تنظیمات قبلی
             ok, _ = await v2ray_engine.modify_user(m_url, m_user, m_pwd, un, inbounds=new_inbounds)
             if ok:
                 success_count += 1
             await asyncio.sleep(0.3)
             
-        await update.message.reply_text(f"✅ ارتقای کاربران پایان یافت.\n{success_count} کاربر از مجموع {len(v2_users)} کاربر V2Ray با موفقیت آپدیت شدند و دسترسی به تمام اینباندها (از جمله VLESS TCP REALITY) برایشان فعال شد.")
+        await update.message.reply_text(f"✅ ارتقای کاربران پایان یافت.\n{success_count} کاربر از مجموع {len(v2_users)} کاربر V2Ray با موفقیت آپدیت شدند و دسترسی به تمام اینباندها (از جمله VLESS TCP REALITY) برایشان فعال شد." + (f"\n{skipped_count} حساب فروشگاه یا با مالکیت نامشخص رد شد." if skipped_count else ""))
         return
     # --- دستور مخفی ادمین برای آپدیت خودکار پورت TLS روی سرورهای Edge ---
     if text == 'tlstoedge' and role == 'admin':
@@ -22283,6 +22320,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif d.startswith('mza_resetyes_'):
         username = d[len('mza_resetyes_'):]
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, username):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
         service = await _get_marzban_admin_service()
         ok_user, user = await service.get_user(username)
         if not ok_user or not isinstance(user, dict):
@@ -22422,6 +22461,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not (1 <= days <= 3650):
             await query.edit_message_text("❌ مقدار تمدید نامعتبر است.")
             return
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, username):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
         service = await _get_marzban_admin_service()
         ok_user, user = await service.get_user(username)
         if not ok_user or not isinstance(user, dict):
@@ -22507,6 +22548,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not (1 <= gb <= 10000):
             await query.edit_message_text("❌ مقدار حجم نامعتبر است.")
             return
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, username):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
         service = await _get_marzban_admin_service()
         ok_user, user = await service.get_user(username)
         if not ok_user or not isinstance(user, dict):
@@ -22860,6 +22903,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         mode = context.user_data.get('v2_renew_mode', 'extend')
         if not days or not un: return await query.message.reply_text("❌ تراکنش منقضی شده است.")
         
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
         cur = await asyncio.to_thread(_db_get_user, un)
         if not cur: return await query.edit_message_text("❌ اکانت یافت نشد.")
         if not _can_manage_user(role, ag_id, cur[5]):
@@ -22959,6 +23004,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
     elif d.startswith("v2act_ul_"):
         un = d.split("_", 2)[2]
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
         cur = await asyncio.to_thread(_db_get_user, un)
         new_limit = 2 if cur[3] == 1 else 1
         new_gb = 20 if new_limit == 2 else 10
@@ -22974,6 +23021,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif d.startswith("v2act_lim_"):
         if role != 'admin': return await query.answer("⛔️ دسترسی غیرمجاز")
         un = d.split("_", 2)[2]
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
         with db_conn() as conn: row = conn.execute("SELECT data_limit FROM ssh_accounts WHERE username=?", (un,)).fetchone()
         cur_limit_bytes = row[0] if row and row[0] else 10*1024**3
         new_gb = 20 if cur_limit_bytes == 10*1024**3 else 10
@@ -23019,6 +23068,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not un or not gb:
             return await query.message.reply_text("❌ تراکنش منقضی شده است.")
         
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
         try:
             cost = 0.0
             retail_dec = Decimal("0")
@@ -23106,6 +23157,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         gb = context.user_data.get('v2_vol_dec_gb')
         if not un or not gb: return await query.message.reply_text("❌ تراکنش منقضی شده است.")
         
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
         await query.edit_message_text("⏳ در حال اعمال در NVL V2RAY...")
         m_admin = await _get_marzban_admin_service()
 

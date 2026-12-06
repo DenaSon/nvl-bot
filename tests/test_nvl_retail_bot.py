@@ -37,7 +37,7 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         return bot.db_call(self.path, store.customer_orders, telegram_user_id=user)
 
     async def test_catalog_and_plan_preview(self):
-        update = self.update("retail:catalog")
+        update = self.update("retail:catalog:v2ray:0")
         await self.ui.callback(update, None)
         self.assertIn("پلن‌های", update.callback_query.edit_message_text.call_args.args[0])
         update = self.update(f"retail:plan:{self.pid}")
@@ -111,26 +111,44 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
                          ["retail:catalog","retail:services","retail:orders","retail:help"])
         self.assertEqual([b.style for b in buttons],["success","primary","primary",None])
 
-    async def test_catalog_labels_use_actual_duration_capacity_and_price(self):
+    async def test_catalog_categories_and_two_column_labels(self):
         plans = [
-            ("ssh", 30, None, 1, 100000, "🔐 SSH | 30 روز | 1 کاربر | 100,000 تومان"),
-            ("ssh", 60, None, 2, 450000, "🔐 SSH | 60 روز | 2 کاربر | 450,000 تومان"),
+            ("ssh", 60, None, 2, 450000, "۶۰ روز • ۲ کاربر", "۴۵۰٬۰۰۰ تومان"),
+            ("ssh", 30, None, 1, 100000, "۳۰ روز • ۱ کاربر", "۱۰۰٬۰۰۰ تومان"),
+            ("ssh", 30, None, 2, 240000, "۳۰ روز • ۲ کاربر", "۲۴۰٬۰۰۰ تومان"),
             ("v2ray_vol", 0, 50*1024**3, None, 200000,
-             "📦 V2Ray حجمی | بدون محدودیت زمانی | 50 گیگابایت | 200,000 تومان"),
+             "بدون انقضا • ۵۰ گیگابایت", "۲۰۰٬۰۰۰ تومان"),
         ]
         expected = {}
-        for kind, days, quota, users, price, label in plans:
+        for kind, days, quota, users, price, spec, cost in plans:
             pid = bot.db_call(self.path, store.publish_product, title="پلن یکماهه",
                 service_type=kind, duration_days=days, quota_bytes=quota,
                 users_limit=users, price_toman=price)
-            expected[f"retail:plan:{pid}"] = label
+            expected.setdefault(kind, []).append((days, price, pid, spec, cost))
         update = self.update("retail:catalog")
         await self.ui.callback(update,None)
-        buttons = {b.callback_data:b.text for row in
-            update.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
-            for b in row}
-        for callback, label in expected.items():
-            self.assertEqual(buttons[callback],label)
+        keyboard = update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+        self.assertEqual([row[0].callback_data for row in keyboard.inline_keyboard[:-1]],
+            ["retail:catalog:ssh:0", "retail:catalog:v2ray:0", "retail:catalog:v2ray_vol:0"])
+        for kind, items in expected.items():
+            update = self.update(f"retail:catalog:{kind}:0")
+            await self.ui.callback(update,None)
+            keyboard = update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+            rows = keyboard.inline_keyboard[:-1]
+            self.assertEqual(len(rows), len(items))
+            for row, (_, _, pid, spec, cost) in zip(rows, sorted(items)):
+                self.assertEqual(len(row), 2)
+                self.assertEqual([b.text.lstrip("\u200f") for b in row], [spec, cost])
+                self.assertEqual([b.callback_data for b in row], [f"retail:plan:{pid}"]*2)
+                self.assertEqual([b.style for b in row], ["primary"]*2)
+                for button in row:
+                    detail = self.update(button.callback_data)
+                    await self.ui.callback(detail, None)
+                    call = detail.callback_query.edit_message_text.call_args
+                    self.assertIn("اعتبار:", call.args[0])
+                    self.assertEqual(call.kwargs["reply_markup"].inline_keyboard[-1][0].callback_data,
+                                     f"retail:catalog:{kind}:0")
+        self.assertEqual(self.orders(), [])
 
     async def test_catalog_pagination_and_hidden_stars_only_product(self):
         for i in range(9):
@@ -139,14 +157,25 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         hidden=bot.db_call(self.path,store.publish_product,title="hidden",service_type="ssh",
             duration_days=30,users_limit=1,price_stars=100)
         seen=[]
-        for data in ("retail:catalog","retail:catalog:1"):
+        for data in ("retail:catalog:ssh:0","retail:catalog:ssh:1"):
             update=self.update(data)
             await self.ui.callback(update,None)
             keyboard=update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
-            seen.extend(b.callback_data for row in keyboard.inline_keyboard for b in row
-                if b.callback_data.startswith("retail:plan:"))
-        self.assertEqual(len(seen),10)
+            seen.extend(row[0].callback_data for row in keyboard.inline_keyboard
+                if row[0].callback_data.startswith("retail:plan:"))
+        self.assertEqual(len(seen),9)
+        self.assertEqual(len(set(seen)),9)
         self.assertNotIn(f"retail:plan:{hidden}",seen)
+
+    async def test_catalog_legacy_page_and_invalid_category(self):
+        for data in ("retail:catalog", "retail:catalog:1"):
+            update = self.update(data)
+            await self.ui.callback(update,None)
+            keyboard = update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+            self.assertEqual(keyboard.inline_keyboard[0][0].callback_data, "retail:catalog:v2ray:0")
+        update = self.update("retail:catalog:invalid:0")
+        await self.ui.callback(update,None)
+        self.assertIn("درخواست معتبر نیست", update.callback_query.edit_message_text.call_args.args[0])
 
     async def test_new_selection_allows_new_order_but_replay_does_not(self):
         for _ in range(2):

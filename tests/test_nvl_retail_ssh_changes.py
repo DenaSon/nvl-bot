@@ -158,7 +158,7 @@ class SSHRenewalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.m.execute("SELECT expire_date,status FROM ssh_accounts").fetchone(),
                          ("2027-03-21",renew._ACTIVE))
 
-    async def test_locked_or_missing_account_never_unlocked_or_recreated(self):
+    async def test_locked_account_never_unlocked_or_recreated(self):
         source=await self.source()
         row=self.order(source)
         user=next(iter(self.linux))
@@ -169,6 +169,23 @@ class SSHRenewalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.process(row),"NOT_CLAIMED")
         self.assertEqual(sum(a[:2]==("sudo","useradd") for a in self.calls),1)
         self.assertEqual(self.linux[user].password_status,"L")
+
+    async def test_missing_linux_account_never_recreated(self):
+        source=await self.source()
+        row=self.order(source)
+        self.linux.clear()
+        self.assertEqual(await self.process(row),"HOLD")
+        self.assertEqual(self.count_writes(),0)
+        self.assertEqual(sum(a[:2]==("sudo","useradd") for a in self.calls),1)
+
+    async def test_short_hold_extension_preserves_linux_safety_margin(self):
+        source=await self.source(hold=True,days=1)
+        row=self.order(source,days=1)
+        self.assertEqual(await self.process(row),"READY")
+        self.assertEqual(self.count_writes(),0)
+        self.assertEqual(self.m.execute("SELECT hold_duration_days,expire_date FROM ssh_accounts").fetchone(),
+                         (2,"2027-01-03"))
+        self.assertEqual(self.linux[next(iter(self.linux))].expiry,"2027-01-05")
 
     async def test_expired_hold_is_not_raced_with_activation(self):
         source=await self.source(hold=True)

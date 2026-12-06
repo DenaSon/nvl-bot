@@ -298,6 +298,7 @@ class ConnectionSenderTests(unittest.IsolatedAsyncioTestCase):
         self.bot=Mock()
         self.bot.send_message=AsyncMock()
         self.bot.send_photo=AsyncMock()
+        self.bot.send_document=AsyncMock()
         self.sender=runtime.ConnectionSender(self.bot)
         self.oid=str(uuid.uuid4())
         self.delivery=SSHDelivery("fixture invoice",SSHConnection(
@@ -342,3 +343,62 @@ class ConnectionSenderTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(b.callback_data,"retail:link:"+self.oid)
         self.assertTrue(await self.sender.send(123,link,order_id=self.oid,service_type="v2ray",kind="LINK"))
         self.assertIn(link,self.bot.send_message.await_args.kwargs["text"])
+        self.assertFalse(self.bot.send_message.await_args.kwargs["protect_content"])
+        self.assertTrue(self.bot.send_message.await_args.kwargs["disable_web_page_preview"])
+
+    async def test_explicit_ssh_export_copyable_but_qr_fallback_protected(self):
+        self.assertTrue(await self.sender.send(123,self.delivery,order_id=self.oid,service_type="ssh",kind="LINK"))
+        kw=self.bot.send_message.await_args.kwargs
+        self.assertFalse(kw["protect_content"])
+        self.assertTrue(kw["disable_web_page_preview"])
+        self.assertIn(self.delivery.connection.npv_uri(),kw["text"])
+        self.assertIn("محرمانه",kw["text"])
+
+    async def test_oversized_subscription_sent_as_complete_memory_file(self):
+        link="https://sub.example.test/"+"x"*5000
+        captured=[]
+        async def read_document(**kwargs):
+            captured.append((kwargs["document"].read(),kwargs))
+        self.bot.send_document.side_effect=read_document
+        self.assertTrue(await self.sender.send(123,link,order_id=self.oid,service_type="v2ray"))
+        self.assertEqual(captured[0][0],link.encode())
+        self.assertTrue(captured[0][1]["protect_content"])
+        self.assertTrue(captured[0][1]["document"].closed)
+        self.assertTrue(await self.sender.send(123,link,order_id=self.oid,service_type="v2ray",kind="LINK"))
+        self.assertEqual(captured[1][0],link.encode())
+        self.assertFalse(captured[1][1]["protect_content"])
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_rich_sender_rejects_mismatched_recipient(self):
+        runner=runtime.Runtime(retail_path="/unused",master_connection=Mock(),
+            ssh_worker=Mock(),v2ray_worker=Mock(),port=Mock(),send_ssh=AsyncMock(),
+            send_v2ray=AsyncMock(),connection_sender=AsyncMock(return_value=True))
+        sender=runner._sender(runner.send_ssh,self.oid,"ssh",expected_uid=123)
+        self.assertFalse(await sender(456,self.delivery))
+        runner.connection_sender.assert_not_awaited()
+        self.assertTrue(await sender(123,self.delivery))
+        runner.connection_sender.assert_awaited_once_with(123,self.delivery,
+            order_id=self.oid,service_type="ssh",kind="DETAILS")
+
+
+    async def test_v2ray_qr_and_transport_failure_preserve_private_fallback(self):
+        for service_type in ("v2ray","v2ray_vol"):
+            link="https://sub.example.test/sub/fixture"
+            self.bot.send_photo.reset_mock()
+            self.bot.send_message.reset_mock()
+            self.bot.send_photo.side_effect=None
+            self.assertTrue(await self.sender.send(123,link,order_id=self.oid,
+                service_type=service_type,kind="QR"))
+            kw=self.bot.send_photo.await_args.kwargs
+            self.assertEqual(kw["chat_id"],123)
+            self.assertTrue(kw["protect_content"])
+            self.bot.send_message.assert_not_awaited()
+            self.bot.send_photo.side_effect=TimeoutError("fixture")
+            self.assertTrue(await self.sender.send(123,link,order_id=self.oid,
+                service_type=service_type,kind="QR"))
+            kw=self.bot.send_message.await_args.kwargs
+            self.assertIn(link,kw["text"])
+            self.assertTrue(kw["protect_content"])
+            self.assertTrue(kw["disable_web_page_preview"])
+            self.assertEqual(kw["reply_markup"].inline_keyboard[0][0].callback_data,
+                             "retail:link:"+self.oid)

@@ -452,10 +452,18 @@ class RetailUI:
                 if not self.can_redeliver(uid):
                     await q.message.reply_text("درخواست در دسترس نیست.")
                     return
-                result=await self.read(redelivery.request,telegram_user_id=uid,order_id=oid,kind=action.upper())
+                try:
+                    result=await self.read(redelivery.request,telegram_user_id=uid,order_id=oid,kind=action.upper())
+                except (ValueError, core.OperationConflict):
+                    result="UNAVAILABLE"
+                except (sqlite3.Error, RuntimeError):
+                    result="TEMPORARY_ERROR"
                 message={"QUEUED":"درخواست ثبت شد؛ اطلاعات اتصال ارسال می‌شود.",
                          "PENDING":"درخواست قبلی در حال پردازش است.",
-                         "COOLDOWN":"لطفاً کمی بعد دوباره تلاش کنید."}.get(result,"اشتراک در دسترس نیست.")
+                         "COOLDOWN":"برای جلوگیری از ارسال تکراری، تا یک دقیقه بعد دوباره تلاش کنید.",
+                         "TEMPORARY_ERROR":"فروشگاه موقتاً در دسترس نیست؛ دوباره تلاش کنید."}.get(result,"اشتراک در دسترس نیست.")
+                # This callback can originate from a protected QR photo/document.
+                # Never edit or remove the delivered connection message.
                 await q.message.reply_text(message)
                 return
             if data.startswith("retail:resend:"):

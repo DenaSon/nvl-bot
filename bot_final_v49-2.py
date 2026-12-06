@@ -9330,20 +9330,14 @@ async def _bcast_send_now(app, body: str):
             fail_n += 1
     return ok_n, fail_n
 
-async def _build_napsternet_link(host: str, port, un: str, pw: str, conn_mode: str = 'direct') -> str:
-    """
-    یک کد اتصال نپسترنت (Napsternetv) تمیز و تکی می‌سازد — نه یکی به‌ازای هر هاست.
-    🔧 قبلاً برای هر هاست تنظیم‌شده یک بلوک کد جداگانه و طولانی ساخته می‌شد که هم فاکتور را
-    شلوغ می‌کرد و هم چون این رشته با یک الگوی شبیه URL (npvt-ssh://) شروع می‌شود، ممکن بود
-    کلاینت تلگرام آن را به‌جای «کپی با یک لمس» به‌صورت یک لینک آبی/زیرخط‌دار نمایش دهد.
-    اینجا فقط یک لینک — مربوط به هاست اصلی — و کاملاً داخل تگ <code> برمی‌گردانیم.
+async def _build_napsternet_connection(host: str, port, un: str, pw: str, conn_mode: str = 'direct'):
+    """Resolve current Core endpoint and UDPGW settings into a shared value.
 
-    🆕 conn_mode='direct' (پیش‌فرض، رفتار قبلی بدون تغییر): IP/هاست و پورت واقعی سرور مستقیماً
-    داخل کد قرار می‌گیرد (sshConfigType=SSH-Direct).
-    conn_mode='tls': اتصال SSH-TLS واقعی — کلاینت مستقیماً یک هندشیک TLS واقعی با دامنه/گواهیِ
-    ست‌شده روی سرور برقرار می‌کند (sshConfigType=SSH-TLS). دامنه/پورت از تنظیمات سرور ←
-    🔐 تنظیمات TLS خوانده می‌شود.
+    Preserve legacy direct/public-domain and TLS routing; callers must have
+    already verified ownership. No account or network changes are made.
     """
+    from ssh_credential_ui import SSHConnection
+
     # 🆕 پورت UDPGW دیگر هاردکد نیست — از تنظیمات سرور خوانده می‌شود تا با پورت واقعیِ سرویس
     # badvpn-udpgw روی سرور یکی باشد (قبلاً همیشه 1234 فرستاده می‌شد، صرف‌نظر از این‌که سرور
     # واقعاً روی چه پورتی گوش می‌داد — همان چیزی که باعث «برای بعضی‌ها وصل نمی‌شود» می‌شد).
@@ -9353,10 +9347,8 @@ async def _build_napsternet_link(host: str, port, un: str, pw: str, conn_mode: s
     if conn_mode == 'tls':
         tls_domain = await asyncio.to_thread(_db_get_setting, 'tls_domain', 'ws.nvlsup.com')
         tls_port = await asyncio.to_thread(_db_get_setting, 'tls_port', '2088')
-        cfg = {"sshConfigType": "SSH-TLS", "remarks": un, "sshHost": tls_domain, "sshPort": int(tls_port),
-               "sshUsername": un, "sshPassword": pw, "sni": tls_domain, "tlsVersion": "DEFAULT", "httpProxy": "",
-               "authenticateProxy": False, "proxyUsername": "", "proxyPassword": "", "payload": "", "dnsTTMode": "UDP",
-               "dnsServer": "", "nameserver": "", "publicKey": "", "udpgwPort": udpgw_port, "udpgwTransparentDNS": udpgw_tdns}
+        return SSHConnection(tls_domain, int(tls_port), un, pw, "tls",
+                             udpgw_port, udpgw_tdns)
     else:
         # 🆕 اگر دامنهٔ ثابت عمومی تنظیم شده باشد، به‌جای IP خام همان دامنه در کد قرار می‌گیرد —
         # این‌طوری وقتی IP پشت‌صحنه عوض می‌شود (فیلترشدن/قطعی)، کد قبلی که در اپ مشتری ایمپورت
@@ -9366,12 +9358,15 @@ async def _build_napsternet_link(host: str, port, un: str, pw: str, conn_mode: s
         # اگر دامنهٔ ثابت فعال باشد، DNS ممکن است به IP دیگری اشاره کند؛ پورت همان IP خوانده می‌شود.
         dns_target = await asyncio.to_thread(_db_get_setting, 'dns_current_ip', '') if public_domain.strip() else ''
         effective_port = await asyncio.to_thread(_db_get_host_service_port, dns_target.strip() or host, port)
-        cfg = {"sshConfigType": "SSH-Direct", "remarks": un, "sshHost": effective_host, "sshPort": int(effective_port),
-               "sshUsername": un, "sshPassword": pw, "sni": "", "tlsVersion": "DEFAULT", "httpProxy": "",
-               "authenticateProxy": False, "proxyUsername": "", "proxyPassword": "", "payload": "", "dnsTTMode": "UDP",
-               "dnsServer": "", "nameserver": "", "publicKey": "", "udpgwPort": udpgw_port, "udpgwTransparentDNS": udpgw_tdns}
-    code = base64.b64encode(json.dumps(cfg, separators=(',', ':')).encode()).decode()
-    return f"npvt-ssh://{code}"
+        return SSHConnection(effective_host, int(effective_port), un, pw, "direct",
+                             udpgw_port, udpgw_tdns)
+
+
+async def _build_napsternet_link(host: str, port, un: str, pw: str, conn_mode: str = 'direct') -> str:
+    """Compatibility wrapper for existing representative delivery."""
+    connection = await _build_napsternet_connection(host, port, un, pw, conn_mode)
+    return connection.npv_uri()
+
 
 async def _ssh_endpoint_info(acc_host: str | None, conn_mode: str | None):
     """Visible SSH endpoint, matching the connection mode and current public-domain routing."""

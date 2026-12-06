@@ -1986,6 +1986,36 @@ def _legacy_sales_account_filter(conn):
     return "".join(clauses)
 
 
+def _legacy_account_is_retail(conn, username):
+    """Read-only ownership check, including an already reserved Retail identity."""
+    for table in ("retail_master_ownership", "retail_ssh_ownership"):
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone() and conn.execute(
+            f"SELECT 1 FROM {table} WHERE username=? COLLATE NOCASE LIMIT 1", (username,)
+        ).fetchone():
+            return True
+    # Check an existing Retail reservation only; never create a Legacy lease.
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='nvl_shared_account_fence'"
+    ).fetchone() and conn.execute(
+        "SELECT 1 FROM nvl_shared_account_fence WHERE username_key=? AND actor='retail'",
+        (username.lower(),)
+    ).fetchone():
+        return True
+    return False
+
+
+def _legacy_account_mutation_allowed(username):
+    """Block only the affected account; old databases need no migration."""
+    try:
+        with db_conn() as conn:
+            return not _legacy_account_is_retail(conn, username)
+    except Exception:
+        log.exception("Legacy ownership check failed for account=%s", username)
+        return False
+
+
 def _db_get_setting(k, d):
     with db_conn() as conn:
         row = conn.execute("SELECT value FROM settings WHERE key=?", (k,)).fetchone()
@@ -5507,57 +5537,6 @@ async def _calc_account_refund(username: str) -> tuple[float, str]:
     except: return 0.0, "خطا در محاسبه"
 
 
-class _LegacyMutationWithoutSchema:
-    """Compatibility path for existing, unmigrated installations."""
-    def __init__(self, allowed=True):
-        self.allowed = allowed
-        self.fenced = False
-
-    def mark_dispatched(self):
-        pass
-
-    async def verify_user(self, service, username, **expected):
-        return self.allowed
-
-
-@contextlib.contextmanager
-def _legacy_account_mutation(username):
-    # Schema installation is offline only. Do not require the Retail module
-    # on an existing, unmigrated runtime. Partial schema must fail closed.
-    try:
-        with db_conn() as conn:
-            present = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name IN "
-                "('nvl_shared_account_fence','retail_master_ownership','retail_ssh_ownership') LIMIT 1"
-            ).fetchone()
-        if present:
-            from nvl_legacy_mutation_fence import mutation
-    except Exception:
-        log.exception("Legacy account mutation admission unavailable")
-        yield _LegacyMutationWithoutSchema(False)
-        return
-    if not present:
-        yield _LegacyMutationWithoutSchema()
-        return
-    with mutation(db_conn, username) as guard:
-        yield guard
-
-
-async def _delete_marzban_user_guarded(username: str):
-    with _legacy_account_mutation(username) as guard:
-        if not guard.allowed:
-            return False, "حساب متعلق به فروشگاه است، قفل دارد یا محافظ آماده نیست.", ""
-        # The existing DELETE helper cannot distinguish authenticated absence
-        # from a transport failure. Keep the durable lease for F03.
-        guard.mark_dispatched()
-        result = await _delete_marzban_user_consistent(username)
-        if not guard.fenced:
-            return result
-        if result[0]:
-            return True, result[1], result[2] + "\n⚠️ رزرو نام حساب تا تطبیق قطعی حذف حفظ شد."
-        return False, "نتیجه حذف نیازمند بررسی است؛ درخواست را تکرار نکنید.", ""
-
-
 async def _delete_marzban_user_consistent(username: str):
     """Delete a Marzban user and keep the NVL local record/wallet consistent.
 
@@ -5565,6 +5544,9 @@ async def _delete_marzban_user_consistent(username: str):
     balance is changed.  Refund calculation is done before the remote delete
     because volumetric plans need Marzban usage data.
     """
+    if not await asyncio.to_thread(_legacy_account_mutation_allowed, username):
+        return False, "حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.", ""
+
     def _get_local_v2():
         with db_conn() as conn:
             return conn.execute(
@@ -14062,14 +14044,18 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         }
         
         success_count = 0
+        skipped_count = 0
         for (un,) in v2_users:
+            if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
+                skipped_count += 1
+                continue
             # ارسال صریح inbounds برای بازنویسی کامل تنظیمات قبلی
             ok, _ = await v2ray_engine.modify_user(m_url, m_user, m_pwd, un, inbounds=new_inbounds)
             if ok:
                 success_count += 1
             await asyncio.sleep(0.3)
             
-        await update.message.reply_text(f"✅ ارتقای کاربران پایان یافت.\n{success_count} کاربر از مجموع {len(v2_users)} کاربر V2Ray با موفقیت آپدیت شدند و دسترسی به تمام اینباندها (از جمله VLESS TCP REALITY) برایشان فعال شد.")
+        await update.message.reply_text(f"✅ ارتقای کاربران پایان یافت.\n{success_count} کاربر از مجموع {len(v2_users)} کاربر V2Ray با موفقیت آپدیت شدند و دسترسی به تمام اینباندها (از جمله VLESS TCP REALITY) برایشان فعال شد." + (f"\n{skipped_count} حساب فروشگاه یا با مالکیت نامشخص رد شد." if skipped_count else ""))
         return
     # --- دستور مخفی ادمین برای آپدیت خودکار پورت TLS روی سرورهای Edge ---
     if text == 'tlstoedge' and role == 'admin':
@@ -22334,38 +22320,34 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif d.startswith('mza_resetyes_'):
         username = d[len('mza_resetyes_'):]
-        with _legacy_account_mutation(username) as guard:
-            if not guard.allowed:
-                return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است، قفل دارد یا محافظ آماده نیست.")
-            service = await _get_marzban_admin_service()
-            ok_user, user = await service.get_user(username)
-            if not ok_user or not isinstance(user, dict):
-                await query.edit_message_text("❌ دریافت وضعیت کاربر از Marzban ناموفق بود.")
-                return
-            if str(user.get('status') or '').lower() not in ('active', 'limited'):
-                await query.edit_message_text(
-                    "❌ ریست مصرف برای وضعیت فعلی کاربر مجاز نیست.",
-                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ بازگشت", callback_data=f"mza_user_{username}")]])
-                )
-                return
-            guard.mark_dispatched()
-            ok_reset, reset_data = await service.reset_user_usage(username)
-            if not ok_reset:
-                log.warning("Marzban dashboard usage reset failed for %s: %r", username, reset_data)
-                await query.edit_message_text("❌ ریست مصرف انجام نشد.")
-                return
-            if isinstance(reset_data, dict) and str(reset_data.get('status') or '').lower() == 'active':
-                with db_conn() as conn:
-                    conn.execute(
-                        "UPDATE ssh_accounts SET status='🟢 فعال' "
-                        "WHERE username=? AND service_type IN ('v2ray','v2ray_vol')",
-                        (username,),
-                    )
-            if not await guard.verify_user(service, username, used_traffic=0):
-                return await query.edit_message_text("⚠️ نتیجه عملیات نیازمند تطبیق است؛ درخواست را تکرار نکنید.")
-            await query.answer("✅ مصرف ریست شد")
-            await _show_marzban_user_readonly(query, context, username)
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, username):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
+        service = await _get_marzban_admin_service()
+        ok_user, user = await service.get_user(username)
+        if not ok_user or not isinstance(user, dict):
+            await query.edit_message_text("❌ دریافت وضعیت کاربر از Marzban ناموفق بود.")
             return
+        if str(user.get('status') or '').lower() not in ('active', 'limited'):
+            await query.edit_message_text(
+                "❌ ریست مصرف برای وضعیت فعلی کاربر مجاز نیست.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ بازگشت", callback_data=f"mza_user_{username}")]])
+            )
+            return
+        ok_reset, reset_data = await service.reset_user_usage(username)
+        if not ok_reset:
+            log.warning("Marzban dashboard usage reset failed for %s: %r", username, reset_data)
+            await query.edit_message_text("❌ ریست مصرف انجام نشد.")
+            return
+        if isinstance(reset_data, dict) and str(reset_data.get('status') or '').lower() == 'active':
+            with db_conn() as conn:
+                conn.execute(
+                    "UPDATE ssh_accounts SET status='🟢 فعال' "
+                    "WHERE username=? AND service_type IN ('v2ray','v2ray_vol')",
+                    (username,),
+                )
+        await query.answer("✅ مصرف ریست شد")
+        await _show_marzban_user_readonly(query, context, username)
+        return
 
     elif d.startswith('mza_subname_'):
         username = d[len('mza_subname_'):]
@@ -22479,55 +22461,51 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not (1 <= days <= 3650):
             await query.edit_message_text("❌ مقدار تمدید نامعتبر است.")
             return
-        with _legacy_account_mutation(username) as guard:
-            if not guard.allowed:
-                return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است، قفل دارد یا محافظ آماده نیست.")
-            service = await _get_marzban_admin_service()
-            ok_user, user = await service.get_user(username)
-            if not ok_user or not isinstance(user, dict):
-                await query.edit_message_text("❌ دریافت وضعیت کاربر از Marzban ناموفق بود.")
-                return
-            current_expire = int(user.get('expire', 0) or 0)
-            if current_expire <= 0:
-                await query.edit_message_text(
-                    "❌ این کاربر تاریخ انقضای محدود ندارد.",
-                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ بازگشت", callback_data=f"mza_user_{username}")]])
-                )
-                return
-            base_ts = max(int(time.time()), current_expire)
-            new_expire = base_ts + (days * 86400)
-            guard.mark_dispatched()
-            ok_mod, updated = await service.modify_user(username, expire=new_expire)
-            if not ok_mod:
-                log.warning("Marzban dashboard renewal failed for %s: %r", username, updated)
-                await query.edit_message_text("❌ تمدید انجام نشد.")
-                return
-            new_date = datetime.fromtimestamp(new_expire, tz=timezone.utc).astimezone(IRAN_TZ).strftime("%Y-%m-%d")
-            remote_status = str(updated.get('status') or '').lower() if isinstance(updated, dict) else ''
-            with db_conn() as conn:
-                if remote_status == 'active':
-                    conn.execute(
-                        "UPDATE ssh_accounts SET expire_date=?, status='🟢 فعال', hold_active=0 "
-                        "WHERE username=? AND service_type IN ('v2ray','v2ray_vol')",
-                        (new_date, username),
-                    )
-                elif remote_status == 'disabled':
-                    conn.execute(
-                        "UPDATE ssh_accounts SET expire_date=?, status='🔴 غیرفعال', hold_active=0 "
-                        "WHERE username=? AND service_type IN ('v2ray','v2ray_vol')",
-                        (new_date, username),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE ssh_accounts SET expire_date=?, hold_active=0 "
-                        "WHERE username=? AND service_type IN ('v2ray','v2ray_vol')",
-                        (new_date, username),
-                    )
-            if not await guard.verify_user(service, username, expire=new_expire):
-                return await query.edit_message_text("⚠️ نتیجه عملیات نیازمند تطبیق است؛ درخواست را تکرار نکنید.")
-            await query.answer(f"✅ {days} روز تمدید شد")
-            await _show_marzban_user_readonly(query, context, username)
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, username):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
+        service = await _get_marzban_admin_service()
+        ok_user, user = await service.get_user(username)
+        if not ok_user or not isinstance(user, dict):
+            await query.edit_message_text("❌ دریافت وضعیت کاربر از Marzban ناموفق بود.")
             return
+        current_expire = int(user.get('expire', 0) or 0)
+        if current_expire <= 0:
+            await query.edit_message_text(
+                "❌ این کاربر تاریخ انقضای محدود ندارد.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ بازگشت", callback_data=f"mza_user_{username}")]])
+            )
+            return
+        base_ts = max(int(time.time()), current_expire)
+        new_expire = base_ts + (days * 86400)
+        ok_mod, updated = await service.modify_user(username, expire=new_expire)
+        if not ok_mod:
+            log.warning("Marzban dashboard renewal failed for %s: %r", username, updated)
+            await query.edit_message_text("❌ تمدید انجام نشد.")
+            return
+        new_date = datetime.fromtimestamp(new_expire, tz=timezone.utc).astimezone(IRAN_TZ).strftime("%Y-%m-%d")
+        remote_status = str(updated.get('status') or '').lower() if isinstance(updated, dict) else ''
+        with db_conn() as conn:
+            if remote_status == 'active':
+                conn.execute(
+                    "UPDATE ssh_accounts SET expire_date=?, status='🟢 فعال', hold_active=0 "
+                    "WHERE username=? AND service_type IN ('v2ray','v2ray_vol')",
+                    (new_date, username),
+                )
+            elif remote_status == 'disabled':
+                conn.execute(
+                    "UPDATE ssh_accounts SET expire_date=?, status='🔴 غیرفعال', hold_active=0 "
+                    "WHERE username=? AND service_type IN ('v2ray','v2ray_vol')",
+                    (new_date, username),
+                )
+            else:
+                conn.execute(
+                    "UPDATE ssh_accounts SET expire_date=?, hold_active=0 "
+                    "WHERE username=? AND service_type IN ('v2ray','v2ray_vol')",
+                    (new_date, username),
+                )
+        await query.answer(f"✅ {days} روز تمدید شد")
+        await _show_marzban_user_readonly(query, context, username)
+        return
 
     elif d.startswith('mza_addvol_') and not d.startswith('mza_addvol_custom_') and not d.startswith('mza_addvolyes_'):
         username = d[len('mza_addvol_'):]
@@ -22570,47 +22548,43 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not (1 <= gb <= 10000):
             await query.edit_message_text("❌ مقدار حجم نامعتبر است.")
             return
-        with _legacy_account_mutation(username) as guard:
-            if not guard.allowed:
-                return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است، قفل دارد یا محافظ آماده نیست.")
-            service = await _get_marzban_admin_service()
-            ok_user, user = await service.get_user(username)
-            if not ok_user or not isinstance(user, dict):
-                await query.edit_message_text("❌ دریافت وضعیت کاربر از Marzban ناموفق بود.")
-                return
-            current_limit = int(user.get('data_limit', 0) or 0)
-            if current_limit <= 0:
-                await query.edit_message_text(
-                    "❌ این کاربر محدودیت حجم ندارد؛ افزایش حجم روی پلن نامحدود اعمال نمی‌شود.",
-                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ بازگشت", callback_data=f"mza_user_{username}")]])
-                )
-                return
-            new_limit = current_limit + (gb * 1024**3)
-            guard.mark_dispatched()
-            ok_mod, updated = await service.modify_user(username, data_limit=new_limit)
-            if not ok_mod:
-                log.warning("Marzban dashboard add-volume failed for %s: %r", username, updated)
-                await query.edit_message_text("❌ افزایش حجم انجام نشد.")
-                return
-            remote_status = str(updated.get('status') or '').lower() if isinstance(updated, dict) else ''
-            with db_conn() as conn:
-                if remote_status == 'active':
-                    conn.execute(
-                        "UPDATE ssh_accounts SET data_limit=?, status='🟢 فعال' "
-                        "WHERE username=? AND service_type IN ('v2ray','v2ray_vol')",
-                        (new_limit, username),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE ssh_accounts SET data_limit=? "
-                        "WHERE username=? AND service_type IN ('v2ray','v2ray_vol')",
-                        (new_limit, username),
-                    )
-            if not await guard.verify_user(service, username, data_limit=new_limit):
-                return await query.edit_message_text("⚠️ نتیجه عملیات نیازمند تطبیق است؛ درخواست را تکرار نکنید.")
-            await query.answer(f"✅ {gb} گیگ اضافه شد")
-            await _show_marzban_user_readonly(query, context, username)
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, username):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
+        service = await _get_marzban_admin_service()
+        ok_user, user = await service.get_user(username)
+        if not ok_user or not isinstance(user, dict):
+            await query.edit_message_text("❌ دریافت وضعیت کاربر از Marzban ناموفق بود.")
             return
+        current_limit = int(user.get('data_limit', 0) or 0)
+        if current_limit <= 0:
+            await query.edit_message_text(
+                "❌ این کاربر محدودیت حجم ندارد؛ افزایش حجم روی پلن نامحدود اعمال نمی‌شود.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ بازگشت", callback_data=f"mza_user_{username}")]])
+            )
+            return
+        new_limit = current_limit + (gb * 1024**3)
+        ok_mod, updated = await service.modify_user(username, data_limit=new_limit)
+        if not ok_mod:
+            log.warning("Marzban dashboard add-volume failed for %s: %r", username, updated)
+            await query.edit_message_text("❌ افزایش حجم انجام نشد.")
+            return
+        remote_status = str(updated.get('status') or '').lower() if isinstance(updated, dict) else ''
+        with db_conn() as conn:
+            if remote_status == 'active':
+                conn.execute(
+                    "UPDATE ssh_accounts SET data_limit=?, status='🟢 فعال' "
+                    "WHERE username=? AND service_type IN ('v2ray','v2ray_vol')",
+                    (new_limit, username),
+                )
+            else:
+                conn.execute(
+                    "UPDATE ssh_accounts SET data_limit=? "
+                    "WHERE username=? AND service_type IN ('v2ray','v2ray_vol')",
+                    (new_limit, username),
+                )
+        await query.answer(f"✅ {gb} گیگ اضافه شد")
+        await _show_marzban_user_readonly(query, context, username)
+        return
 
     elif d.startswith('mza_delete_') and not d.startswith('mza_deleteyes_'):
         username = d[len('mza_delete_'):]
@@ -22627,7 +22601,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif d.startswith('mza_deleteyes_'):
         username = d[len('mza_deleteyes_'):]
-        ok_del, msg, refund_note = await _delete_marzban_user_guarded(username)
+        ok_del, msg, refund_note = await _delete_marzban_user_consistent(username)
         if not ok_del:
             await query.edit_message_text(
                 f"⚠️ {esc(msg)}",
@@ -22929,150 +22903,138 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         mode = context.user_data.get('v2_renew_mode', 'extend')
         if not days or not un: return await query.message.reply_text("❌ تراکنش منقضی شده است.")
         
-        with _legacy_account_mutation(un) as guard:
-            if not guard.allowed:
-                return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است، قفل دارد یا محافظ آماده نیست.")
-            cur = await asyncio.to_thread(_db_get_user, un)
-            if not cur: return await query.edit_message_text("❌ اکانت یافت نشد.")
-            if not _can_manage_user(role, ag_id, cur[5]):
-                return await query.message.reply_text("⛔️ شما مجاز به مدیریت این اکانت نیستید.")
-            if await asyncio.to_thread(_db_get_user_service_type, un) != 'v2ray':
-                return await query.edit_message_text("⛔️ تغییر زمان برای این نوع سرویس مجاز نیست.")
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
+        cur = await asyncio.to_thread(_db_get_user, un)
+        if not cur: return await query.edit_message_text("❌ اکانت یافت نشد.")
+        if not _can_manage_user(role, ag_id, cur[5]):
+            return await query.message.reply_text("⛔️ شما مجاز به مدیریت این اکانت نیستید.")
+        if await asyncio.to_thread(_db_get_user_service_type, un) != 'v2ray':
+            return await query.edit_message_text("⛔️ تغییر زمان برای این نوع سرویس مجاز نیست.")
 
-            try:
-                cost = 0.0
-                retail_dec = Decimal("0")
-                ainf = None
-                if role == 'agent':
-                    ainf = await asyncio.to_thread(_db_get_agent_info, ag_id)
-                    if not ainf: return await query.edit_message_text("❌ خطا: اطلاعات نمایندگی یافت نشد.")
+        try:
+            cost = 0.0
+            retail_dec = Decimal("0")
+            ainf = None
+            if role == 'agent':
+                ainf = await asyncio.to_thread(_db_get_agent_info, ag_id)
+                if not ainf: return await query.edit_message_text("❌ خطا: اطلاعات نمایندگی یافت نشد.")
                 
-                    limit = cur[3]
-                    v2_bp = ainf[16] if len(ainf)>16 and ainf[16] else '160000'
-                    base_price_dec = _parse_price_to_decimal(v2_bp, Decimal("160000"))
-                    import math
-                    daily_price = float(base_price_dec) / 30.0
-                    retail_dec = Decimal(math.ceil(daily_price * days * limit))
-                    cost = float(retail_dec)
+                limit = cur[3]
+                v2_bp = ainf[16] if len(ainf)>16 and ainf[16] else '160000'
+                base_price_dec = _parse_price_to_decimal(v2_bp, Decimal("160000"))
+                import math
+                daily_price = float(base_price_dec) / 30.0
+                retail_dec = Decimal(math.ceil(daily_price * days * limit))
+                cost = float(retail_dec)
 
-                    if mode == 'extend' and ainf[2] < cost and not context.user_data.get('emergency_approved'):
-                        has_opt, remaining_em, shortfall, used_em, req_cnt = _check_emergency_option(ainf, cost)
-                        can_use_em, active_count = _agent_can_use_emergency_credit(ag_id)
-                        if has_opt and can_use_em:
-                            kb_em = [[InlineKeyboardButton("🆘 استفاده از شارژ اضطراری", callback_data="v2rn_emergency_yes")],
-                                     [InlineKeyboardButton("↩️ انصراف", callback_data=f"udet_{un}")]]
-                            await query.edit_message_text(
-                                f"❌ <b>موجودی ناکافی برای تمدید V2Ray!</b>\n\n💰 موجودی شما: {int(ainf[2]):,} تومان\n💳 هزینه تمدید {days} روزه: {int(cost):,} تومان\n\n"
-                                f"🆘 می‌توانید از <b>شارژ اضطراری</b> استفاده کنید (سقف کل: {int(EMERGENCY_CREDIT_LIMIT):,} تومان).",
-                                reply_markup=InlineKeyboardMarkup(kb_em), parse_mode="HTML")
-                            return
-                        return await query.edit_message_text(f"❌ <b>موجودی ناکافی برای تمدید V2Ray!</b>\n\n💰 موجودی: {int(ainf[2]):,} تومان\n💳 هزینه تمدید: {int(cost):,} تومان", parse_mode="HTML")
+                if mode == 'extend' and ainf[2] < cost and not context.user_data.get('emergency_approved'):
+                    has_opt, remaining_em, shortfall, used_em, req_cnt = _check_emergency_option(ainf, cost)
+                    can_use_em, active_count = _agent_can_use_emergency_credit(ag_id)
+                    if has_opt and can_use_em:
+                        kb_em = [[InlineKeyboardButton("🆘 استفاده از شارژ اضطراری", callback_data="v2rn_emergency_yes")],
+                                 [InlineKeyboardButton("↩️ انصراف", callback_data=f"udet_{un}")]]
+                        await query.edit_message_text(
+                            f"❌ <b>موجودی ناکافی برای تمدید V2Ray!</b>\n\n💰 موجودی شما: {int(ainf[2]):,} تومان\n💳 هزینه تمدید {days} روزه: {int(cost):,} تومان\n\n"
+                            f"🆘 می‌توانید از <b>شارژ اضطراری</b> استفاده کنید (سقف کل: {int(EMERGENCY_CREDIT_LIMIT):,} تومان).",
+                            reply_markup=InlineKeyboardMarkup(kb_em), parse_mode="HTML")
+                        return
+                    return await query.edit_message_text(f"❌ <b>موجودی ناکافی برای تمدید V2Ray!</b>\n\n💰 موجودی: {int(ainf[2]):,} تومان\n💳 هزینه تمدید: {int(cost):,} تومان", parse_mode="HTML")
 
-                base_dt = datetime.strptime(cur[1], "%Y-%m-%d")
-                if mode == 'extend' and base_dt < datetime.now(): 
-                    base_dt = datetime.now()
+            base_dt = datetime.strptime(cur[1], "%Y-%m-%d")
+            if mode == 'extend' and base_dt < datetime.now(): 
+                base_dt = datetime.now()
             
-                signed_days = days if mode == 'extend' else -days
-                new_exp_dt = base_dt + timedelta(days=signed_days)
+            signed_days = days if mode == 'extend' else -days
+            new_exp_dt = base_dt + timedelta(days=signed_days)
             
-                if mode == 'reduce' and new_exp_dt <= datetime.now():
-                    return await query.edit_message_text(f"❌ کاهش {days} روز باعث می‌شود اکانت به گذشته/امروز برود و منقضی شود. لطفاً عدد کمتری وارد کنید.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data=f"udet_{un}")]]))
+            if mode == 'reduce' and new_exp_dt <= datetime.now():
+                return await query.edit_message_text(f"❌ کاهش {days} روز باعث می‌شود اکانت به گذشته/امروز برود و منقضی شود. لطفاً عدد کمتری وارد کنید.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data=f"udet_{un}")]]))
 
-                new_exp_db = new_exp_dt.strftime("%Y-%m-%d")
+            new_exp_db = new_exp_dt.strftime("%Y-%m-%d")
             
-                m_admin = await _get_marzban_admin_service()
+            m_admin = await _get_marzban_admin_service()
 
-                # اگر اکانت قبلاً منقضی/آفلاین بوده، با تمدید دوباره فعال می‌شود.
-                new_status = 'active' if mode == 'extend' else None
+            # اگر اکانت قبلاً منقضی/آفلاین بوده، با تمدید دوباره فعال می‌شود.
+            new_status = 'active' if mode == 'extend' else None
 
-                kwargs = {'expire': int(new_exp_dt.timestamp())}
-                if new_status:
-                    kwargs['status'] = new_status
+            kwargs = {'expire': int(new_exp_dt.timestamp())}
+            if new_status:
+                kwargs['status'] = new_status
 
-                guard.mark_dispatched()
-                ok_mod, mod_err = await m_admin.modify_user(un, **kwargs)
-                if not ok_mod:
-                    log.warning("Marzban renewal/reduction failed for %s: %r", un, mod_err)
-                    return await query.edit_message_text("❌ تغییر زمان روی Marzban انجام نشد؛ هیچ تغییر محلی/مالی اعمال نشد.")
+            ok_mod, mod_err = await m_admin.modify_user(un, **kwargs)
+            if not ok_mod:
+                log.warning("Marzban renewal/reduction failed for %s: %r", un, mod_err)
+                return await query.edit_message_text("❌ تغییر زمان روی Marzban انجام نشد؛ هیچ تغییر محلی/مالی اعمال نشد.")
 
-                db_status_update = ", status='🟢 فعال'" if mode == 'extend' else ""
-                with db_conn() as conn: 
-                    conn.execute(f"UPDATE ssh_accounts SET expire_date=?{db_status_update} WHERE username=?", (new_exp_db, un))
+            db_status_update = ", status='🟢 فعال'" if mode == 'extend' else ""
+            with db_conn() as conn: 
+                conn.execute(f"UPDATE ssh_accounts SET expire_date=?{db_status_update} WHERE username=?", (new_exp_db, un))
             
-                if role == 'agent':
-                    if mode == 'extend':
-                        with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost)
-                        await asyncio.to_thread(_db_distribute_commission, ag_id, retail_dec)
-                        await _apply_agent_cashback_if_eligible(ag_id, retail_dec)
-                        emergency_shortfall = max(0.0, cost - ainf[2])
-                        if emergency_shortfall > 0:
-                            await asyncio.to_thread(_db_agent_register_emergency_use, ag_id, emergency_shortfall)
-                            with contextlib.suppress(Exception):
-                                await _notify_admins(context.application, f"🆘 نمایندهٔ «{esc(ainf[0])}» برای تمدید V2Ray <code>{esc(un)}</code> مبلغ {int(emergency_shortfall):,} تومان از شارژ اضطراری استفاده کرد.")
-                    else:
-                        # کاهش تمدید: بازگرداندن پول به نماینده
-                        with db_conn() as conn: nvl_daily_business.refund_purchase(conn, ag_id, cost)
+            if role == 'agent':
+                if mode == 'extend':
+                    with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost)
+                    await asyncio.to_thread(_db_distribute_commission, ag_id, retail_dec)
+                    await _apply_agent_cashback_if_eligible(ag_id, retail_dec)
+                    emergency_shortfall = max(0.0, cost - ainf[2])
+                    if emergency_shortfall > 0:
+                        await asyncio.to_thread(_db_agent_register_emergency_use, ag_id, emergency_shortfall)
+                        with contextlib.suppress(Exception):
+                            await _notify_admins(context.application, f"🆘 نمایندهٔ «{esc(ainf[0])}» برای تمدید V2Ray <code>{esc(un)}</code> مبلغ {int(emergency_shortfall):,} تومان از شارژ اضطراری استفاده کرد.")
+                else:
+                    # کاهش تمدید: بازگرداندن پول به نماینده
+                    with db_conn() as conn: nvl_daily_business.refund_purchase(conn, ag_id, cost)
 
-                if not await guard.verify_user(m_admin, un, **kwargs):
-                    return await query.edit_message_text("⚠️ نتیجه عملیات نیازمند تطبیق است؛ درخواست را تکرار نکنید.")
-                action_str = f"{days} روز تمدید" if mode == 'extend' else f"{days} روز کسر"
-                await query.answer(f"✅ {action_str} با موفقیت انجام شد!")
+            action_str = f"{days} روز تمدید" if mode == 'extend' else f"{days} روز کسر"
+            await query.answer(f"✅ {action_str} با موفقیت انجام شد!")
             
-                try:
-                    actor = f"نماینده: {esc(ainf[0])}" if (role == 'agent' and ainf) else "ادمین"
-                    act_str = "تمدید زمان" if mode == 'extend' else "کاهش زمان"
-                    await _notify_super_admin(context.application, f"🔄 <b>{act_str} V2Ray</b>\nشخص: {actor}\nمیزان اعمال شده: {days} روز", tg_user=update.effective_user)
-                    await asyncio.to_thread(_db_log_activity, ag_id if role=='agent' else 0, un, mode, 'v2ray', f"{days} روز", cost if role=='agent' else 0)
-                except: pass
+            try:
+                actor = f"نماینده: {esc(ainf[0])}" if (role == 'agent' and ainf) else "ادمین"
+                act_str = "تمدید زمان" if mode == 'extend' else "کاهش زمان"
+                await _notify_super_admin(context.application, f"🔄 <b>{act_str} V2Ray</b>\nشخص: {actor}\nمیزان اعمال شده: {days} روز", tg_user=update.effective_user)
+                await asyncio.to_thread(_db_log_activity, ag_id if role=='agent' else 0, un, mode, 'v2ray', f"{days} روز", cost if role=='agent' else 0)
+            except: pass
             
-                safe_clear_context(context)
-                await _show_user_detail(update, un, context)
-            except Exception as e:
-                log.exception("خطا در تغییر زمان v2ray")
-                await query.message.reply_text(f"❌ خطا:\n<code>{esc(str(e))}</code>", parse_mode="HTML")
-                safe_clear_context(context)
+            safe_clear_context(context)
+            await _show_user_detail(update, un, context)
+        except Exception as e:
+            log.exception("خطا در تغییر زمان v2ray")
+            await query.message.reply_text(f"❌ خطا:\n<code>{esc(str(e))}</code>", parse_mode="HTML")
+            safe_clear_context(context)
         
     elif d.startswith("v2act_ul_"):
         un = d.split("_", 2)[2]
-        with _legacy_account_mutation(un) as guard:
-            if not guard.allowed:
-                return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است، قفل دارد یا محافظ آماده نیست.")
-            cur = await asyncio.to_thread(_db_get_user, un)
-            new_limit = 2 if cur[3] == 1 else 1
-            new_gb = 20 if new_limit == 2 else 10
-            m_admin = await _get_marzban_admin_service()
-            guard.mark_dispatched()
-            ok_mod, mod_err = await m_admin.modify_user(un, note=f"IP_LIMIT:{new_limit}", data_limit=new_gb*1024**3)
-            if not ok_mod:
-                log.warning("Marzban user-limit change failed for %s: %r", un, mod_err)
-                return await query.edit_message_text("❌ تغییر تعداد کاربر روی Marzban انجام نشد؛ دیتابیس محلی دست‌نخورده ماند.")
-            with db_conn() as conn: conn.execute("UPDATE ssh_accounts SET users_limit=?, data_limit=? WHERE username=?", (new_limit, new_gb*1024**3, un))
-            if not await guard.verify_user(m_admin, un, note=f"IP_LIMIT:{new_limit}", data_limit=new_gb*1024**3):
-                return await query.edit_message_text("⚠️ نتیجه عملیات نیازمند تطبیق است؛ درخواست را تکرار نکنید.")
-            await query.answer(f"✅ تبدیل به {new_limit} کاربره شد (سقف {new_gb} گیگ)")
-            await _show_user_detail(update, un, context)
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
+        cur = await asyncio.to_thread(_db_get_user, un)
+        new_limit = 2 if cur[3] == 1 else 1
+        new_gb = 20 if new_limit == 2 else 10
+        m_admin = await _get_marzban_admin_service()
+        ok_mod, mod_err = await m_admin.modify_user(un, note=f"IP_LIMIT:{new_limit}", data_limit=new_gb*1024**3)
+        if not ok_mod:
+            log.warning("Marzban user-limit change failed for %s: %r", un, mod_err)
+            return await query.edit_message_text("❌ تغییر تعداد کاربر روی Marzban انجام نشد؛ دیتابیس محلی دست‌نخورده ماند.")
+        with db_conn() as conn: conn.execute("UPDATE ssh_accounts SET users_limit=?, data_limit=? WHERE username=?", (new_limit, new_gb*1024**3, un))
+        await query.answer(f"✅ تبدیل به {new_limit} کاربره شد (سقف {new_gb} گیگ)")
+        await _show_user_detail(update, un, context)
         
     elif d.startswith("v2act_lim_"):
         if role != 'admin': return await query.answer("⛔️ دسترسی غیرمجاز")
         un = d.split("_", 2)[2]
-        with _legacy_account_mutation(un) as guard:
-            if not guard.allowed:
-                return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است، قفل دارد یا محافظ آماده نیست.")
-            with db_conn() as conn: row = conn.execute("SELECT data_limit FROM ssh_accounts WHERE username=?", (un,)).fetchone()
-            cur_limit_bytes = row[0] if row and row[0] else 10*1024**3
-            new_gb = 20 if cur_limit_bytes == 10*1024**3 else 10
-            new_limit_bytes = new_gb * 1024**3
-            m_admin = await _get_marzban_admin_service()
-            guard.mark_dispatched()
-            ok_mod, mod_err = await m_admin.modify_user(un, data_limit=new_limit_bytes)
-            if not ok_mod:
-                log.warning("Marzban daily-limit change failed for %s: %r", un, mod_err)
-                return await query.edit_message_text("❌ تغییر لیمیت روی Marzban انجام نشد؛ دیتابیس محلی دست‌نخورده ماند.")
-            with db_conn() as conn: conn.execute("UPDATE ssh_accounts SET data_limit=? WHERE username=?", (new_limit_bytes, un))
-            if not await guard.verify_user(m_admin, un, data_limit=new_limit_bytes):
-                return await query.edit_message_text("⚠️ نتیجه عملیات نیازمند تطبیق است؛ درخواست را تکرار نکنید.")
-            await query.answer(f"✅ محدودیت روزانه به {new_gb} گیگ تغییر کرد")
-            await _show_user_detail(update, un, context)
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
+        with db_conn() as conn: row = conn.execute("SELECT data_limit FROM ssh_accounts WHERE username=?", (un,)).fetchone()
+        cur_limit_bytes = row[0] if row and row[0] else 10*1024**3
+        new_gb = 20 if cur_limit_bytes == 10*1024**3 else 10
+        new_limit_bytes = new_gb * 1024**3
+        m_admin = await _get_marzban_admin_service()
+        ok_mod, mod_err = await m_admin.modify_user(un, data_limit=new_limit_bytes)
+        if not ok_mod:
+            log.warning("Marzban daily-limit change failed for %s: %r", un, mod_err)
+            return await query.edit_message_text("❌ تغییر لیمیت روی Marzban انجام نشد؛ دیتابیس محلی دست‌نخورده ماند.")
+        with db_conn() as conn: conn.execute("UPDATE ssh_accounts SET data_limit=? WHERE username=?", (new_limit_bytes, un))
+        await query.answer(f"✅ محدودیت روزانه به {new_gb} گیگ تغییر کرد")
+        await _show_user_detail(update, un, context)
 
     elif d.startswith("v2act_addvol_"):
         un = d.split("_", 2)[2]
@@ -23106,88 +23068,81 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not un or not gb:
             return await query.message.reply_text("❌ تراکنش منقضی شده است.")
         
-        with _legacy_account_mutation(un) as guard:
-            if not guard.allowed:
-                return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است، قفل دارد یا محافظ آماده نیست.")
-            try:
-                cost = 0.0
-                retail_dec = Decimal("0")
-                ainf = None
-                if role == 'agent':
-                    ainf = await asyncio.to_thread(_db_get_agent_info, ag_id)
-                    if not ainf: return await query.edit_message_text("❌ خطا: اطلاعات نمایندگی شما یافت نشد.")
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
+        try:
+            cost = 0.0
+            retail_dec = Decimal("0")
+            ainf = None
+            if role == 'agent':
+                ainf = await asyncio.to_thread(_db_get_agent_info, ag_id)
+                if not ainf: return await query.edit_message_text("❌ خطا: اطلاعات نمایندگی شما یافت نشد.")
                 
-                    v2_vol_bp = ainf[17] if len(ainf)>17 and ainf[17] else '4000'
-                    base_price_dec = _parse_price_to_decimal(v2_vol_bp, Decimal("4000"))
-                    retail_dec = base_price_dec * Decimal(gb)
-                    cost = float(retail_dec)
+                v2_vol_bp = ainf[17] if len(ainf)>17 and ainf[17] else '4000'
+                base_price_dec = _parse_price_to_decimal(v2_vol_bp, Decimal("4000"))
+                retail_dec = base_price_dec * Decimal(gb)
+                cost = float(retail_dec)
                 
-                    if ainf[2] < cost and not context.user_data.get('emergency_approved'):
-                        has_opt, remaining_em, shortfall, used_em, req_cnt = _check_emergency_option(ainf, cost)
-                        can_use_em, active_count = _agent_can_use_emergency_credit(ag_id)
-                        if has_opt and can_use_em:
-                            kb_em = [[InlineKeyboardButton("🆘 استفاده از شارژ اضطراری", callback_data="v2addvol_emergency_yes")],
-                                     [InlineKeyboardButton("↩️ انصراف", callback_data=f"udet_{un}")]]
-                            await query.edit_message_text(
-                                f"❌ <b>موجودی ناکافی!</b>\n\n💰 موجودی شما: {int(ainf[2]):,} تومان\n💳 هزینه این افزایش حجم: {int(cost):,} تومان\n\n"
-                                f"🆘 می‌توانید از <b>شارژ اضطراری</b> استفاده کنید (سقف کل: {int(EMERGENCY_CREDIT_LIMIT):,} تومان).",
-                                reply_markup=InlineKeyboardMarkup(kb_em), parse_mode="HTML")
-                            return
-                        extra = ""
-                        if req_cnt >= EMERGENCY_MAX_CONSECUTIVE_REQUESTS: extra = "\n\n🆘 سقف درخواست‌های پیاپی شارژ اضطراری پر شده."
-                        elif used_em > 0: extra = f"\n\n🆘 شارژ اضطراری باقی‌مانده ({int(remaining_em):,} تومان) کافی نیست."
-                        return await query.edit_message_text(f"❌ <b>موجودی ناکافی!</b>\n\n💰 موجودی: {int(ainf[2]):,} تومان\n💳 هزینه: {int(cost):,} تومان{extra}", parse_mode="HTML")
+                if ainf[2] < cost and not context.user_data.get('emergency_approved'):
+                    has_opt, remaining_em, shortfall, used_em, req_cnt = _check_emergency_option(ainf, cost)
+                    can_use_em, active_count = _agent_can_use_emergency_credit(ag_id)
+                    if has_opt and can_use_em:
+                        kb_em = [[InlineKeyboardButton("🆘 استفاده از شارژ اضطراری", callback_data="v2addvol_emergency_yes")],
+                                 [InlineKeyboardButton("↩️ انصراف", callback_data=f"udet_{un}")]]
+                        await query.edit_message_text(
+                            f"❌ <b>موجودی ناکافی!</b>\n\n💰 موجودی شما: {int(ainf[2]):,} تومان\n💳 هزینه این افزایش حجم: {int(cost):,} تومان\n\n"
+                            f"🆘 می‌توانید از <b>شارژ اضطراری</b> استفاده کنید (سقف کل: {int(EMERGENCY_CREDIT_LIMIT):,} تومان).",
+                            reply_markup=InlineKeyboardMarkup(kb_em), parse_mode="HTML")
+                        return
+                    extra = ""
+                    if req_cnt >= EMERGENCY_MAX_CONSECUTIVE_REQUESTS: extra = "\n\n🆘 سقف درخواست‌های پیاپی شارژ اضطراری پر شده."
+                    elif used_em > 0: extra = f"\n\n🆘 شارژ اضطراری باقی‌مانده ({int(remaining_em):,} تومان) کافی نیست."
+                    return await query.edit_message_text(f"❌ <b>موجودی ناکافی!</b>\n\n💰 موجودی: {int(ainf[2]):,} تومان\n💳 هزینه: {int(cost):,} تومان{extra}", parse_mode="HTML")
 
-                await query.edit_message_text("⏳ در حال اعمال در NVL V2RAY...")
-                m_admin = await _get_marzban_admin_service()
+            await query.edit_message_text("⏳ در حال اعمال در NVL V2RAY...")
+            m_admin = await _get_marzban_admin_service()
 
-                ok_get, m_data = await m_admin.get_user(un)
-                if not ok_get or not isinstance(m_data, dict):
-                    return await query.edit_message_text("❌ خطا در ارتباط با سرور V2Ray.")
+            ok_get, m_data = await m_admin.get_user(un)
+            if not ok_get or not isinstance(m_data, dict):
+                return await query.edit_message_text("❌ خطا در ارتباط با سرور V2Ray.")
 
-                cur_limit_bytes = m_data.get('data_limit', 0)
-                add_bytes = int(gb) * 1024**3
-                new_limit_bytes = cur_limit_bytes + add_bytes
+            cur_limit_bytes = m_data.get('data_limit', 0)
+            add_bytes = int(gb) * 1024**3
+            new_limit_bytes = cur_limit_bytes + add_bytes
 
-                guard.mark_dispatched()
-                ok_mod, mod_err = await m_admin.modify_user(un, data_limit=new_limit_bytes)
-                if not ok_mod:
-                    log.warning("Marzban add-volume failed for %s: %r", un, mod_err)
-                    return await query.edit_message_text("❌ خطا در اعمال حجم روی سرور؛ تغییر مالی/محلی انجام نشد.")
+            ok_mod, mod_err = await m_admin.modify_user(un, data_limit=new_limit_bytes)
+            if not ok_mod:
+                log.warning("Marzban add-volume failed for %s: %r", un, mod_err)
+                return await query.edit_message_text("❌ خطا در اعمال حجم روی سرور؛ تغییر مالی/محلی انجام نشد.")
             
-                with db_conn() as conn:
-                    conn.execute("UPDATE ssh_accounts SET data_limit=? WHERE username=?", (new_limit_bytes, un))
+            with db_conn() as conn:
+                conn.execute("UPDATE ssh_accounts SET data_limit=? WHERE username=?", (new_limit_bytes, un))
                 
-                if role == 'agent':
-                    try:
-                        with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost)
-                        await asyncio.to_thread(_db_distribute_commission, ag_id, retail_dec)
-                        await _apply_agent_cashback_if_eligible(ag_id, retail_dec)
-                        emergency_shortfall = max(0.0, cost - ainf[2])
-                        if emergency_shortfall > 0:
-                            await asyncio.to_thread(_db_agent_register_emergency_use, ag_id, emergency_shortfall)
-                            with contextlib.suppress(Exception):
-                                await _notify_admins(context.application, f"🆘 نمایندهٔ «{esc(ainf[0])}» برای افزایش حجم V2Ray <code>{esc(un)}</code> مبلغ {int(emergency_shortfall):,} تومان از شارژ اضطراری استفاده کرد.")
-                    except Exception:
-                        log.exception("خطا در کسر کیف‌پول افزایش حجم V2Ray")
-                        if guard.fenced:
-                            return await query.edit_message_text("⚠️ ثبت مالی نیازمند بررسی است؛ درخواست را تکرار نکنید.")
-
+            if role == 'agent':
                 try:
-                    actor = f"نماینده: {esc(ainf[0])}" if (role == 'agent' and ainf) else "ادمین"
-                    await _notify_super_admin(context.application, f"➕ <b>افزایش حجم V2Ray</b>\nشخص: {actor}\nمیزان اضافه شده: {gb} گیگابایت", tg_user=update.effective_user)
-                    await asyncio.to_thread(_db_log_activity, ag_id if role=='agent' else 0, un, 'extend', 'v2ray_vol', f"{gb} گیگ", cost if role=='agent' else 0)
-                except: pass
+                    with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost)
+                    await asyncio.to_thread(_db_distribute_commission, ag_id, retail_dec)
+                    await _apply_agent_cashback_if_eligible(ag_id, retail_dec)
+                    emergency_shortfall = max(0.0, cost - ainf[2])
+                    if emergency_shortfall > 0:
+                        await asyncio.to_thread(_db_agent_register_emergency_use, ag_id, emergency_shortfall)
+                        with contextlib.suppress(Exception):
+                            await _notify_admins(context.application, f"🆘 نمایندهٔ «{esc(ainf[0])}» برای افزایش حجم V2Ray <code>{esc(un)}</code> مبلغ {int(emergency_shortfall):,} تومان از شارژ اضطراری استفاده کرد.")
+                except Exception: log.exception("خطا در کسر کیف‌پول افزایش حجم V2Ray")
 
-                if not await guard.verify_user(m_admin, un, data_limit=new_limit_bytes):
-                    return await query.edit_message_text("⚠️ نتیجه عملیات نیازمند تطبیق است؛ درخواست را تکرار نکنید.")
-                await query.answer(f"✅ {gb} گیگ به اکانت اضافه شد!")
-                safe_clear_context(context)
-                await _show_user_detail(update, un, context)
+            try:
+                actor = f"نماینده: {esc(ainf[0])}" if (role == 'agent' and ainf) else "ادمین"
+                await _notify_super_admin(context.application, f"➕ <b>افزایش حجم V2Ray</b>\nشخص: {actor}\nمیزان اضافه شده: {gb} گیگابایت", tg_user=update.effective_user)
+                await asyncio.to_thread(_db_log_activity, ag_id if role=='agent' else 0, un, 'extend', 'v2ray_vol', f"{gb} گیگ", cost if role=='agent' else 0)
+            except: pass
 
-            except Exception as e:
-                log.exception("خطا در افزایش حجم")
-                await query.edit_message_text(f"❌ خطا:\n<code>{esc(str(e))}</code>", parse_mode="HTML")
+            await query.answer(f"✅ {gb} گیگ به اکانت اضافه شد!")
+            safe_clear_context(context)
+            await _show_user_detail(update, un, context)
+
+        except Exception as e:
+            log.exception("خطا در افزایش حجم")
+            await query.edit_message_text(f"❌ خطا:\n<code>{esc(str(e))}</code>", parse_mode="HTML")
 
     elif d.startswith("v2act_decvol_"):
         if role != 'admin': return await query.answer("⛔️ دسترسی غیرمجاز")
@@ -23202,34 +23157,30 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         gb = context.user_data.get('v2_vol_dec_gb')
         if not un or not gb: return await query.message.reply_text("❌ تراکنش منقضی شده است.")
         
-        with _legacy_account_mutation(un) as guard:
-            if not guard.allowed:
-                return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است، قفل دارد یا محافظ آماده نیست.")
-            await query.edit_message_text("⏳ در حال اعمال در NVL V2RAY...")
-            m_admin = await _get_marzban_admin_service()
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
+        await query.edit_message_text("⏳ در حال اعمال در NVL V2RAY...")
+        m_admin = await _get_marzban_admin_service()
 
-            ok_get, m_data = await m_admin.get_user(un)
-            if not ok_get or not isinstance(m_data, dict):
-                return await query.edit_message_text("❌ خطا در ارتباط با سرور V2Ray.")
+        ok_get, m_data = await m_admin.get_user(un)
+        if not ok_get or not isinstance(m_data, dict):
+            return await query.edit_message_text("❌ خطا در ارتباط با سرور V2Ray.")
 
-            cur_limit_bytes = m_data.get('data_limit', 0)
-            dec_bytes = int(gb) * 1024**3
-            new_limit_bytes = max(0, cur_limit_bytes - dec_bytes)
+        cur_limit_bytes = m_data.get('data_limit', 0)
+        dec_bytes = int(gb) * 1024**3
+        new_limit_bytes = max(0, cur_limit_bytes - dec_bytes)
 
-            guard.mark_dispatched()
-            ok_mod, mod_err = await m_admin.modify_user(un, data_limit=new_limit_bytes)
-            if not ok_mod:
-                log.warning("Marzban decrease-volume failed for %s: %r", un, mod_err)
-                return await query.edit_message_text("❌ خطا در کاهش حجم روی سرور؛ دیتابیس محلی دست‌نخورده ماند.")
+        ok_mod, mod_err = await m_admin.modify_user(un, data_limit=new_limit_bytes)
+        if not ok_mod:
+            log.warning("Marzban decrease-volume failed for %s: %r", un, mod_err)
+            return await query.edit_message_text("❌ خطا در کاهش حجم روی سرور؛ دیتابیس محلی دست‌نخورده ماند.")
             
-            with db_conn() as conn:
-                conn.execute("UPDATE ssh_accounts SET data_limit=? WHERE username=?", (new_limit_bytes, un))
+        with db_conn() as conn:
+            conn.execute("UPDATE ssh_accounts SET data_limit=? WHERE username=?", (new_limit_bytes, un))
         
-            if not await guard.verify_user(m_admin, un, data_limit=new_limit_bytes):
-                return await query.edit_message_text("⚠️ نتیجه عملیات نیازمند تطبیق است؛ درخواست را تکرار نکنید.")
-            await query.answer(f"✅ {gb} گیگ از اکانت کسر شد!")
-            safe_clear_context(context)
-            await _show_user_detail(update, un, context)
+        await query.answer(f"✅ {gb} گیگ از اکانت کسر شد!")
+        safe_clear_context(context)
+        await _show_user_detail(update, un, context)
 
     elif d.startswith("v2act_dl_"):
         un = d.split("_", 2)[2]
@@ -23242,7 +23193,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not owner:
             return await query.edit_message_text("❌ این کاربر دیگر وجود ندارد.")
 
-        ok_del, msg, refund_note = await _delete_marzban_user_guarded(un)
+        ok_del, msg, refund_note = await _delete_marzban_user_consistent(un)
         if not ok_del:
             return await query.edit_message_text(
                 f"⚠️ {esc(msg)}",

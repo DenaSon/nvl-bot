@@ -1,6 +1,7 @@
 import sqlite3
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -8,6 +9,7 @@ from unittest.mock import AsyncMock
 import nvl_retail_store as store
 import nvl_retail_bot as bot
 import nvl_retail_receipts as receipts
+import nvl_retail_changes as changes
 
 
 class RetailBotTests(unittest.IsolatedAsyncioTestCase):
@@ -269,6 +271,131 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(original,bot.preview_order_id(124,1,1))
         self.assertNotEqual(original,bot.preview_order_id(123,2,1))
         self.assertNotEqual(original,bot.preview_order_id(123,1,2))
+
+
+    def change_source(self, kind="v2ray", uid=123):
+        pid=bot.db_call(self.path,store.publish_product,title="اشتراک تست",service_type=kind,
+            duration_days=0 if kind=="v2ray_vol" else 30,
+            quota_bytes=10*1024**3 if kind=="v2ray_vol" else None,
+            users_limit=None if kind=="v2ray_vol" else 2,price_toman=125000)
+        oid=str(uuid.uuid4())
+        row=bot.db_call(self.path,store.create_order,telegram_user_id=uid,product_id=pid,
+            order_id=oid,checkout_mode="LIVE",payment_method="RECEIPT")
+        rid=bot.db_call(self.path,receipts.submit,telegram_user_id=uid,order_id=oid,
+            file_unique_id=oid,photo=b"\xff\xd8"+oid.encode()+b"\xff\xd9")
+        bot.db_call(self.path,receipts.review,receipt_id=rid,reviewer_id=7,approve=True)
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("UPDATE orders SET fulfillment_state='DELIVERED',service_ref=? WHERE id=?",
+                         ("retail:"+row["operation_id"],oid))
+        option=bot.db_call(self.path,changes.publish_option,service_type=kind,
+            action="add_volume" if kind=="v2ray_vol" else "renew",quantity=20,price_toman=75000)
+        return oid,option
+
+    def change_ui(self, kinds=("ssh","v2ray","v2ray_vol")):
+        bot.db_call(self.path,receipts.set_card,card_number="1234567890123456",card_holder="test")
+        return bot.RetailUI(self.path,receipt_checkout=True,change_checkout_customer_id=123,
+                            change_checkout_types=kinds)
+
+    def callbacks(self, update):
+        return [b.callback_data for row in update.callback_query.edit_message_text.call_args.kwargs[
+            "reply_markup"].inline_keyboard for b in row]
+
+    async def change_selection(self, ui, ctx, oid):
+        update=self.update(f"retail:change:{oid}:0")
+        await ui.callback(update,ctx)
+        callback=next(c for c in self.callbacks(update) if c.startswith("retail:change-buy:"))
+        self.assertLessEqual(len(callback.encode()),64)
+        return callback
+
+    async def test_change_checkout_all_types_and_approval(self):
+        ui=self.change_ui()
+        for kind in ("ssh","v2ray","v2ray_vol"):
+            oid,opt=self.change_source(kind)
+            ctx=SimpleNamespace(user_data={})
+            detail=self.update(f"retail:order:{oid}")
+            await ui.callback(detail,ctx)
+            self.assertIn(f"retail:change:{oid}:0",self.callbacks(detail))
+            button=await self.change_selection(ui,ctx,oid)
+            update=self.update(button)
+            await ui.callback(update,ctx)
+            change_id=ctx.user_data["receipt_order"]
+            self.assertIn("75,000 تومان",update.callback_query.edit_message_text.call_args.args[0])
+            # Replay preserves order identity and does not create another charge.
+            await ui.callback(self.update(button),ctx)
+            self.assertEqual(ctx.user_data["receipt_order"],change_id)
+            with sqlite3.connect(self.path) as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM orders WHERE source_order_id=?",(oid,)).fetchone()[0],1)
+            raw=b"\xff\xd8"+change_id.encode()+b"\xff\xd9"
+            remote=SimpleNamespace(file_size=len(raw),download_as_bytearray=AsyncMock(return_value=bytearray(raw)))
+            photo=SimpleNamespace(file_size=len(raw),file_unique_id=change_id,get_file=AsyncMock(return_value=remote))
+            update.effective_message=SimpleNamespace(photo=[photo],reply_text=AsyncMock())
+            await ui.photo(update,ctx)
+            pending=bot.db_call(self.path,receipts.pending)
+            self.assertEqual(len(pending),1)
+            self.assertTrue(bot.db_call(self.path,receipts.review,receipt_id=pending[0]["id"],reviewer_id=7,approve=True))
+            self.assertFalse(bot.db_call(self.path,receipts.review,receipt_id=pending[0]["id"],reviewer_id=7,approve=True))
+            row=bot.db_call(self.path,bot.customer_order_detail,telegram_user_id=123,order_id=change_id)
+            self.assertEqual(row["payment_state"],"PAID")
+            self.assertEqual(row["price_toman"],75000)
+            self.assertEqual(row["action"],"add_volume" if kind=="v2ray_vol" else "renew")
+            self.assertIsNone(row["service_ref"])
+            self.assertIn("اعمال تغییر",bot.order_status(row))
+
+    async def test_change_checkout_disabled_wrong_owner_and_type(self):
+        oid,opt=self.change_source()
+        ctx=SimpleNamespace(user_data={})
+        for ui,uid in ((self.ui,123),(bot.RetailUI(self.path,receipt_checkout=True),123),
+                       (self.change_ui(("ssh",)),123),(self.change_ui(),456)):
+            detail=self.update(f"retail:order:{oid}",user=uid)
+            await ui.callback(detail,ctx)
+            self.assertNotIn(f"retail:change:{oid}:0",self.callbacks(detail))
+            await ui.callback(self.update(f"retail:change:{oid}:0",user=uid),ctx)
+        self.assertEqual(len(self.orders()),1)
+        self.assertEqual(self.orders(456),[])
+
+    async def test_change_selection_retired_stale_and_pending(self):
+        ui=self.change_ui()
+        oid,opt=self.change_source()
+        ctx=SimpleNamespace(user_data={})
+        button=await self.change_selection(ui,ctx,oid)
+        bot.db_call(self.path,changes.retire_option,option_id=opt)
+        await ui.callback(self.update(button),ctx)
+        self.assertEqual(len(self.orders()),1)
+        bot.db_call(self.path,changes.publish_option,service_type="v2ray",action="renew",quantity=30,price_toman=90000)
+        first=await self.change_selection(ui,ctx,oid)
+        second=await self.change_selection(ui,ctx,oid)
+        await ui.callback(self.update(first),ctx)
+        self.assertEqual(len(self.orders()),1)
+        await ui.callback(self.update(second),ctx)
+        self.assertEqual(len(self.orders()),2)
+        third=await self.change_selection(ui,ctx,oid)
+        await ui.callback(self.update(third),ctx)
+        self.assertEqual(len(self.orders()),2)
+
+    async def test_change_receipt_requires_gate_even_for_stale_context(self):
+        ui=self.change_ui()
+        oid,opt=self.change_source()
+        ctx=SimpleNamespace(user_data={})
+        button=await self.change_selection(ui,ctx,oid)
+        await ui.callback(self.update(button),ctx)
+        change_id=ctx.user_data["receipt_order"]
+        disabled=bot.RetailUI(self.path,receipt_checkout=True)
+        update=self.update(f"retail:receipt:{change_id}")
+        await disabled.callback(update,ctx)
+        self.assertNotIn("receipt_order",ctx.user_data)
+        ctx.user_data["receipt_order"]=change_id
+        photo=SimpleNamespace(file_size=10,get_file=AsyncMock())
+        update.effective_message=SimpleNamespace(photo=[photo],reply_text=AsyncMock())
+        await disabled.photo(update,ctx)
+        photo.get_file.assert_not_awaited()
+        self.assertEqual(bot.db_call(self.path,receipts.pending),[])
+
+    def test_change_checkout_requires_explicit_configuration(self):
+        for kwargs in (dict(change_checkout_types=("ssh",),receipt_checkout=True),
+                       dict(change_checkout_types=("ssh",),change_checkout_customer_id=123),
+                       dict(change_checkout_types=("unknown",),receipt_checkout=True,change_checkout_customer_id=123)):
+            with self.assertRaises(ValueError):
+                bot.RetailUI(self.path,**kwargs)
 
 
 if __name__ == "__main__":

@@ -278,7 +278,8 @@ class RetailUI:
                 plans=[p for p in await self.read(store.catalog) if p["price_toman"] is not None]
                 plans.sort(key=lambda p:(list(_TYPES).index(p["service_type"]),p["price_toman"],p["id"]))
                 rows=[[InlineKeyboardButton(
-                    plan_label(p, include_price=True), style="primary",
+                    {"ssh": "🔐", "v2ray": "🚀", "v2ray_vol": "📦"}[p["service_type"]]
+                    + " " + plan_label(p, include_price=True), style="primary",
                     callback_data=f"retail:plan:{p['id']}")] for p in plans[page*8:page*8+8]]
                 await q.edit_message_text("<b>🛒 پلن‌های فروشگاه</b>\n\nپلن موردنظر را انتخاب کنید." if plans else "فعلاً پلنی فعال نیست.",
                     parse_mode="HTML",

@@ -45,16 +45,18 @@ def request(conn, *, telegram_user_id, order_id):
         return "QUEUED"
 
 
-def pending(conn, *, telegram_user_id):
-    core._integer(telegram_user_id,"telegram_user_id")
+def pending(conn, *, telegram_user_id=None):
+    if telegram_user_id is not None:
+        core._integer(telegram_user_id,"telegram_user_id")
     store._check(conn)
     now=int(time.time())
-    return store._rows(conn, """SELECT d.order_id,o.service_type FROM retail_redelivery d
+    return store._rows(conn, """SELECT d.order_id,o.service_type,c.telegram_user_id FROM retail_redelivery d
         JOIN orders o ON o.id=d.order_id JOIN customers c ON c.id=o.customer_id
-        WHERE c.telegram_user_id=? AND d.state='PENDING' AND d.requested_at>=?
+        WHERE d.state='PENDING' AND d.requested_at>=?
         AND (d.attempted_at IS NULL OR d.attempted_at<=?) AND """+_ELIGIBLE+
+        (" AND c.telegram_user_id=?" if telegram_user_id is not None else "")+
         " ORDER BY d.requested_at,d.order_id LIMIT 5",
-        (telegram_user_id,now-_MAX_AGE,now-_LEASE))
+        (now-_MAX_AGE,now-_LEASE,*(() if telegram_user_id is None else (telegram_user_id,))))
 
 
 def claim(conn, *, telegram_user_id, order_id):

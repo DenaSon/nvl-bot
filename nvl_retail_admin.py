@@ -5,11 +5,12 @@ Retail database; the existing superadmin authority is read on every update.
 """
 import asyncio
 import logging
+from html import escape
 from io import BytesIO
 from pathlib import Path
 import sqlite3
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import CallbackQueryHandler, CommandHandler
 
 import nvl_retail_bot as retail
@@ -21,38 +22,60 @@ from nvl_superadmin_access import is_private_superadmin
 
 log = logging.getLogger(__name__)
 _PREFIX = "nvlretailadmin:"
-_HELP = (
-    "مدیریت پلن‌ها\n\n"
-    "ثبت پلن مدت‌دار:\n"
-    "/retail add ssh 30 2 100000 نام پلن\n"
-    "/retail add v2ray 30 2 100000 نام پلن\n\n"
-    "ثبت پلن حجمی (اعتبار، حجم گیگابایت، قیمت):\n"
-    "/retail add v2ray_vol 30 50 100000 نام پلن\n"
-    "اعتبار صفر فقط برای پلن حجمی مجاز است.\n\n"
-    "تغییر قیمت: /retail price شناسه قیمت\n"
-    "توقف فروش: /retail retire شناسه\n\n"
-    "تعرفه تمدید (روز، تومان):\n"
-    "/retail renew ssh 30 100000\n"
-    "/retail renew v2ray 30 100000\n"
-    "تعرفه افزایش حجم (گیگابایت، تومان):\n"
-    "/retail volume 20 100000\n"
-    "توقف تعرفه: /retail retire_change شناسه\n\n"
-    "تنظیم کارت: /retail card شماره‌کارت نام‌صاحب‌کارت\n\n"
-    "اعداد بالا صرفاً نمونه‌اند. قیمت برحسب تومان است."
-)
+_HOME = "<b>🛍 مدیریت فروشگاه NVL</b>\n\nپلن‌ها، تعرفه‌ها، رسیدها و گزارش فروشگاه."
+_HELP = "<b>⚙️ تنظیمات فروشگاه</b>\n\nبخش موردنظر را انتخاب کنید. نمونه دستور را کپی، ویرایش و ارسال کنید."
+_HELP_SECTIONS = {
+    "plans": ("📦 مدیریت پلن‌ها", (
+        ("SSH", "مدت (روز)، تعداد کاربر، قیمت (تومان)، نام پلن",
+         "/retail add ssh 30 2 100000 پلن SSH یک‌ماهه"),
+        ("V2Ray نامحدود", "مدت (روز)، تعداد کاربر، قیمت (تومان)، نام پلن",
+         "/retail add v2ray 30 2 100000 پلن نامحدود یک‌ماهه"),
+        ("V2Ray حجمی", "مدت (روز؛ صفر یعنی بدون انقضای زمانی)، حجم (گیگابایت)، قیمت (تومان)، نام پلن",
+         "/retail add v2ray_vol 30 50 100000 پلن ۵۰ گیگابایت"),
+        ("تغییر قیمت", "شناسه پلن فعال، قیمت جدید (تومان)", "/retail price 1 120000"),
+        ("توقف فروش", "شناسه پلن فعال", "/retail retire 1"),
+    )),
+    "changes": ("🔄 تعرفه تمدید و افزایش حجم", (
+        ("تمدید SSH", "مدت تمدید (روز)، قیمت (تومان)", "/retail renew ssh 30 100000"),
+        ("تمدید V2Ray نامحدود", "مدت تمدید (روز)، قیمت (تومان)", "/retail renew v2ray 30 100000"),
+        ("افزایش حجم", "حجم افزوده (گیگابایت)، قیمت (تومان)", "/retail volume 20 100000"),
+        ("توقف تعرفه", "شناسه تعرفه فعال", "/retail retire_change 1"),
+    )),
+    "payment": ("💳 تنظیمات پرداخت", (
+        ("کارت بانکی", "شماره کارت واقعی (۱۶ رقم)، نام صاحب کارت؛ جای‌نگهدار را حتماً جایگزین کنید.",
+         "/retail card شماره‌کارت نام‌صاحب‌کارت"),
+    )),
+}
+
+
+def help_screen(section=None):
+    if section is None:
+        rows = [[InlineKeyboardButton(title, callback_data=_PREFIX+"help:"+key, style="primary")]
+                for key, (title, _) in _HELP_SECTIONS.items()]
+        rows.append([InlineKeyboardButton("↩️ بازگشت", callback_data=_PREFIX+"home")])
+        return _HELP, InlineKeyboardMarkup(rows)
+    title, commands = _HELP_SECTIONS[section]
+    lines = [f"<b>{escape(title)}</b>", "مقادیر نمونه‌اند؛ پیش از ارسال آن‌ها را متناسب با نیاز خود تغییر دهید."]
+    rows = []
+    for label, description, command in commands:
+        lines.extend(["", f"<b>{escape(label)}</b>", escape(description),
+                      f"<code>{escape(command)}</code>"])
+        rows.append([InlineKeyboardButton("📋 کپی "+label, copy_text=CopyTextButton(text=command))])
+    rows.append([InlineKeyboardButton("↩️ بازگشت به تنظیمات", callback_data=_PREFIX+"help")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
 def menu():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("پلن‌های فعال", callback_data=_PREFIX+"plans:0")],
-        [InlineKeyboardButton("گزارش سفارش‌ها", callback_data=_PREFIX+"report")],
-        [InlineKeyboardButton("رسیدهای در انتظار", callback_data=_PREFIX+"receipts")],
-        [InlineKeyboardButton("مدیریت پلن‌ها", callback_data=_PREFIX+"help")],
+        [InlineKeyboardButton("📦 پلن‌های فعال", style="primary", callback_data=_PREFIX+"plans:0")],
+        [InlineKeyboardButton("📊 گزارش سفارش‌ها", style="primary", callback_data=_PREFIX+"report")],
+        [InlineKeyboardButton("🧾 رسیدهای در انتظار", style="primary", callback_data=_PREFIX+"receipts")],
+        [InlineKeyboardButton("⚙️ تنظیمات فروشگاه", style="primary", callback_data=_PREFIX+"help")],
     ])
 
 
 def back():
-    return InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت", callback_data=_PREFIX+"home")]])
+    return InlineKeyboardMarkup([[InlineKeyboardButton("↩️ بازگشت", callback_data=_PREFIX+"home")]])
 
 
 def report(conn):
@@ -161,6 +184,10 @@ class RetailAdmin:
     async def call(self, fn, **kwargs):
         return await asyncio.to_thread(retail.db_call, self.retail_path, fn, **kwargs)
 
+    async def show_home(self, update):
+        if await self.allowed(update) and update.effective_message is not None:
+            await update.effective_message.reply_text(_HOME, parse_mode="HTML", reply_markup=menu())
+
     async def command(self, update, context):
         if not await self.allowed(update):
             return
@@ -168,7 +195,7 @@ class RetailAdmin:
         if msg is None:
             return
         if not context.args:
-            await msg.reply_text("مدیریت فروشگاه NVL\nنسخه آزمایشی", reply_markup=menu())
+            await msg.reply_text(_HOME, parse_mode="HTML", reply_markup=menu())
             return
         try:
             action, fn, kwargs = parse_action(context.args)
@@ -187,7 +214,9 @@ class RetailAdmin:
                      update.effective_user.id, action, kwargs.get("product_id", value), value)
             await msg.reply_text(result, reply_markup=menu())
         except (ValueError, core.OperationConflict):
-            await msg.reply_text("اطلاعات نامعتبر است یا پلن در دسترس نیست.\n\n"+_HELP)
+            text, markup = help_screen()
+            await msg.reply_text("اطلاعات نامعتبر است یا پلن در دسترس نیست.\n\n"+text,
+                                 parse_mode="HTML", reply_markup=markup)
         except (sqlite3.Error, RuntimeError, OSError):
             log.warning("RETAIL_ADMIN_DB_UNAVAILABLE")
             await msg.reply_text("فروشگاه در دسترس نیست. عملیات انجام نشد.")
@@ -201,9 +230,13 @@ class RetailAdmin:
         data = q.data.removeprefix(_PREFIX)
         try:
             if data == "home":
-                await q.edit_message_text("مدیریت فروشگاه NVL", reply_markup=menu())
-            elif data == "help":
-                await q.edit_message_text(_HELP, reply_markup=back())
+                await q.edit_message_text(_HOME, parse_mode="HTML", reply_markup=menu())
+            elif data == "help" or data.startswith("help:"):
+                section = data.split(":", 1)[1] if ":" in data else None
+                if section is not None and section not in _HELP_SECTIONS:
+                    raise ValueError("unknown help section")
+                text, markup = help_screen(section)
+                await q.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
             elif data == "report":
                 customers, states = await self.call(report)
                 await q.edit_message_text(
@@ -230,7 +263,7 @@ class RetailAdmin:
                 items=await self.call(receipts.pending)
                 buttons=[[InlineKeyboardButton(f"#{r['id']} | {r['price_toman']:,} تومان",
                     callback_data=_PREFIX+f"receipt:{r['id']}")] for r in items]
-                buttons.append([InlineKeyboardButton("بازگشت",callback_data=_PREFIX+"home")])
+                buttons.append([InlineKeyboardButton("↩️ بازگشت",callback_data=_PREFIX+"home")])
                 await q.edit_message_text("رسیدهای در انتظار بررسی" if items else "رسید در انتظاری وجود ندارد.",
                     reply_markup=InlineKeyboardMarkup(buttons))
             elif data.startswith("receipt:"):
@@ -247,8 +280,8 @@ class RetailAdmin:
                     caption=f"رسید #{rid}\nپلن: {r['title']}\nمبلغ: {r['price_toman']:,} تومان\n"
                     f"مشتری: {r['telegram_user_id']}\nفقط پس از تطبیق واریز بانکی تأیید کنید.",
                     reply_markup=InlineKeyboardMarkup([
-                        [InlineKeyboardButton("تأیید واریز",callback_data=_PREFIX+f"approve:{rid}"),
-                         InlineKeyboardButton("رد رسید",callback_data=_PREFIX+f"reject:{rid}")]]))
+                        [InlineKeyboardButton("✅ تأیید واریز", style="success",callback_data=_PREFIX+f"approve:{rid}"),
+                         InlineKeyboardButton("❌ رد رسید", style="danger",callback_data=_PREFIX+f"reject:{rid}")]]))
             elif data.startswith(("approve:","reject:")):
                 action,raw=data.split(":",1)
                 rid=int(raw)
@@ -277,7 +310,7 @@ class RetailAdmin:
                     nav.append(InlineKeyboardButton("بعدی", callback_data=_PREFIX+f"plans:{page+1}"))
                 if nav:
                     buttons.append(nav)
-                buttons.append([InlineKeyboardButton("بازگشت", callback_data=_PREFIX+"home")])
+                buttons.append([InlineKeyboardButton("↩️ بازگشت", callback_data=_PREFIX+"home")])
                 await q.edit_message_text("\n\n".join(lines) or "پلن فعالی وجود ندارد.",
                     reply_markup=InlineKeyboardMarkup(buttons))
         except (ValueError, sqlite3.Error, RuntimeError, OSError):

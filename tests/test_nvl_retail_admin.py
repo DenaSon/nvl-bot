@@ -43,6 +43,39 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
     def catalog(self):
         return retail.db_call(self.path,store.catalog)
 
+    async def test_management_home_shortcut_is_superadmin_only(self):
+        for kw in (dict(user=456),dict(user=789),dict(chat_type="group")):
+            update=self.update(**kw)
+            await self.ui.show_home(update)
+            update.effective_message.reply_text.assert_not_awaited()
+        update=self.update()
+        await self.ui.show_home(update)
+        self.assertEqual(update.effective_message.reply_text.call_args.args[0],admin._HOME)
+
+    async def test_copyable_help_sections_are_read_only_and_authorized(self):
+        update=self.update(data="nvlretailadmin:help")
+        await self.ui.callback(update,None)
+        root=update.callback_query.edit_message_text.call_args
+        self.assertEqual(root.kwargs["parse_mode"],"HTML")
+        for section in ("plans","changes","payment"):
+            data="nvlretailadmin:help:"+section
+            forbidden=self.update(user=456,data=data)
+            await self.ui.callback(forbidden,None)
+            forbidden.callback_query.edit_message_text.assert_not_awaited()
+            update=self.update(data=data)
+            await self.ui.callback(update,None)
+            call=update.callback_query.edit_message_text.call_args
+            self.assertEqual(call.kwargs["parse_mode"],"HTML")
+            buttons=[b for row in call.kwargs["reply_markup"].inline_keyboard for b in row]
+            commands=[b.copy_text.text for b in buttons if b.copy_text]
+            self.assertEqual(commands,[x[2] for x in admin._HELP_SECTIONS[section][1]])
+            for command in commands:
+                self.assertIn("<code>"+command+"</code>",call.args[0])
+                self.assertLessEqual(len(command),256)
+                admin.parse_action(command.split()[1:])
+            self.assertTrue(all(b.callback_data is None for b in buttons if b.copy_text))
+        self.assertEqual(self.catalog(),[])
+
     async def test_only_active_private_superadmin_can_add(self):
         args="add ssh 30 2 100 test"
         for kw in (dict(user=456),dict(user=789),dict(chat_type="group")):

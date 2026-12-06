@@ -8881,6 +8881,9 @@ async def show_main_menu(update_or_query, context):
         info = await asyncio.to_thread(_db_get_agent_info, aid) if aid else None
         brand_ready = bool(info and len(info) > 10 and info[10])
     kb = _nav_home_rows(role, brand_ready=brand_ready)
+    if (role == 'admin' and context.bot_data.get("retail_admin_path")
+            and _is_superadmin_identity(update_or_query)):
+        kb.append(["🛍 مدیریت فروشگاه"])
     reply_markup = ReplyKeyboardMarkup(kb, resize_keyboard=True)
     if role == 'admin':
         text = f"🏛 پنل مدیریت {PORTAL_DISPLAY_NAME}"
@@ -12568,6 +12571,16 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = context.user_data.get('state')
     role = context.user_data.get('role')
     chat_id = update.effective_chat.id
+
+    # Retail shortcut is navigation only and does not interrupt an active wizard.
+    if text == "🛍 مدیریت فروشگاه" and state is None:
+        retail_path = context.bot_data.get("retail_admin_path")
+        if retail_path and _is_superadmin_update(update, context):
+            from nvl_retail_admin import RetailAdmin
+            await RetailAdmin(DB_PATH, retail_path).show_home(update)
+        else:
+            await update.message.reply_text("این بخش در دسترس نیست.")
+        return
 
     # Native manual Edge intake: IP -> management SSH port -> root password.
     # Never store the password in context.user_data or Telegram persistence.

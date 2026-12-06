@@ -12,7 +12,7 @@ from pathlib import Path
 import sqlite3
 import uuid
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
@@ -61,17 +61,22 @@ def db_call(path, fn, **kwargs):
         return fn(conn, **kwargs)
 
 
+WELCOME = ("<b>فروشگاه NVL</b>\n\n"
+           "به فروشگاه خوش آمدید.\n"
+           "خرید، تمدید و مدیریت اشتراک‌ها از همین‌جا.")
+
+
 def menu():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("خرید اشتراک", callback_data="retail:catalog")],
-        [InlineKeyboardButton("اشتراک‌های من", callback_data="retail:services"),
-         InlineKeyboardButton("سفارش‌های من", callback_data="retail:orders")],
-        [InlineKeyboardButton("راهنما", callback_data="retail:help")],
+        [InlineKeyboardButton("🛒 خرید اشتراک", style="success", callback_data="retail:catalog")],
+        [InlineKeyboardButton("📦 اشتراک‌های من", style="primary", callback_data="retail:services"),
+         InlineKeyboardButton("📋 سفارش‌های من", style="primary", callback_data="retail:orders")],
+        [InlineKeyboardButton("📚 راهنما", callback_data="retail:help")],
     ])
 
 
 def home_button():
-    return InlineKeyboardButton("بازگشت به منو", callback_data="retail:home")
+    return InlineKeyboardButton("↩️ بازگشت به منو", callback_data="retail:home")
 
 
 def money(value):
@@ -137,7 +142,7 @@ def customer_order_detail(conn, *, telegram_user_id, order_id):
 
 
 def plan_text(plan):
-    lines = [f"<b>{escape(plan['title'])}</b>", "", f"نوع: {_TYPES[plan['service_type']]}"]
+    lines = [f"<b>{escape(plan['title'])}</b>", "", f"🔹 نوع: {_TYPES[plan['service_type']]}"]
     days = plan["duration_days"]
     action=plan.get("action","create")
     if action=="renew":
@@ -149,7 +154,7 @@ def plan_text(plan):
         lines.append(f"{label}: {plan['quota_bytes'] / 1024**3:g} گیگابایت")
     if plan["users_limit"] is not None:
         lines.append(f"تعداد کاربر: {plan['users_limit']}")
-    lines.extend(["", f"مبلغ: <b>{money(plan.get('price_toman'))}</b>"])
+    lines.extend(["", f"💳 مبلغ: <b>{money(plan.get('price_toman'))}</b>"])
     return "\n".join(lines)
 
 
@@ -214,7 +219,7 @@ class RetailUI:
             context.user_data.pop("receipt_order",None)
             context.user_data.pop("change_offer",None)
         await update.effective_message.reply_text(
-            "به فروشگاه NVL خوش آمدید.",
+            WELCOME, parse_mode="HTML",
             reply_markup=menu())
 
     async def callback(self, update, context):
@@ -230,7 +235,7 @@ class RetailUI:
             context.user_data.pop("receipt_order",None)
         try:
             if data == "retail:home":
-                await q.edit_message_text("فروشگاه NVL", reply_markup=menu())
+                await q.edit_message_text(WELCOME, parse_mode="HTML", reply_markup=menu())
                 return
             if data in ("retail:help","retail:help:ssh","retail:help:v2ray"):
                 kind=data.split(":")[-1] if data!="retail:help" else None
@@ -246,9 +251,10 @@ class RetailUI:
                 plans=[p for p in await self.read(store.catalog) if p["price_toman"] is not None]
                 plans.sort(key=lambda p:(list(_TYPES).index(p["service_type"]),p["price_toman"],p["id"]))
                 rows=[[InlineKeyboardButton(
-                    f"{_TYPES[p['service_type']]} · {p['title']} | {money(p['price_toman'])}",
+                    f"{_TYPES[p['service_type']]} · {p['title']} | {money(p['price_toman'])}", style="primary",
                     callback_data=f"retail:plan:{p['id']}")] for p in plans[page*8:page*8+8]]
-                await q.edit_message_text("پلن‌های فروشگاه" if plans else "فعلاً پلنی فعال نیست.",
+                await q.edit_message_text("<b>🛒 پلن‌های فروشگاه</b>\n\nپلن موردنظر را انتخاب کنید." if plans else "فعلاً پلنی فعال نیست.",
+                    parse_mode="HTML",
                     reply_markup=page_keyboard(rows,page=page,total=len(plans),prefix="retail:catalog"))
                 return
             if (data in ("retail:orders","retail:services")
@@ -258,14 +264,14 @@ class RetailUI:
                 page=page_number(data.rsplit(":",1)[1]) if data!=prefix else 0
                 rows,total=await self.read(customer_order_list,telegram_user_id=uid,
                                            delivered=delivered,page=page)
-                buttons=[[InlineKeyboardButton(f"{o['title']} | {order_status(o)}",
+                buttons=[[InlineKeyboardButton(f"{o['title']} | {order_status(o)}", style="primary",
                     callback_data=f"retail:order:{o['id']}")] for o in rows]
-                heading="اشتراک‌های من" if delivered else "سفارش‌های من"
+                heading="<b>📦 اشتراک‌های من</b>" if delivered else "<b>📋 سفارش‌های من</b>"
                 if not rows:
                     heading += "\n\n"+("اشتراکی تحویل داده نشده است." if delivered else "سفارشی ثبت نشده است.")
                     if page==0:
-                        buttons.append([InlineKeyboardButton("خرید اشتراک",callback_data="retail:catalog")])
-                await q.edit_message_text(heading,reply_markup=page_keyboard(
+                        buttons.append([InlineKeyboardButton("🛒 خرید اشتراک", style="success",callback_data="retail:catalog")])
+                await q.edit_message_text(heading,parse_mode="HTML",reply_markup=page_keyboard(
                     buttons,page=page,total=total,prefix=prefix))
                 return
             if data.startswith("retail:order:"):
@@ -280,7 +286,7 @@ class RetailUI:
                         and order["payment_method"]=="RECEIPT" and order["payment_state"]=="PAID"
                         and order["fulfillment_state"]=="DELIVERED" and order["service_ref"]
                         and order["receipt_state"]=="APPROVED"):
-                    buttons.append([InlineKeyboardButton("دریافت اطلاعات اتصال",
+                    buttons.append([InlineKeyboardButton("🔗 دریافت اطلاعات اتصال", style="primary",
                         callback_data=f"retail:resend:{oid}")])
                     if order["redelivery_state"]=="FAILED":
                         notice="\nارسال ناموفق بود؛ دوباره تلاش کنید."
@@ -289,16 +295,16 @@ class RetailUI:
                         telegram_user_id=uid, source_order_id=oid)
                     if source and options:
                         label = "افزایش حجم" if order["service_type"] == "v2ray_vol" else "تمدید اشتراک"
-                        buttons.append([InlineKeyboardButton(label, callback_data=f"retail:change:{oid}:0")])
+                        buttons.append([InlineKeyboardButton("➕ "+label, style="success", callback_data=f"retail:change:{oid}:0")])
                 if (order["state"]=="PENDING_PAYMENT" and order["payment_state"]=="UNPAID"
                         and order["receipt_state"]!="PENDING" and order["checkout_id"] is None):
                     if self.can_pay(uid, order) and order["checkout_mode"]=="LIVE" and order["payment_method"]=="RECEIPT":
-                        buttons.append([InlineKeyboardButton("ارسال رسید",callback_data=f"retail:receipt:{oid}")])
-                    buttons.append([InlineKeyboardButton("لغو سفارش",callback_data=f"retail:cancel:{oid}")])
+                        buttons.append([InlineKeyboardButton("📤 ارسال رسید", style="success",callback_data=f"retail:receipt:{oid}")])
+                    buttons.append([InlineKeyboardButton("❌ لغو سفارش", style="danger",callback_data=f"retail:cancel:{oid}")])
                 if order["action"]=="create" and order["fulfillment_state"]=="DELIVERED":
                     kind="ssh" if order["service_type"]=="ssh" else "v2ray"
-                    buttons.append([InlineKeyboardButton("آموزش اتصال",callback_data=f"retail:help:{kind}")])
-                buttons.append([InlineKeyboardButton("سفارش‌های من",callback_data="retail:orders")])
+                    buttons.append([InlineKeyboardButton("📚 آموزش اتصال",callback_data=f"retail:help:{kind}")])
+                buttons.append([InlineKeyboardButton("📋 سفارش‌های من", style="primary",callback_data="retail:orders")])
                 buttons.append([home_button()])
                 await q.edit_message_text(plan_text(order)+"\nوضعیت: "+order_status(order)+notice,
                     parse_mode="HTML",reply_markup=InlineKeyboardMarkup(buttons))
@@ -322,7 +328,7 @@ class RetailUI:
                     "options": [o["id"] for o in visible]}
                 unit = "گیگابایت" if source["service_type"] == "v2ray_vol" else "روز"
                 rows = [[InlineKeyboardButton(
-                    f"{o['quantity']} {unit} | {money(o['price_toman'])}",
+                    f"{o['quantity']} {unit} | {money(o['price_toman'])}", style="success",
                     callback_data=f"retail:change-buy:{nonce}:{o['id']}")] for o in visible]
                 await q.edit_message_text(
                     ("تعرفه را انتخاب کنید؛ با انتخاب آن سفارش ثبت می‌شود."
@@ -365,7 +371,7 @@ class RetailUI:
                          "PENDING":"درخواست شما در حال بررسی است.",
                          "COOLDOWN":"لطفاً کمی بعد دوباره تلاش کنید."}.get(result,"اشتراک در دسترس نیست.")
                 await q.edit_message_text(message,reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("اشتراک‌های من",callback_data="retail:services")],[home_button()]]))
+                    [InlineKeyboardButton("📦 اشتراک‌های من", style="primary",callback_data="retail:services")],[home_button()]]))
                 return
             if data.startswith("retail:cancel:"):
                 oid = data.removeprefix("retail:cancel:")
@@ -398,7 +404,7 @@ class RetailUI:
                         return
                     buttons = []
                     if self.preview_orders or self.receipt_checkout:
-                        buttons.append([InlineKeyboardButton("خرید اشتراک" if self.receipt_checkout else "ثبت سفارش آزمایشی",
+                        buttons.append([InlineKeyboardButton("🛒 خرید اشتراک" if self.receipt_checkout else "ثبت سفارش آزمایشی", style="success",
                             callback_data=f"retail:confirm:{pid}:{uuid.uuid4().hex[:16]}")])
                     buttons.append([InlineKeyboardButton("بازگشت به پلن‌ها",callback_data="retail:catalog")])
                     await q.edit_message_text(plan_text(plan) + ("" if self.receipt_checkout else "\n\nپرداخت فعال نیست."),
@@ -451,7 +457,9 @@ class RetailUI:
             + ("رسید قبلی رد شده است. از پرداخت مجدد خودداری کنید و ابتدا وضعیت واریز را بررسی کنید.\n"
              if order["receipt_state"]=="REJECTED" else "")
             + "پس از پرداخت، تصویر رسید را ارسال کنید.",
-            parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[home_button()]]))
+            parse_mode="HTML",reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("📋 کپی شماره کارت", copy_text=CopyTextButton(text=card[0]))],
+                [home_button()]]))
 
     async def photo(self,update,context):
         uid=private_user(update)
@@ -483,7 +491,7 @@ class RetailUI:
             return
         context.user_data.pop("receipt_order",None)
         await msg.reply_text("رسید ثبت شد و در انتظار بررسی است.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("پیگیری سفارش",callback_data=f"retail:order:{oid}")],[home_button()]]))
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📋 پیگیری سفارش", style="primary",callback_data=f"retail:order:{oid}")],[home_button()]]))
 
 
 def build_application(token, path, *, preview_orders=False, receipt_checkout=False,

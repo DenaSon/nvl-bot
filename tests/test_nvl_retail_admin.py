@@ -84,6 +84,15 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         await self.command(args)
         self.assertEqual(len(self.catalog()),1)
 
+    async def test_add_plan_generates_title_with_or_without_legacy_name(self):
+        await self.command("add ssh 60 2 450000 پلن یکماهه")
+        await self.command("add v2ray_vol 0 50 200000")
+        plans = self.catalog()
+        self.assertEqual(plans[0]["title"],"SSH | 60 روز | 2 کاربر")
+        self.assertEqual(plans[0]["duration_days"],60)
+        self.assertEqual(plans[1]["title"],"V2Ray حجمی | بدون محدودیت زمانی | 50 گیگابایت")
+        self.assertEqual(plans[1]["duration_days"],0)
+
     async def test_change_options_only_configured_by_superadmin(self):
         import nvl_retail_changes as changes
         await self.command("renew ssh 30 75000",user=456)

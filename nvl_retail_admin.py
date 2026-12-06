@@ -26,12 +26,12 @@ _HOME = "<b>🛍 مدیریت فروشگاه NVL</b>\n\nپلن‌ها، تعرف
 _HELP = "<b>⚙️ تنظیمات فروشگاه</b>\n\nبخش موردنظر را انتخاب کنید. نمونه دستور را کپی، ویرایش و ارسال کنید."
 _HELP_SECTIONS = {
     "plans": ("📦 مدیریت پلن‌ها", (
-        ("SSH", "مدت (روز)، تعداد کاربر، قیمت (تومان)، نام پلن",
-         "/retail add ssh 30 2 100000 پلن SSH یک‌ماهه"),
-        ("V2Ray نامحدود", "مدت (روز)، تعداد کاربر، قیمت (تومان)، نام پلن",
-         "/retail add v2ray 30 2 100000 پلن نامحدود یک‌ماهه"),
-        ("V2Ray حجمی", "مدت (روز؛ صفر یعنی بدون انقضای زمانی)، حجم (گیگابایت)، قیمت (تومان)، نام پلن",
-         "/retail add v2ray_vol 30 50 100000 پلن ۵۰ گیگابایت"),
+        ("SSH", "مدت (روز)، تعداد کاربر، قیمت (تومان)",
+         "/retail add ssh 30 2 100000"),
+        ("V2Ray نامحدود", "مدت (روز)، تعداد کاربر، قیمت (تومان)",
+         "/retail add v2ray 30 2 100000"),
+        ("V2Ray حجمی", "مدت (روز؛ صفر یعنی بدون انقضای زمانی)، حجم (گیگابایت)، قیمت (تومان)",
+         "/retail add v2ray_vol 30 50 100000"),
         ("تغییر قیمت", "شناسه پلن فعال، قیمت جدید (تومان)", "/retail price 1 120000"),
         ("توقف فروش", "شناسه پلن فعال", "/retail retire 1"),
     )),
@@ -56,6 +56,8 @@ def help_screen(section=None):
         return _HELP, InlineKeyboardMarkup(rows)
     title, commands = _HELP_SECTIONS[section]
     lines = [f"<b>{escape(title)}</b>", "مقادیر نمونه‌اند؛ پیش از ارسال آن‌ها را متناسب با نیاز خود تغییر دهید."]
+    if section == "plans":
+        lines.append("نام پلن از مشخصات واقعی به‌صورت خودکار ساخته می‌شود.")
     rows = []
     for label, description, command in commands:
         lines.extend(["", f"<b>{escape(label)}</b>", escape(description),
@@ -123,7 +125,7 @@ def reprice(conn, *, product_id, price_toman):
         raise ValueError("active product not found")
     if plan["price_toman"] == price_toman:
         raise ValueError("same price")
-    return store.publish_product(conn, title=plan["title"],
+    return store.publish_product(conn, title=retail.plan_label(plan),
         service_type=plan["service_type"], duration_days=plan["duration_days"],
         quota_bytes=plan["quota_bytes"], users_limit=plan["users_limit"],
         price_stars=plan["price_stars"] if plan["stars_configured"] else None,
@@ -132,10 +134,9 @@ def reprice(conn, *, product_id, price_toman):
 
 def parse_action(args):
     """Parse only the management commands listed in the help screen."""
-    if len(args) >= 6 and args[0] == "add":
+    if len(args) >= 5 and args[0] == "add":
         kind = args[1]
         duration, quantity, price = map(int, args[2:5])
-        title = " ".join(args[5:])
         if kind == "v2ray_vol":
             core._integer(quantity, "quota_gib")
             quota, users = quantity * 1024**3, None
@@ -143,6 +144,10 @@ def parse_action(args):
             quota, users = None, quantity
         else:
             raise ValueError("invalid service type")
+        # Old commands with a trailing name remain valid, but the name is
+        # generated from the actual specifications instead of that suffix.
+        title = retail.plan_label(dict(service_type=kind, duration_days=duration,
+            quota_bytes=quota, users_limit=users))
         return "add", store.publish_product, dict(title=title, service_type=kind,
             duration_days=duration, quota_bytes=quota, users_limit=users, price_toman=price)
     if len(args)==4 and args[0]=="renew":
@@ -299,7 +304,7 @@ class RetailAdmin:
                     raise ValueError("invalid page")
                 plans = await self.call(store.catalog)
                 start = page * 8
-                lines = [f"#{p['id']} | {p['title']}\n" +
+                lines = [f"#{p['id']} | {retail.plan_label(p)}\n" +
                          (f"{p['price_toman']:,} تومان" if p["price_toman"] else "قیمت تومانی تعیین نشده")
                          for p in plans[start:start+8]]
                 buttons = []

@@ -111,6 +111,27 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
                          ["retail:catalog","retail:services","retail:orders","retail:help"])
         self.assertEqual([b.style for b in buttons],["success","primary","primary",None])
 
+    async def test_catalog_labels_use_actual_duration_capacity_and_price(self):
+        plans = [
+            ("ssh", 30, None, 1, 100000, "🔐 SSH | 30 روز | 1 کاربر | 100,000 تومان"),
+            ("ssh", 60, None, 2, 450000, "🔐 SSH | 60 روز | 2 کاربر | 450,000 تومان"),
+            ("v2ray_vol", 0, 50*1024**3, None, 200000,
+             "📦 V2Ray حجمی | بدون محدودیت زمانی | 50 گیگابایت | 200,000 تومان"),
+        ]
+        expected = {}
+        for kind, days, quota, users, price, label in plans:
+            pid = bot.db_call(self.path, store.publish_product, title="پلن یکماهه",
+                service_type=kind, duration_days=days, quota_bytes=quota,
+                users_limit=users, price_toman=price)
+            expected[f"retail:plan:{pid}"] = label
+        update = self.update("retail:catalog")
+        await self.ui.callback(update,None)
+        buttons = {b.callback_data:b.text for row in
+            update.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
+            for b in row}
+        for callback, label in expected.items():
+            self.assertEqual(buttons[callback],label)
+
     async def test_catalog_pagination_and_hidden_stars_only_product(self):
         for i in range(9):
             bot.db_call(self.path,store.publish_product,title=f"SSH {i}",service_type="ssh",
@@ -174,13 +195,14 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(f"retail:receipt:{oid}",callbacks)
         self.assertNotIn("receipt_order",ctx.user_data)
 
-    async def test_rich_plan_escapes_catalog_title(self):
+    async def test_rich_plan_uses_actual_specs_not_legacy_title(self):
         pid=bot.db_call(self.path,store.publish_product,title="<b>Test & name</b>",
             service_type="ssh",duration_days=30,users_limit=1,price_toman=100000)
         update=self.update(f"retail:plan:{pid}")
         await self.ui.callback(update,None)
         call=update.callback_query.edit_message_text.call_args
-        self.assertIn("&lt;b&gt;Test &amp; name&lt;/b&gt;",call.args[0])
+        self.assertIn("SSH | 30 روز | 1 کاربر",call.args[0])
+        self.assertNotIn("Test &",call.args[0])
         self.assertEqual(call.kwargs["parse_mode"],"HTML")
 
     async def test_resend_button_only_for_enabled_owner_and_approved_delivery(self):

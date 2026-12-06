@@ -25741,6 +25741,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(f"⚠️ آیا مطمئنید می‌خواهید اکانت {esc(un)} را به‌طور کامل حذف کنید؟\nاین عملیات قابل بازگشت نیست.", reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
     elif d.startswith("udelconf_yes_"):
         un = d.split("_", 2)[2]
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
         owner = await asyncio.to_thread(_db_get_user, un)
         if not owner:
             return await query.edit_message_text("❌ این کاربر دیگر وجود ندارد.")
@@ -25834,6 +25836,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif d.startswith("uact_tg_"):
         un = d.split("_")[2]
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
         cur = await asyncio.to_thread(_db_get_user, un)
         if not cur: return await query.edit_message_text("❌ این کاربر دیگر وجود ندارد.")
         if not _can_manage_user(role, ag_id, cur[5]): return await query.message.reply_text("⛔️ شما مجاز به مدیریت این اکانت نیستید.")
@@ -25907,6 +25911,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         un = context.user_data.get('target_pw'); new_pw = context.user_data.get('pending_new_pw')
         if not un or not new_pw:
             await query.edit_message_text("❌ تراکنش منقضی شده است."); safe_clear_context(context); return
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
         owner = await asyncio.to_thread(_db_get_user, un)
         if not owner:
             await query.edit_message_text("❌ این کاربر دیگر وجود ندارد."); safe_clear_context(context); return
@@ -28385,6 +28391,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         un = context.user_data.get('renew_target')
         mode = context.user_data.get('renew_mode', 'extend')  # 🆕 'extend' یا 'reduce'
         if not days or not un: return await query.message.reply_text("❌ تراکنش منقضی شده است.")
+        if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
+            return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
         cur = await asyncio.to_thread(_db_get_user, un)
         if not cur: return await query.edit_message_text("❌ این کاربر دیگر وجود ندارد.")
         if not _can_manage_user(role, ag_id, cur[5]): return await query.message.reply_text("⛔️ شما مجاز به مدیریت این اکانت نیستید.")
@@ -32625,8 +32633,8 @@ async def cmd_daily_business_report(update: Update, context: ContextTypes.DEFAUL
     )
 
 async def _post_init(app):
-    # Explicit staging only: never enable general Retail provisioning here.
-    if os.environ.get("NVL_RETAIL_STAGE_ENABLED") == "1":
+    # One explicit Retail launch switch; existing Core starts independently.
+    if os.environ.get("NVL_RETAIL_ENABLED") == "1":
         try:
             from nvl_retail_runtime import start_stage
             await start_stage(app, env=os.environ, legacy_token=TOKEN,
@@ -32776,7 +32784,7 @@ if __name__ == '__main__':
     app.add_handler(CommandHandler("marzban_monitor", cmd_marzban_monitor))
     app.add_handler(CommandHandler("daily_business_report", cmd_daily_business_report))
     # Optional Retail management; keep existing admin/agent routing unchanged.
-    if os.environ.get("NVL_RETAIL_ADMIN_ENABLED") == "1":
+    if os.environ.get("NVL_RETAIL_ENABLED") == "1" or os.environ.get("NVL_RETAIL_ADMIN_ENABLED") == "1":
         try:
             from nvl_retail_admin import register as register_retail_admin
             register_retail_admin(app, master_path=DB_PATH,

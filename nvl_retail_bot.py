@@ -105,7 +105,7 @@ def catalog_specs(plan):
     if plan["users_limit"] is not None:
         parts.append(f"{fa_number(plan['users_limit'])} کاربر")
     # Explicit RTL mark keeps the numeral/unit groups together in Telegram.
-    return "\u200f" + " • ".join(parts)
+    return "\u200f" + " | ".join(parts)
 
 
 def catalog_sort_key(plan):

@@ -113,11 +113,11 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_catalog_categories_and_two_column_labels(self):
         plans = [
-            ("ssh", 60, None, 2, 450000, "۶۰ روز • ۲ کاربر", "۴۵۰٬۰۰۰ تومان"),
-            ("ssh", 30, None, 1, 100000, "۳۰ روز • ۱ کاربر", "۱۰۰٬۰۰۰ تومان"),
-            ("ssh", 30, None, 2, 240000, "۳۰ روز • ۲ کاربر", "۲۴۰٬۰۰۰ تومان"),
+            ("ssh", 60, None, 2, 450000, "۶۰ روز | ۲ کاربر", "۴۵۰٬۰۰۰ تومان"),
+            ("ssh", 30, None, 1, 100000, "۳۰ روز | ۱ کاربر", "۱۰۰٬۰۰۰ تومان"),
+            ("ssh", 30, None, 2, 240000, "۳۰ روز | ۲ کاربر", "۲۴۰٬۰۰۰ تومان"),
             ("v2ray_vol", 0, 50*1024**3, None, 200000,
-             "بدون انقضا • ۵۰ گیگابایت", "۲۰۰٬۰۰۰ تومان"),
+             "بدون انقضا | ۵۰ گیگابایت", "۲۰۰٬۰۰۰ تومان"),
         ]
         expected = {}
         for kind, days, quota, users, price, spec, cost in plans:

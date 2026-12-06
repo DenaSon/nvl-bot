@@ -129,7 +129,7 @@ class Runtime:
                                     else:
                                         await worker.process(r,m,oid,self.port)
                                 else:
-                                    await worker.deliver(r,m,oid,self._sender(sender,oid,types[0]))
+                                    await worker.deliver(r,m,oid,self._sender(sender,oid,row["service_type"]))
                         except Exception:
                             # Never log backend credentials, links or invoice text.
                             log.warning("RETAIL_ORDER_FAILED order=%s phase=%s",oid,phase)
@@ -176,6 +176,8 @@ class Runtime:
             try:
                 with retail.connect(self.path) as r:
                     kind=item["request_kind"]
+                    if kind!="DETAILS" and self.connection_sender is None:
+                        continue
                     token=redelivery.claim(r,telegram_user_id=item["telegram_user_id"],order_id=oid,kind=kind)
                     if token is None:
                         continue

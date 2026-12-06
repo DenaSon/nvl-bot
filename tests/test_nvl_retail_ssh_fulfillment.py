@@ -111,6 +111,23 @@ class SSHFulfillmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.worker.redeliver(self.retail,self.master,row["id"],self.send))
         self.assertEqual(len(self.sent),2)
 
+    async def test_structured_delivery_rechecks_password_and_owner(self):
+        from ssh_credential_ui import SSHConnection, SSHDelivery
+        row=self.order()
+        self.assertEqual(await self.process(row),"READY")
+        name,pw=self.master.execute("SELECT username,password FROM ssh_accounts").fetchone()
+        async def build(username):
+            return SSHDelivery("fixture invoice",SSHConnection("relay.example",2252,username,pw,"direct",7300,True))
+        self.worker.build_delivery=build
+        self.assertTrue(await self.worker.deliver(self.retail,self.master,row["id"],self.send))
+        self.assertIsInstance(self.sent[-1][1],SSHDelivery)
+        self.assertTrue(await self.worker.redeliver(self.retail,self.master,row["id"],self.send))
+        self.master.execute("UPDATE ssh_accounts SET password='changed'")
+        self.master.commit()
+        self.assertFalse(await self.worker.redeliver(self.retail,self.master,row["id"],self.send))
+        self.assertEqual(len(self.sent),2)
+        self.assertEqual(self.calls.count("useradd"),1)
+
     async def test_unpaid_preview_and_v2ray_ignored(self):
         for row in (self.order(approved=False),self.order(approved=False,mode="PREVIEW"),
                     self.order(kind="v2ray")):

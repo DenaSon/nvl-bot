@@ -27,7 +27,7 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         self.ui = bot.RetailUI(self.path, preview_orders=True)
 
     def update(self, data, user=123, chat_type="private", message_id=1):
-        q = SimpleNamespace(data=data, message=SimpleNamespace(message_id=message_id),
+        q = SimpleNamespace(data=data, message=SimpleNamespace(message_id=message_id,reply_text=AsyncMock()),
             answer=AsyncMock(), edit_message_text=AsyncMock())
         return SimpleNamespace(callback_query=q,
             effective_user=SimpleNamespace(id=user),
@@ -260,6 +260,28 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("درخواست ارسال اطلاعات اتصال ثبت شد",update.callback_query.edit_message_text.call_args.args[0])
         with sqlite3.connect(self.path) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM retail_redelivery").fetchone()[0],1)
+
+    async def test_qr_callback_is_private_owner_scoped_and_preserves_invoice(self):
+        oid=str(uuid.uuid4())
+        bot.db_call(self.path,store.create_order,telegram_user_id=123,product_id=self.pid,
+            order_id=oid,checkout_mode="LIVE",payment_method="RECEIPT")
+        rid=bot.db_call(self.path,receipts.submit,telegram_user_id=123,order_id=oid,
+            file_unique_id="qr-photo",photo=b"\xff\xd8qr-test\xff\xd9")
+        bot.db_call(self.path,receipts.review,receipt_id=rid,reviewer_id=7,approve=True)
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("UPDATE orders SET fulfillment_state='DELIVERED',service_ref=? WHERE id=?",
+                         ("retail:"+oid,oid))
+        ui=bot.RetailUI(self.path,redelivery_enabled=True)
+        for user,chat_type in ((456,"private"),(123,"group")):
+            await ui.callback(self.update(f"retail:qr:{oid}",user=user,chat_type=chat_type),None)
+        with sqlite3.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM retail_redelivery").fetchone()[0],0)
+        update=self.update(f"retail:qr:{oid}")
+        await ui.callback(update,None)
+        update.callback_query.edit_message_text.assert_not_awaited()
+        update.callback_query.message.reply_text.assert_awaited_once()
+        with sqlite3.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT request_kind FROM retail_redelivery").fetchone()[0],"QR")
 
     async def test_connection_guides_menu_and_download_links(self):
         update=self.update("retail:help")

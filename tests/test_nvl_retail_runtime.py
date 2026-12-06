@@ -124,6 +124,23 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(dict(conn.execute("SELECT order_id,state FROM retail_redelivery")),
                              {own:"SENT",other:"PENDING"})
 
+    async def test_typed_redelivery_dispatches_only_verified_owner_and_kind(self):
+        import nvl_retail_redelivery as resend
+        oid=self.order(kind="v2ray",state="DELIVERED")
+        with sqlite3.connect(self.rp) as conn:
+            conn.execute("UPDATE orders SET service_ref=? WHERE id=?",("retail:"+oid,oid))
+        self.assertEqual(bot.db_call(self.rp,resend.request,telegram_user_id=123,order_id=oid,kind="QR"),"QUEUED")
+        async def redeliver(r,m,oid,sender):
+            return await sender(123,"https://sub.example.test/fixture")
+        self.vw.redeliver=AsyncMock(side_effect=redeliver)
+        self.runner.redelivery_enabled=True
+        self.runner.connection_sender=AsyncMock(return_value=True)
+        await self.runner.tick()
+        self.runner.connection_sender.assert_awaited_once_with(123,"https://sub.example.test/fixture",
+            order_id=oid,service_type="v2ray",kind="QR")
+        self.sw.process.assert_not_awaited()
+        self.vw.process.assert_not_awaited()
+
     async def test_dispatch_only_paid_selected_customer(self):
         s=self.order()
         v=self.order(kind="v2ray")
@@ -273,3 +290,55 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({call.args[2:4] for call in worker.process.await_args_list},expected)
         self.sw.process.assert_not_awaited()
         self.vw.process.assert_not_awaited()
+
+
+class ConnectionSenderTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from ssh_credential_ui import SSHConnection, SSHDelivery
+        self.bot=Mock()
+        self.bot.send_message=AsyncMock()
+        self.bot.send_photo=AsyncMock()
+        self.sender=runtime.ConnectionSender(self.bot)
+        self.oid=str(uuid.uuid4())
+        self.delivery=SSHDelivery("fixture invoice",SSHConnection(
+            "relay.example",2252,"fixture-user","fixture-pass","direct",7300,True))
+
+    async def test_ssh_delivery_keyboard_only_contains_opaque_callback_ids(self):
+        self.assertTrue(await self.sender.send(123,self.delivery,order_id=self.oid,service_type="ssh"))
+        kw=self.bot.send_message.await_args.kwargs
+        self.assertEqual(kw["chat_id"],123)
+        self.assertTrue(kw["protect_content"])
+        buttons=[b for row in kw["reply_markup"].inline_keyboard for b in row]
+        self.assertEqual(buttons[0].callback_data,"retail:qr:"+self.oid)
+        self.assertEqual(buttons[1].callback_data,"retail:link:"+self.oid)
+        self.assertEqual([b.copy_text.text for b in buttons if b.copy_text],
+                         ["fixture-user","fixture-pass","relay.example","2252"])
+        self.assertTrue(all("fixture-pass" not in (b.callback_data or "") for b in buttons))
+        self.bot.send_photo.assert_not_awaited()
+
+    async def test_ssh_qr_and_fallback_send_to_same_private_chat(self):
+        from unittest.mock import patch
+        self.assertTrue(await self.sender.send(123,self.delivery,order_id=self.oid,service_type="ssh",kind="QR"))
+        self.assertEqual(self.bot.send_photo.await_args.kwargs["chat_id"],123)
+        self.assertTrue(self.bot.send_photo.await_args.kwargs["protect_content"])
+        self.bot.send_message.assert_not_awaited()
+        with patch.object(runtime,"napsternet_qr_png",side_effect=ValueError("test")):
+            self.assertTrue(await self.sender.send(123,self.delivery,order_id=self.oid,service_type="ssh",kind="QR"))
+        kw=self.bot.send_message.await_args.kwargs
+        self.assertIn(self.delivery.connection.npv_uri(),kw["text"])
+        self.assertTrue(kw["protect_content"])
+
+    async def test_v2ray_copy_limit_and_link_fallback(self):
+        for kind in ("v2ray","v2ray_vol"):
+            for suffix in ("short","x"*300):
+                link="https://sub.example.test/"+suffix
+                self.assertTrue(await self.sender.send(123,link,order_id=self.oid,service_type=kind))
+                kw=self.bot.send_message.await_args.kwargs
+                self.assertIn(link,kw["text"])
+                b=kw["reply_markup"].inline_keyboard[1][0]
+                if len(link)<=256:
+                    self.assertEqual(b.copy_text.text,link)
+                else:
+                    self.assertEqual(b.callback_data,"retail:link:"+self.oid)
+        self.assertTrue(await self.sender.send(123,link,order_id=self.oid,service_type="v2ray",kind="LINK"))
+        self.assertIn(link,self.bot.send_message.await_args.kwargs["text"])

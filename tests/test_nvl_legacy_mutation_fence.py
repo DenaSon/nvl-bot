@@ -90,5 +90,20 @@ class LegacyOwnershipTests(unittest.TestCase):
         self.assertNotIn("guard.verify_user(", text)
 
 
+    def test_manual_ssh_routes_and_seat_changes_check_ownership(self):
+        text = SOURCE.read_text(encoding="utf-8")
+        for marker in ('    elif d.startswith("udelconf_yes_"):', 
+                       '    elif d.startswith("uact_tg_"):',
+                       '    elif d == "pwconf_yes":',
+                       '    elif d in ("rnyes", "rnyes_emergency"):'):
+            start = text.index(marker)
+            end = text.index("\n    elif ", start + 1)
+            block = text[start:end]
+            self.assertEqual(block.count("await asyncio.to_thread(_legacy_account_mutation_allowed,"), 1)
+        for name in ("_apply_user_limit_increase", "_apply_user_limit_decrease"):
+            fn = next(n for n in TREE.body if isinstance(n, ast.AsyncFunctionDef) and n.name == name)
+            self.assertIn("_legacy_account_mutation_allowed", ast.unparse(fn))
+
+
 if __name__ == "__main__":
     unittest.main()

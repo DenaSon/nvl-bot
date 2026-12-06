@@ -1,11 +1,18 @@
+import ast
+import asyncio
+import base64
 import io
+import json
 import unittest
+from pathlib import Path
 
 import qrcode
 from PIL import Image
 
 from ssh_credential_ui import (
+    SSHConnection,
     credential_fields_text,
+    subscription_qr_png,
     napsternet_qr_png,
     ssh_connection_action_rows,
 )
@@ -71,6 +78,76 @@ class TestSSHCredentialUI(unittest.TestCase):
     def test_qr_rejects_non_npvt_payload(self):
         with self.assertRaises(ValueError):
             napsternet_qr_png("https://example.com")
+
+    def test_shared_connection_serializes_legacy_exact_payload(self):
+        for mode, host, port in (("direct", "example.com", 2252), ("tls", "tls.example.com", 2088)):
+            with self.subTest(mode=mode):
+                connection = SSHConnection(host, port, "fixture-user", "fixture-password",
+                                           mode, 7300, True)
+                link = connection.npv_uri()
+                expected = {
+                    "sshConfigType": "SSH-TLS" if mode == "tls" else "SSH-Direct",
+                    "remarks": "fixture-user", "sshHost": host, "sshPort": port,
+                    "sshUsername": "fixture-user", "sshPassword": "fixture-password",
+                    "sni": host if mode == "tls" else "",
+                    "tlsVersion": "DEFAULT" if mode == "tls" else "",
+                    "httpProxy": "", "authenticateProxy": False,
+                    "proxyUsername": "", "proxyPassword": "", "payload": "",
+                    "dnsTTMode": "UDP", "dnsServer": "", "nameserver": "",
+                    "publicKey": "", "udpgwPort": 7300, "udpgwTransparentDNS": True,
+                }
+                encoded = base64.b64encode(json.dumps(expected, separators=(",", ":")).encode()).decode()
+                self.assertEqual(link, "npvt-ssh://" + encoded)
+                self.assertNotIn("fixture-password", repr(connection))
+                self.assertNotIn("fixture-user", repr(connection))
+
+    def test_core_resolver_and_legacy_wrapper_use_current_routing(self):
+        source = (Path(__file__).resolve().parents[1] / "bot_final_v49-2.py").read_text(encoding="utf-8")
+        nodes = [node for node in ast.parse(source).body
+                 if isinstance(node, ast.AsyncFunctionDef)
+                 and node.name in ("_build_napsternet_connection", "_build_napsternet_link")]
+        self.assertEqual(len(nodes), 2)
+        settings = {"public_domain": "public.example.com", "dns_current_ip": "192.0.2.10",
+                    "udpgw_port": "8510", "udpgw_transparent_dns": "0",
+                    "tls_domain": "tls.example.com", "tls_port": "2088"}
+        ports = []
+        def port_lookup(host, fallback):
+            ports.append((host, fallback))
+            return 2252
+        scope = {"asyncio": asyncio, "_db_get_setting": lambda k, d: settings.get(k, d),
+                 "_db_get_host_service_port": port_lookup}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "<resolver>", "exec"), scope)
+        resolve, link = scope["_build_napsternet_connection"], scope["_build_napsternet_link"]
+        direct = asyncio.run(resolve("192.0.2.20", 22, "u", "p"))
+        self.assertEqual((direct.host, direct.port, direct.udpgw_port, direct.udpgw_transparent_dns),
+                         ("public.example.com", 2252, 8510, False))
+        self.assertEqual(ports, [("192.0.2.10", 22)])
+        self.assertEqual(asyncio.run(link("192.0.2.20", 22, "u", "p")), direct.npv_uri())
+        tls = asyncio.run(resolve("192.0.2.20", 22, "u", "p", "tls"))
+        self.assertEqual((tls.host, tls.port, tls.conn_mode), ("tls.example.com", 2088, "tls"))
+        settings["public_domain"] = ""
+        direct = asyncio.run(resolve("192.0.2.20", 22, "u", "p"))
+        self.assertEqual(direct.host, "192.0.2.20")
+        self.assertEqual(ports[-1], ("192.0.2.20", 22))
+
+    def test_subscription_qr_preserves_legacy_bytes(self):
+        link = "https://example.com/sub/fixture-token?x=1&y=2"
+        expected = qrcode.QRCode(version=1, error_correction=qrcode.constants.ERROR_CORRECT_L,
+                                 box_size=8, border=2)
+        expected.add_data(link)
+        expected.make(fit=True)
+        buffer = io.BytesIO()
+        expected.make_image(fill_color="black", back_color="white").save(buffer, format="PNG")
+        actual = subscription_qr_png(link)
+        self.assertEqual(actual.tell(), 0)
+        self.assertEqual(actual.getvalue(), buffer.getvalue())
+        # Exercise the actual legacy entrypoint without importing its runtime dependencies.
+        source = (Path(__file__).resolve().parents[1] / "v2ray_engine.py").read_text(encoding="utf-8")
+        node = next(n for n in ast.parse(source).body
+                    if isinstance(n, ast.FunctionDef) and n.name == "generate_qr")
+        scope = {}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "<v2ray-qr>", "exec"), scope)
+        self.assertEqual(scope["generate_qr"](link).getvalue(), buffer.getvalue())
 
 
 if __name__ == "__main__":

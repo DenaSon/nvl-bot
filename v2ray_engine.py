@@ -222,14 +222,9 @@ async def get_system_stats(url, admin_user, admin_pwd):
     return await api_request("GET", "/api/system", url, admin_user, admin_pwd)
 
 def generate_qr(text):
-    qr = qrcode.QRCode(version=1, error_correction=qrcode.constants.ERROR_CORRECT_L, box_size=8, border=2)
-    qr.add_data(text)
-    qr.make(fit=True)
-    img = qr.make_image(fill_color="black", back_color="white")
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    buf.seek(0)
-    return buf
+    """Compatibility entrypoint; share the in-memory subscription encoder."""
+    from ssh_credential_ui import subscription_qr_png
+    return subscription_qr_png(text)
 async def get_user(url, admin_user, admin_pwd, username):
     return await api_request("GET", f"/api/user/{username}", url, admin_user, admin_pwd)
 

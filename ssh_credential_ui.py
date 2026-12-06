@@ -1,12 +1,57 @@
-"""Presentation-only helpers for NVL SSH credentials and Napsternet QR delivery.
+"""Shared in-memory connection presentation and QR helpers for NVL.
 
 No credentials or QR payloads are written to disk or sent to third-party services.
 """
+import base64
 import io
+import json
+from dataclasses import dataclass
 from html import escape
 
 import qrcode
 from telegram import CopyTextButton, InlineKeyboardButton
+
+
+@dataclass(frozen=True, repr=False)
+class SSHConnection:
+    """Resolved Core connection fields; contains credentials, never log or persist it.
+
+    The caller must resolve routing and verify ownership before constructing or
+    delivering this value. This module has no database or network access.
+    """
+    host: str
+    port: int
+    username: str
+    password: str
+    conn_mode: str
+    udpgw_port: int
+    udpgw_transparent_dns: bool
+
+    def npv_uri(self) -> str:
+        tls = self.conn_mode == "tls"
+        cfg = {
+            "sshConfigType": "SSH-TLS" if tls else "SSH-Direct",
+            "remarks": self.username,
+            "sshHost": self.host,
+            "sshPort": int(self.port),
+            "sshUsername": self.username,
+            "sshPassword": self.password,
+            "sni": self.host if tls else "",
+            "tlsVersion": "DEFAULT" if tls else "",
+            "httpProxy": "",
+            "authenticateProxy": False,
+            "proxyUsername": "",
+            "proxyPassword": "",
+            "payload": "",
+            "dnsTTMode": "UDP",
+            "dnsServer": "",
+            "nameserver": "",
+            "publicKey": "",
+            "udpgwPort": int(self.udpgw_port),
+            "udpgwTransparentDNS": self.udpgw_transparent_dns,
+        }
+        code = base64.b64encode(json.dumps(cfg, separators=(",", ":")).encode()).decode()
+        return f"npvt-ssh://{code}"
 
 
 def credential_fields_text(host: str, username: str, password: str, port) -> str:
@@ -53,19 +98,34 @@ def ssh_connection_action_rows(
     return rows
 
 
-def napsternet_qr_png(link: str) -> io.BytesIO:
-    """Encode the exact full npvt-ssh URI, including its scheme, in an in-memory PNG."""
-    if not link.startswith("npvt-ssh://"):
-        raise ValueError("Expected npvt-ssh URI")
-    qr = qrcode.QRCode(
-        error_correction=qrcode.constants.ERROR_CORRECT_M,
-        box_size=8,
-        border=4,
-    )
-    qr.add_data(link, optimize=0)
+def _qr_png(payload: str, *, error_correction, border, version=None,
+            optimize=0, filename=None) -> io.BytesIO:
+    """Encode the full payload locally; no filesystem or external QR service."""
+    qr = qrcode.QRCode(version=version, error_correction=error_correction,
+                       box_size=8, border=border)
+    qr.add_data(payload, optimize=optimize)
     qr.make(fit=True)
     buffer = io.BytesIO()
     qr.make_image(fill_color="black", back_color="white").save(buffer, format="PNG")
-    buffer.name = "nvl-ssh-connection.png"
+    if filename is not None:
+        buffer.name = filename
     buffer.seek(0)
     return buffer
+
+
+def napsternet_qr_png(link: str) -> io.BytesIO:
+    """Encode the exact full npvt-ssh URI, including its scheme, in memory."""
+    if not link.startswith("npvt-ssh://"):
+        raise ValueError("Expected npvt-ssh URI")
+    return _qr_png(link, error_correction=qrcode.constants.ERROR_CORRECT_M,
+                   border=4, filename="nvl-ssh-connection.png")
+
+
+def subscription_qr_png(link: str) -> io.BytesIO:
+    """Encode the verified subscription URL, preserving legacy QR settings.
+
+    Ownership and the trusted subscription origin are checked by Core callers,
+    not by this presentation-only encoder.
+    """
+    return _qr_png(link, error_correction=qrcode.constants.ERROR_CORRECT_L,
+                   border=2, version=1, optimize=20)

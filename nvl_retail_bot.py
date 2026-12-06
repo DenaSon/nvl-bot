@@ -89,6 +89,41 @@ def money(value):
     return f"{value:,} تومان" if value is not None else "—"
 
 
+_FA_DIGITS = str.maketrans("0123456789,.", "۰۱۲۳۴۵۶۷۸۹٬٫")
+_CATALOG_ICONS = {"ssh": "🔐", "v2ray": "🚀", "v2ray_vol": "📦"}
+
+
+def fa_number(value):
+    return str(value).translate(_FA_DIGITS)
+
+
+def catalog_specs(plan):
+    days = plan["duration_days"]
+    parts = [f"{fa_number(days)} روز" if days else "بدون انقضا"]
+    if plan["quota_bytes"] is not None:
+        parts.append(f"{fa_number(format(plan['quota_bytes'] / 1024**3, 'g'))} گیگابایت")
+    if plan["users_limit"] is not None:
+        parts.append(f"{fa_number(plan['users_limit'])} کاربر")
+    # Explicit RTL mark keeps the numeral/unit groups together in Telegram.
+    return "\u200f" + " • ".join(parts)
+
+
+def catalog_sort_key(plan):
+    # Non-expiring plans come after all finite durations.
+    return (plan["duration_days"] == 0, plan["duration_days"],
+            plan["price_toman"], plan["id"])
+
+
+def catalog_categories(plans):
+    active = {p["service_type"] for p in plans}
+    rows = [[InlineKeyboardButton(
+        _CATALOG_ICONS[kind] + " " + _TYPES[kind], style="primary",
+        callback_data=f"retail:catalog:{kind}:0")]
+        for kind in _TYPES if kind in active]
+    rows.append([home_button()])
+    return InlineKeyboardMarkup(rows)
+
+
 def order_status(order):
     if order["state"] == "CANCELED":
         return "لغو شده"
@@ -274,16 +309,34 @@ class RetailUI:
                 await q.edit_message_text(message,parse_mode="HTML",reply_markup=keyboard)
                 return
             if data == "retail:catalog" or data.startswith("retail:catalog:"):
-                page=page_number(data.split(":")[-1]) if data!="retail:catalog" else 0
-                plans=[p for p in await self.read(store.catalog) if p["price_toman"] is not None]
-                plans.sort(key=lambda p:(list(_TYPES).index(p["service_type"]),p["price_toman"],p["id"]))
-                rows=[[InlineKeyboardButton(
-                    {"ssh": "🔐", "v2ray": "🚀", "v2ray_vol": "📦"}[p["service_type"]]
-                    + " " + plan_label(p, include_price=True), style="primary",
-                    callback_data=f"retail:plan:{p['id']}")] for p in plans[page*8:page*8+8]]
-                await q.edit_message_text("<b>🛒 پلن‌های فروشگاه</b>\n\nپلن موردنظر را انتخاب کنید." if plans else "فعلاً پلنی فعال نیست.",
-                    parse_mode="HTML",
-                    reply_markup=page_keyboard(rows,page=page,total=len(plans),prefix="retail:catalog"))
+                plans = [p for p in await self.read(store.catalog) if p["price_toman"] is not None]
+                parts = data.split(":")
+                # Old numeric pagination buttons return to the new category menu.
+                if len(parts) == 2 or (len(parts) == 3 and parts[2].isdigit()):
+                    await q.edit_message_text(
+                        "<b>🛒 خرید اشتراک</b>\n\nنوع اشتراک را انتخاب کنید."
+                        if plans else "فعلاً پلنی فعال نیست.",
+                        parse_mode="HTML", reply_markup=catalog_categories(plans))
+                    return
+                if len(parts) != 4 or parts[2] not in _TYPES:
+                    raise ValueError("invalid catalog category")
+                kind, page = parts[2], page_number(parts[3])
+                plans = sorted((p for p in plans if p["service_type"] == kind),
+                               key=catalog_sort_key)
+                rows = []
+                for p in plans[page*8:page*8+8]:
+                    callback = f"retail:plan:{p['id']}"
+                    rows.append([
+                        InlineKeyboardButton(catalog_specs(p), style="primary", callback_data=callback),
+                        InlineKeyboardButton("\u200f"+fa_number(money(p["price_toman"])),
+                                             style="primary", callback_data=callback),
+                    ])
+                await q.edit_message_text(
+                    f"<b>{_CATALOG_ICONS[kind]} پلن‌های {_TYPES[kind]}</b>\n\n"
+                    + ("پلن موردنظر را انتخاب کنید." if plans else "فعلاً پلنی در این دسته فعال نیست."),
+                    parse_mode="HTML", reply_markup=page_keyboard(
+                        rows, page=page, total=len(plans), prefix=f"retail:catalog:{kind}",
+                        back=InlineKeyboardButton("↩️ انتخاب نوع اشتراک", callback_data="retail:catalog")))
                 return
             if (data in ("retail:orders","retail:services")
                     or data.startswith(("retail:orders:","retail:services:"))):
@@ -434,7 +487,8 @@ class RetailUI:
                     if self.preview_orders or self.receipt_checkout:
                         buttons.append([InlineKeyboardButton("🛒 خرید اشتراک" if self.receipt_checkout else "ثبت سفارش آزمایشی", style="success",
                             callback_data=f"retail:confirm:{pid}:{uuid.uuid4().hex[:16]}")])
-                    buttons.append([InlineKeyboardButton("بازگشت به پلن‌ها",callback_data="retail:catalog")])
+                    buttons.append([InlineKeyboardButton("↩️ بازگشت به پلن‌ها",
+                        callback_data=f"retail:catalog:{plan['service_type']}:0")])
                     await q.edit_message_text(plan_text(plan) + ("" if self.receipt_checkout else "\n\nپرداخت فعال نیست."),
                         parse_mode="HTML",reply_markup=InlineKeyboardMarkup(buttons))
                     return

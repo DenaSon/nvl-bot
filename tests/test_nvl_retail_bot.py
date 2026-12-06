@@ -283,6 +283,21 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         with sqlite3.connect(self.path) as conn:
             self.assertEqual(conn.execute("SELECT request_kind FROM retail_redelivery").fetchone()[0],"QR")
 
+    async def test_invalid_qr_photo_callback_preserves_message(self):
+        ui=bot.RetailUI(self.path,redelivery_enabled=True)
+        update=self.update("retail:link:not-a-uuid")
+        await ui.callback(update,None)
+        update.callback_query.edit_message_text.assert_not_awaited()
+        self.assertIn("در دسترس نیست",update.callback_query.message.reply_text.call_args.args[0])
+
+    async def test_qr_request_database_error_preserves_message(self):
+        ui=bot.RetailUI(self.path,redelivery_enabled=True)
+        ui.read=AsyncMock(side_effect=sqlite3.OperationalError("fixture"))
+        update=self.update("retail:qr:"+str(uuid.uuid4()))
+        await ui.callback(update,None)
+        update.callback_query.edit_message_text.assert_not_awaited()
+        self.assertIn("موقتاً",update.callback_query.message.reply_text.call_args.args[0])
+
     async def test_connection_guides_menu_and_download_links(self):
         update=self.update("retail:help")
         await self.ui.callback(update,None)

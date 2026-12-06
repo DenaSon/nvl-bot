@@ -175,7 +175,7 @@ class MarzbanFulfillment:
         never a purchase. No credentials are persisted in the Retail DB.
         """
         order=_load(retail_db,order_id)
-        if not order or order["fulfillment_state"]!="READY":
+        if not order or order["fulfillment_state"]!="READY" or self.ready() is not True:
             return False
         req=_request(order)
         link=self._verified_link(master_db,req,order["service_ref"])

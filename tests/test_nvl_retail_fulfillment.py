@@ -121,6 +121,17 @@ class FulfillmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.worker.deliver(self.db,self.master,row["id"],self.send))
         self.assertEqual(self.port.calls.count("create"),1)
 
+    async def test_ready_delivery_refuses_disabled_runtime(self):
+        row=self.order()
+        self.assertEqual(await self.process(row),"READY")
+        self.ready=False
+        self.assertFalse(await self.worker.deliver(self.db,self.master,row["id"],self.send))
+        self.assertEqual(self.state(row),"READY")
+        self.assertEqual(self.sent,[])
+        self.ready=True
+        self.assertTrue(await self.worker.deliver(self.db,self.master,row["id"],self.send))
+        self.assertEqual(self.port.calls.count("create"),1)
+
     async def test_delivery_retry_does_not_create_again(self):
         row=self.order()
         await self.process(row)

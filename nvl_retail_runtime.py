@@ -4,6 +4,7 @@ The public shop never receives Core credentials. Order ownership and durable
 claims are enforced by the existing workers. No account allowlist.
 """
 import asyncio
+import io
 import json
 import logging
 from pathlib import Path
@@ -96,10 +97,13 @@ class Runtime:
         self.send_change=send_change
         self.lock=asyncio.Lock()
 
-    def _sender(self, sender, order_id, service_type, kind="DETAILS"):
+    def _sender(self, sender, order_id, service_type, kind="DETAILS", *, expected_uid):
         if self.connection_sender is None:
             return sender
         async def send(uid, payload):
+            if type(uid) is not int or uid != expected_uid:
+                log.warning("RETAIL_CONNECTION_RECIPIENT_MISMATCH")
+                return False
             return await self.connection_sender(uid, payload, order_id=order_id,
                 service_type=service_type, kind=kind)
         return send
@@ -129,7 +133,7 @@ class Runtime:
                                     else:
                                         await worker.process(r,m,oid,self.port)
                                 else:
-                                    await worker.deliver(r,m,oid,self._sender(sender,oid,row["service_type"]))
+                                    await worker.deliver(r,m,oid,self._sender(sender,oid,row["service_type"],expected_uid=row["telegram_user_id"]))
                         except Exception:
                             # Never log backend credentials, links or invoice text.
                             log.warning("RETAIL_ORDER_FAILED order=%s phase=%s",oid,phase)
@@ -185,7 +189,7 @@ class Runtime:
                     try:
                         with self.master_connection() as m:
                             worker,sender=(self.ssh,self.send_ssh) if item["service_type"]=="ssh" else (self.v2ray,self.send_v2ray)
-                            sent=await worker.redeliver(r,m,oid,self._sender(sender,oid,item["service_type"],kind))
+                            sent=await worker.redeliver(r,m,oid,self._sender(sender,oid,item["service_type"],kind,expected_uid=item["telegram_user_id"]))
                     except Exception:
                         log.warning("RETAIL_REDELIVERY_FAILED")
                     redelivery.finish(r,order_id=oid,token=token,sent=sent)
@@ -198,6 +202,19 @@ class ConnectionSender:
 
     def __init__(self, bot):
         self.bot=bot
+
+    @staticmethod
+    def _fits_text(link):
+        # Reserve space for the heading and safety notice within Telegram's
+        # 4096-character text limit, counting UTF-16 units conservatively.
+        return len(link.encode("utf-16-le")) // 2 <= 3500
+
+    async def _send_link_file(self, uid, link, caption, *, protected, rows=None):
+        with io.BytesIO(link.encode("utf-8")) as document:
+            await self.bot.send_document(chat_id=uid,document=document,
+                filename="nvl-connection.txt",caption=caption,
+                protect_content=protected,reply_markup=InlineKeyboardMarkup(rows) if rows else None)
+        return True
 
     async def send(self, uid, payload, *, order_id, service_type, kind="DETAILS"):
         core._integer(uid,"telegram_user_id")
@@ -228,25 +245,38 @@ class ConnectionSender:
             encoder=subscription_qr_png
         rows.append([InlineKeyboardButton("📚 راهنمای اتصال",callback_data="retail:connecthelp:"+("ssh" if is_ssh else "v2ray"))])
         if kind=="DETAILS":
+            if not is_ssh and not self._fits_text(link):
+                return await self._send_link_file(uid,link,
+                    "اشتراک شما آماده است. برای دریافت نسخه قابل کپی، دکمه دریافت لینک را بزنید.",
+                    protected=True,rows=rows)
             await self.bot.send_message(chat_id=uid,text=text,parse_mode="HTML",
-                protect_content=True,reply_markup=InlineKeyboardMarkup(rows))
+                protect_content=True,disable_web_page_preview=True,
+                reply_markup=InlineKeyboardMarkup(rows))
             return True
         if kind=="QR":
             try:
                 image=await asyncio.to_thread(encoder,link)
                 with image:
                     await self.bot.send_photo(chat_id=uid,photo=image,
-                        caption="📱 QR اتصال" if is_ssh else "📱 QR اشتراک",
+                        caption=("📱 QR اتصال SSH" if is_ssh else "📱 QR اشتراک V2Ray")
+                            +"\nبا برنامه سازگار اسکن کنید؛ لینک را فقط نزد خود نگه دارید.",
                         protect_content=True,reply_markup=InlineKeyboardMarkup([
                             [InlineKeyboardButton("🔗 دریافت لینک",callback_data=f"retail:link:{order_id}")]]))
                 return True
             except Exception:
                 log.warning("RETAIL_CONNECTION_QR_FAILED")
-        # A long NPV URI exceeds Telegram's copy button limit: send selectable text.
-        # Chunking would corrupt the URI, so never split or truncate it.
-        await self.bot.send_message(chat_id=uid,text=(
-            ("نمایش QR ممکن نشد. لینک اتصال:\n\n" if kind=="QR" else "🔗 لینک اتصال\n\n")
-            +"<code>"+escape(link)+"</code>"),parse_mode="HTML",protect_content=True)
+        # Explicit owner-requested LINK export is copyable in Telegram.
+        # QR fallback stays protected; offer an explicit export action instead.
+        protected=kind!="LINK"
+        heading=("نمایش QR ممکن نشد. برای دریافت نسخه قابل کپی، از دکمه زیر استفاده کنید."
+                 if protected else "🔗 لینک اتصال\nاین لینک محرمانه است؛ آن را برای دیگران ارسال نکنید.")
+        fallback_rows=([[InlineKeyboardButton("🔗 دریافت لینک قابل کپی",
+                         callback_data=f"retail:link:{order_id}")]] if protected else None)
+        if not self._fits_text(link):
+            return await self._send_link_file(uid,link,heading,protected=protected,rows=fallback_rows)
+        await self.bot.send_message(chat_id=uid,text=heading+"\n\n<code>"+escape(link)+"</code>",
+            parse_mode="HTML",protect_content=protected,disable_web_page_preview=True,
+            reply_markup=InlineKeyboardMarkup(fallback_rows) if fallback_rows else None)
         return True
 
 
@@ -329,7 +359,7 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
         async def send_v2ray(uid,text):
             core._integer(uid,"telegram_user_id")
             await bot.send_message(chat_id=uid,text="اشتراک شما آماده است.\n"+text,
-                                   parse_mode=None,protect_content=True)
+                                   parse_mode=None,protect_content=True,disable_web_page_preview=True)
             return True
 
         async def send_change(uid,text):

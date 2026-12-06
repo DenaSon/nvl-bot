@@ -61,7 +61,7 @@ def db_call(path, fn, **kwargs):
         return fn(conn, **kwargs)
 
 
-WELCOME = ("<b>🛍 فروشِ نِوِل</b>\n\n"
+WELCOME = ("<b>🛍 فروشگاه VPN نِوِل</b>\n\n"
            "به فروشگاه نِوِل خوش آمدید.\n\n"
            "🔐 اشتراک SSH نامحدود\n"
            "🚀 اشتراک V2Ray نامحدود\n"

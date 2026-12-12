@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import signal
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -21,11 +22,12 @@ FUNCTION = next(
 )
 
 
-def history_function():
+def history_function(stat=None):
     scope = {
         "asyncio": asyncio, "contextlib": contextlib, "datetime": datetime,
         "IRAN_TZ": timezone(timedelta(hours=3, minutes=30)),
-        "re": re, "os": os, "log": logging.getLogger(__name__),
+        "re": re, "os": os if stat is None else SimpleNamespace(stat=stat, killpg=os.killpg),
+        "log": logging.getLogger(__name__),
     }
     exec(compile(ast.Module(body=[FUNCTION], type_ignores=[]), "<history>", "exec"), scope)
     return scope["_get_connection_history"]
@@ -47,6 +49,81 @@ class Process:
 
 
 class HistoryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # Journal-only tests must not depend on the CI runner's log files.
+        self.glob = patch("glob.glob", return_value=[]).start()
+        self.addCleanup(patch.stopall)
+
+    def auth_files(self):
+        self.glob.return_value = [
+            "/var/log/auth.log.2.gz", "/var/log/auth.log",
+            "/var/log/auth.log.10.gz", "/var/log/auth.log.1",
+            "/var/log/auth.log.bak",
+        ]
+        return lambda path: SimpleNamespace(st_dev=1, st_ino=hash(path))
+
+    async def test_auth_logs_preferred_numeric_order_and_fractional_timestamp(self):
+        stat = self.auth_files()
+        logs = (
+            accepted("demo2", 40)
+            + accepted("demo", 42, "2026-12-11T12:00:00.123456+00:00")
+            + closed("demo", 42).replace("12:05:00+", "12:05:00.789123+")
+        )
+        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=Process(logs))) as spawn:
+            lines, error = await history_function(stat)("demo", n=200)
+        self.assertIsNone(error)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("15:30:00", lines[0])
+        self.assertIn("15:35:00", lines[0])
+        self.assertNotIn("still logged in", lines[0])
+        self.assertEqual(spawn.await_count, 1)
+        args = spawn.await_args.args
+        self.assertEqual(args[:3], ("zgrep", "-h", "-F"))
+        self.assertEqual(args[-4:], (
+            "/var/log/auth.log.10.gz", "/var/log/auth.log.2.gz",
+            "/var/log/auth.log.1", "/var/log/auth.log",
+        ))
+        self.assertIn(" for demo from ", args)
+
+    async def test_auth_no_matches_does_not_scan_large_journal(self):
+        stat = self.auth_files()
+        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=Process(rc=1))) as spawn:
+            self.assertEqual(await history_function(stat)("demo"), ([], None))
+        self.assertEqual(spawn.await_count, 1)
+
+    async def test_unreadable_auth_logs_fall_back_to_journal(self):
+        stat = self.auth_files()
+        with patch("asyncio.create_subprocess_exec", AsyncMock(side_effect=[
+            Process(err="Permission denied", rc=2), Process(accepted()),
+        ])) as spawn:
+            lines, error = await history_function(stat)("demo", n=1)
+        self.assertIsNone(error)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(spawn.await_args_list[1].args[:3], ("sudo", "-n", "journalctl"))
+
+    async def test_legacy_timestamp_falls_back_to_journal(self):
+        stat = self.auth_files()
+        old = accepted(date="Dec 11 12:00:00")
+        with patch("asyncio.create_subprocess_exec", AsyncMock(side_effect=[
+            Process(old), Process(accepted()),
+        ])) as spawn:
+            lines, error = await history_function(stat)("demo", n=1)
+        self.assertIsNone(error)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(spawn.await_count, 2)
+
+    async def test_auth_rotation_during_scan_falls_back_to_journal(self):
+        self.glob.return_value = ["/var/log/auth.log"]
+        inodes = iter([1, 1, 1, 2])
+        stat = lambda path: SimpleNamespace(st_dev=1, st_ino=next(inodes))
+        with patch("asyncio.create_subprocess_exec", AsyncMock(side_effect=[
+            Process(accepted("demo", 42)), Process(accepted("demo", 43)),
+        ])) as spawn:
+            lines, error = await history_function(stat)("demo", n=1)
+        self.assertIsNone(error)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(spawn.await_count, 2)
+
     async def test_recent_exact_account_and_session_duration(self):
         logs = accepted("demo2", 40) + accepted("demo", 42) + closed("demo", 42)
         with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=Process(logs))) as spawn:

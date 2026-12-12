@@ -6461,47 +6461,91 @@ async def _get_connection_history(username: str, n: int = 8):
                 continue
         return None
 
-    async def _run_journalctl(unit: str):
-        # 🐛 باگ اصلی که باعث می‌شد تاریخچهٔ اکانت‌هایی که واقعاً وصل شده بودند هم «پیدا نشد» نشان
-        # بدهد: قبلاً بدون هیچ فیلتری آخرین ۸۰۰۰ خط خام این سرویس خوانده می‌شد. روی هر سرور SSH
-        # عمومی، اسکنرهای اینترنتی هر چند ثانیه یک‌بار خط «Timeout before authentication» تولید
-        # می‌کنند (دیدیم: چند هزار خط در روز) — یعنی همان ۸۰۰۰ خط ممکن است کمتر از یک روزِ واقعی
-        # را پوشش بدهد و اتصال‌های واقعی مشتری که چند روز/هفته قبل بوده از پنجره بیرون بیفتند.
-        # ✅ راه‌حل: با «-g» (grep داخل journalctl) از همان ابتدا فقط خط‌های Accepted/session را
-        # می‌خواهیم؛ این خط‌ها نسبت به نویز اسکنرها بسیار کم‌تعدادند، پس همان -n 8000 عملاً کل
-        # تاریخچهٔ واقعی را پوشش می‌دهد، نه فقط چند ساعت آخر را.
-        p = await asyncio.create_subprocess_exec(
-            "sudo", "-n", "journalctl", "-u", unit, "-o", "short-iso", "--no-pager",
-            "-g", "Accepted .+ for .+ from .+ port|session closed for user", "-n", "8000",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        out, err = await asyncio.wait_for(p.communicate(), MONITOR_TIMEOUT)
-        return p.returncode, out.decode(errors='ignore'), err.decode(errors='ignore').strip()
+    # Query the exact account rather than the last 8,000 events of all users.
+    # A short recent window is cheap for active accounts; if it is insufficient,
+    # search the retained journal without imposing a silent age cutoff.
+    account = re.escape(username)
+    pattern = (
+        rf"Accepted \S+ for {account} from \S+ port|"
+        rf"session closed for user {account}(?:\s|$)"
+    )
 
-    raw_out = None
-    last_err = None
-    # 🔁 نام سرویس بسته به توزیع فرق می‌کند («ssh» روی Ubuntu/Debian، «sshd» روی خیلی از بقیه)
-    for unit in ("ssh", "sshd"):
+    async def _run_journalctl(since, timeout):
+        import signal
+
+        args = [
+            "sudo", "-n", "journalctl", "-u", "ssh", "-u", "sshd",
+            "-o", "short-iso", "--no-pager", "--case-sensitive=yes",
+            "-g", pattern, "-n", "8000",
+        ]
+        if since:
+            args.extend(["--since", since])
+        p = await asyncio.create_subprocess_exec(
+            *args, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, start_new_session=True,
+        )
+        communication = asyncio.create_task(p.communicate())
         try:
-            rc, out, err = await _run_journalctl(unit)
-        except asyncio.TimeoutError:
-            return None, f"اجرای journalctl بیش از {MONITOR_TIMEOUT} ثانیه طول کشید (Timeout)."
-        except FileNotFoundError:
-            return None, "دستور «journalctl» روی این سرور پیدا نشد."
-        except Exception as e:
-            log.error(f"خطا در خواندن تاریخچهٔ اتصالات: {e}")
-            return None, str(e)
-        if "a password is required" in err.lower() or "no tty present" in err.lower():
-            return None, (
-                "دسترسی sudo برای دستور «journalctl» (لازم برای تاریخچهٔ اتصالات) نیازمند رمز عبور است.\n"
-                "🔧 راه‌حل: این خط را به دسترسی NOPASSWD کاربر ربات در sudoers اضافه کنید:\n"
-                "botuser ALL=(ALL) NOPASSWD: /usr/bin/journalctl"
+            out, err = await asyncio.wait_for(
+                asyncio.shield(communication), timeout=timeout
             )
-        if rc == 0 and out.strip():
-            raw_out = out
+            return p.returncode, out.decode(errors="replace"), err.decode(errors="replace").strip()
+        finally:
+            # wait_for alone does not stop the child. Clean up the whole
+            # process group (sudo + journalctl), including on cancellation.
+            if not communication.done():
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    with contextlib.suppress(ProcessLookupError):
+                        p.kill()
+                try:
+                    await asyncio.wait_for(asyncio.shield(communication), timeout=2)
+                except asyncio.TimeoutError:
+                    communication.cancel()
+                    log.warning("SSH history subprocess cleanup exceeded deadline")
+
+    def _no_entries(out):
+        return out.strip() in ("", "-- No entries --")
+
+    raw_out = ""
+    for since, timeout in (("7 days ago", 15), (None, 25)):
+        try:
+            rc, out, err = await _run_journalctl(since, timeout)
+        except asyncio.TimeoutError:
+            log.warning("SSH history journalctl timeout window=%s", since or "retained")
+            return None, f"خواندن تاریخچهٔ اتصالات بیش از {timeout} ثانیه طول کشید. لطفاً دوباره تلاش کنید."
+        except FileNotFoundError:
+            return None, "ابزار لازم برای خواندن تاریخچه (sudo/journalctl) روی سرور یافت نشد."
+        except Exception:
+            log.exception("SSH history journalctl execution failed")
+            return None, "اجرای ابزار خواندن تاریخچهٔ اتصالات ناموفق بود."
+
+        low = err.lower()
+        if any(marker in low for marker in (
+            "a password is required", "no tty present", "permission denied",
+            "access denied", "not allowed to execute", "insufficient permissions",
+            "not in the sudoers", "not seeing messages",
+        )):
+            return None, "دسترسی سرویس بات به لاگ SSH کافی نیست؛ مدیر سرور باید مجوز خواندن لاگ را بررسی کند."
+        # journalctl --grep returns 1 for no matching entries. A non-empty
+        # diagnostic is not evidence that the account has no history.
+        if rc != 0 and not (rc == 1 and not err and _no_entries(out)):
+            log.warning("SSH history journalctl failed rc=%s", rc)
+            return None, "خواندن لاگ SSH ناموفق بود؛ لطفاً به مدیریت اطلاع دهید."
+        if rc == 0 and err:
+            log.warning("SSH history journalctl returned diagnostics")
+            return None, "خواندن کامل لاگ SSH تأیید نشد؛ لطفاً به مدیریت اطلاع دهید."
+
+        raw_out = "" if _no_entries(out) else out
+        accepted_count = sum(
+            1 for line in raw_out.splitlines()
+            if (match := accepted_re.match(line)) and match.group(3) == username
+        )
+        if accepted_count >= n or since is None:
             break
-        last_err = err or last_err
-    if raw_out is None:
-        return None, (last_err or "هیچ لاگی از سرویس ssh/sshd روی این سرور پیدا نشد.")
 
     open_sessions = {}  # pid -> رکوردِ سشنی که هنوز خط «session closed» برایش ندیده‌ایم
     records = []
@@ -28163,22 +28207,18 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             kb_rows.append([InlineKeyboardButton("🎬 نمودار انیمیشنی", callback_data=f"uact_histanim_{un}")])
         kb_rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data=f"udet_{un}")])
         kb = InlineKeyboardMarkup(kb_rows)
+        context.user_data.pop(f'hist_records_{un}', None)
         if herr:
             await _safe_edit_or_send(query,
-                f"❌ خطا در خواندن تاریخچهٔ اتصالات:\n<code>{esc(herr)}</code>\n\n"
-                f"🔧 اگر پیام بالا دربارهٔ رمز/دسترسی sudo است، این خط را هم به sudoers کاربر ربات اضافه کنید:\n"
-                f"<code>NOPASSWD: /usr/bin/journalctl</code>",
+                f"❌ خطا در خواندن تاریخچهٔ اتصالات:\n{esc(herr)}",
                 parse_mode="HTML", reply_markup=kb)
             return
         if not lines:
             await _safe_edit_or_send(query,
                 f"📜 <b>تاریخچهٔ اتصالات اکانت {esc(un)}</b>\n\n"
-                f"هیچ اتصال موفقی برای این یوزرنیم در لاگ sshd پیدا نشد — یعنی این اکانت هنوز واقعاً "
-                f"با هیچ کلاینتی وارد نشده. (این بخش دیگر از wtmp/دستور last نمی‌خواند، بلکه مستقیم "
-                f"لاگ sshd را پارس می‌کند، پس محدودیت قبلیِ دراپبیر/بدون-pty دیگر وجود ندارد.)",
+                "هیچ اتصال موفقی برای این حساب در لاگ‌های نگهداری‌شدهٔ SSH پیدا نشد.",
                 parse_mode="HTML", reply_markup=kb)
             return
-        context.user_data[f'hist_records_{un}'] = None  # پاک‌سازی کش قبلی همین یوزر (اگر بود)
         records = _parse_last_lines(lines)
         if not records:
             await _safe_edit_or_send(query,
@@ -28203,9 +28243,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             rows_txt.append(f"🔸 {login_fa}\n   {status}")
         body = "\n\n".join(rows_txt)
         summary = (
-            f"📊 <b>تعداد کل اتصالات ثبت‌شده در لاگ:</b> {fa_digits(len(records))}\n"
+            f"📊 <b>تعداد اتصالات در تاریخچهٔ خوانده‌شده:</b> {fa_digits(len(records))}\n"
             f"🟢 <b>آخرین اتصال:</b> {fmt_jalali_datetime(last_record['login'])}\n"
-            f"🕰 <b>اولین اتصالِ موجود در لاگ:</b> {fmt_jalali_datetime(first_record['login'])}\n"
+            f"🕰 <b>قدیمی‌ترین اتصال در تاریخچهٔ خوانده‌شده:</b> {fmt_jalali_datetime(first_record['login'])}\n"
         )
         await _safe_edit_or_send(query,
             f"📜 <b>تاریخچهٔ اتصالات اکانت {esc(un)}</b>\n\n{summary}\n"

@@ -6420,46 +6420,23 @@ async def _safe_edit_or_send(query, text, reply_markup=None, parse_mode=None):
             )
 
 async def _get_connection_history(username: str, n: int = 8):
-    """
-    📜 تاریخچهٔ اتصالات یک اکانت را از لاگ احرازهویت واقعیِ sshd می‌خواند (نه wtmp/دستور `last`).
+    """Read retained SSH events from rotated auth.log files when available.
 
-    🐛 چرا نسخهٔ قبلی (مبتنی بر `last -F`) همیشه خالی برمی‌گشت، حتی برای اکانت‌هایی که همان
-    لحظه واقعاً وصل بودند (`ps aux` پردازهٔ sshd را نشان می‌داد): دستور `last` از wtmp می‌خواند،
-    و OpenSSH فقط وقتی وارد wtmp می‌شود که کلاینت یک pty واقعی (شل تعاملی) درخواست بدهد.
-    اپ‌های مشتری (نپسترنت/HTTP Injector) SSH را فقط برای port-forwarding خام به‌کار می‌برند —
-    بدون pty — پس sshd پردازه را می‌سازد (که `ps` می‌بیندش) ولی هرگز رکورد wtmp نمی‌نویسد؛
-    نتیجه، تاریخچهٔ همیشه خالی برای همهٔ اکانت‌های واقعیِ مشتری بود، در حالی که
-    `journalctl -u ssh` همان لحظه صریحاً خط‌های «Accepted password for X ...» و
-    «session opened/closed for user X» را نشان می‌داد.
-
-    ✅ راه‌حل: به‌جای wtmp، مستقیم لاگ syslog خودِ sshd (از طریق journalctl، که چه با pty چه
-    بدونش همیشه نوشته می‌شود) پارس می‌شود. ورود/خروج هر سشن با شمارهٔ PID یکتای sshd به‌هم وصل
-    می‌شوند تا مدت اتصال هم دقیق محاسبه شود؛ اگر خروج ثبت نشده باشد، سشن «هنوز متصل» علامت
-    می‌خورد (دقیقاً هم‌معنی با «still logged in» قبلی).
-
-    خروجی همچنان (lines: list[str]|None, error: str|None) است — خط‌های ساختگیِ برگشتی دقیقاً
-    با همان قالب خروجی «last -F» تولید می‌شوند تا _parse_last_lines بدون هیچ تغییری کار کند.
+    Fall back to the journal when the file source is unavailable or cannot
+    be read reliably. Preserve the existing last-F-compatible record format.
     """
     accepted_re = re.compile(r'^(\S+)\s+\S+\s+sshd(?:-session)?\[(\d+)\]:\s+Accepted \S+ for (\S+) from (\S+) port')
-    closed_re = re.compile(r'^(\S+)\s+\S+\s+sshd(?:-session)?\[(\d+)\]:\s+pam_unix\(sshd:session\):\s+session closed for user (\S+)')
+    closed_re = re.compile(r'^(\S+)\s+\S+\s+sshd(?:-session)?\[(\d+)\]:\s+pam_unix\(sshd(?:-session)?:session\):\s+session closed for user (\S+)')
 
     def _parse_iso_ts(ts_raw):
-        # 🐛🔧 رفع باگ «ساعت‌های تاریخچهٔ اتصالات با ساعت واقعی ایران هم‌خوانی ندارند»: جورنال
-        # سرور با آفست UTC (+00:00) نوشته می‌شود؛ نسخهٔ قبلی فقط برچسب timezone را پاک می‌کرد
-        # (replace(tzinfo=None)) بدون این‌که واقعاً ساعت را به وقت تهران تبدیل کند — یعنی همیشه
-        # دقیقاً ۳ ساعت و ۳۰ دقیقه عقب‌تر از ساعت واقعی نمایش داده می‌شد (و گاهی حتی تاریخ/روز هفته
-        # هم اشتباه می‌شد، وقتی لحظهٔ واقعی از نیمه‌شب گذشته بود ولی معادل UTC هنوز روز قبل بود).
-        # ✅ الان قبل از پاک‌کردن tzinfo، ابتدا با astimezone(IRAN_TZ) واقعاً به وقت تهران تبدیل
-        # می‌شود.
-        for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S"):
-            try:
-                dt = datetime.strptime(ts_raw, fmt)
-                if dt.tzinfo is not None:
-                    dt = dt.astimezone(IRAN_TZ)
-                return dt.replace(tzinfo=None)
-            except ValueError:
-                continue
-        return None
+        # rsyslog RFC3339 timestamps include microseconds.
+        try:
+            dt = datetime.fromisoformat(ts_raw)
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(IRAN_TZ)
+            return dt.replace(tzinfo=None)
+        except ValueError:
+            return None
 
     # Query the exact account rather than the last 8,000 events of all users.
     # A short recent window is cheap for active accounts; if it is insufficient,
@@ -6470,16 +6447,9 @@ async def _get_connection_history(username: str, n: int = 8):
         rf"session closed for user {account}(?:\s|$)"
     )
 
-    async def _run_journalctl(since, timeout):
+    async def _run_command(args, timeout):
         import signal
 
-        args = [
-            "sudo", "-n", "journalctl", "-u", "ssh", "-u", "sshd",
-            "-o", "short-iso", "--no-pager", "--case-sensitive=yes",
-            "-g", pattern, "-n", "8000",
-        ]
-        if since:
-            args.extend(["--since", since])
         p = await asyncio.create_subprocess_exec(
             *args, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, start_new_session=True,
@@ -6507,45 +6477,107 @@ async def _get_connection_history(username: str, n: int = 8):
                     communication.cancel()
                     log.warning("SSH history subprocess cleanup exceeded deadline")
 
+    async def _run_journalctl(since, timeout):
+        args = [
+            "sudo", "-n", "journalctl", "-u", "ssh", "-u", "sshd",
+            "-o", "short-iso", "--no-pager", "--case-sensitive=yes",
+            "-g", pattern, "-n", "8000",
+        ]
+        if since:
+            args.extend(["--since", since])
+        return await _run_command(args, timeout)
+
+    async def _read_auth_logs():
+        import glob
+
+        # Numeric rotation order, oldest first, for sessions spanning files.
+        current = "/var/log/auth.log"
+        paths = []
+        for path in glob.glob(current + "*"):
+            match = re.fullmatch(r"/var/log/auth\.log(?:\.([1-9][0-9]*)(?:\.gz)?)?", path)
+            if match:
+                paths.append((int(match.group(1) or 0), path))
+        if (0, current) not in paths:
+            return None
+        paths.sort(reverse=True)
+        files = [path for _, path in paths]
+
+        def identities():
+            return [(os.stat(path).st_dev, os.stat(path).st_ino) for path in files]
+
+        try:
+            before = identities()
+            rc, out, err = await _run_command([
+                "zgrep", "-h", "-F",
+                "-e", f" for {username} from ",
+                "-e", f"session closed for user {username}",
+                "--", *files,
+            ], 15)
+            # Detect rotation during the read; appends are fine.
+            if before != identities():
+                return None
+        except (OSError, asyncio.TimeoutError):
+            return None
+        if err or rc not in (0, 1) or (rc == 1 and out.strip()):
+            return None
+
+        # Legacy syslog dates cannot be parsed reliably; fall back rather
+        # than silently discarding an SSH event.
+        selected = []
+        for line in out.splitlines():
+            match = accepted_re.match(line) or closed_re.match(line)
+            if match and match.group(3) == username:
+                if _parse_iso_ts(match.group(1)) is None:
+                    return None
+                selected.append(line)
+            elif re.search(r"\bsshd(?:-session)?\[\d+\]:", line) and re.search(pattern, line):
+                return None
+        return "\n".join(selected)
+
     def _no_entries(out):
         return out.strip() in ("", "-- No entries --")
 
-    raw_out = ""
-    for since, timeout in (("7 days ago", 15), (None, 25)):
-        try:
-            rc, out, err = await _run_journalctl(since, timeout)
-        except asyncio.TimeoutError:
-            log.warning("SSH history journalctl timeout window=%s", since or "retained")
-            return None, f"خواندن تاریخچهٔ اتصالات بیش از {timeout} ثانیه طول کشید. لطفاً دوباره تلاش کنید."
-        except FileNotFoundError:
-            return None, "ابزار لازم برای خواندن تاریخچه (sudo/journalctl) روی سرور یافت نشد."
-        except Exception:
-            log.exception("SSH history journalctl execution failed")
-            return None, "اجرای ابزار خواندن تاریخچهٔ اتصالات ناموفق بود."
+    raw_out = await _read_auth_logs()
+    if raw_out is not None:
+        log.info("SSH history source=auth.log")
+    else:
+        log.info("SSH history source=journal fallback")
+        raw_out = ""
+        for since, timeout in (("7 days ago", 15), (None, 25)):
+            try:
+                rc, out, err = await _run_journalctl(since, timeout)
+            except asyncio.TimeoutError:
+                log.warning("SSH history journalctl timeout window=%s", since or "retained")
+                return None, f"خواندن تاریخچهٔ اتصالات بیش از {timeout} ثانیه طول کشید. لطفاً دوباره تلاش کنید."
+            except FileNotFoundError:
+                return None, "ابزار لازم برای خواندن تاریخچه (sudo/journalctl) روی سرور یافت نشد."
+            except Exception:
+                log.exception("SSH history journalctl execution failed")
+                return None, "اجرای ابزار خواندن تاریخچهٔ اتصالات ناموفق بود."
 
-        low = err.lower()
-        if any(marker in low for marker in (
-            "a password is required", "no tty present", "permission denied",
-            "access denied", "not allowed to execute", "insufficient permissions",
-            "not in the sudoers", "not seeing messages",
-        )):
-            return None, "دسترسی سرویس بات به لاگ SSH کافی نیست؛ مدیر سرور باید مجوز خواندن لاگ را بررسی کند."
-        # journalctl --grep returns 1 for no matching entries. A non-empty
-        # diagnostic is not evidence that the account has no history.
-        if rc != 0 and not (rc == 1 and not err and _no_entries(out)):
-            log.warning("SSH history journalctl failed rc=%s", rc)
-            return None, "خواندن لاگ SSH ناموفق بود؛ لطفاً به مدیریت اطلاع دهید."
-        if rc == 0 and err:
-            log.warning("SSH history journalctl returned diagnostics")
-            return None, "خواندن کامل لاگ SSH تأیید نشد؛ لطفاً به مدیریت اطلاع دهید."
+            low = err.lower()
+            if any(marker in low for marker in (
+                "a password is required", "no tty present", "permission denied",
+                "access denied", "not allowed to execute", "insufficient permissions",
+                "not in the sudoers", "not seeing messages",
+            )):
+                return None, "دسترسی سرویس بات به لاگ SSH کافی نیست؛ مدیر سرور باید مجوز خواندن لاگ را بررسی کند."
+            # journalctl --grep returns 1 for no matching entries. A non-empty
+            # diagnostic is not evidence that the account has no history.
+            if rc != 0 and not (rc == 1 and not err and _no_entries(out)):
+                log.warning("SSH history journalctl failed rc=%s", rc)
+                return None, "خواندن لاگ SSH ناموفق بود؛ لطفاً به مدیریت اطلاع دهید."
+            if rc == 0 and err:
+                log.warning("SSH history journalctl returned diagnostics")
+                return None, "خواندن کامل لاگ SSH تأیید نشد؛ لطفاً به مدیریت اطلاع دهید."
 
-        raw_out = "" if _no_entries(out) else out
-        accepted_count = sum(
-            1 for line in raw_out.splitlines()
-            if (match := accepted_re.match(line)) and match.group(3) == username
-        )
-        if accepted_count >= n or since is None:
-            break
+            raw_out = "" if _no_entries(out) else out
+            accepted_count = sum(
+                1 for line in raw_out.splitlines()
+                if (match := accepted_re.match(line)) and match.group(3) == username
+            )
+            if accepted_count >= n or since is None:
+                break
 
     open_sessions = {}  # pid -> رکوردِ سشنی که هنوز خط «session closed» برایش ندیده‌ایم
     records = []
@@ -28216,7 +28248,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not lines:
             await _safe_edit_or_send(query,
                 f"📜 <b>تاریخچهٔ اتصالات اکانت {esc(un)}</b>\n\n"
-                "هیچ اتصال موفقی برای این حساب در لاگ‌های نگهداری‌شدهٔ SSH پیدا نشد.",
+                "هیچ اتصال موفقی برای این حساب در بازهٔ لاگ‌های در دسترس SSH پیدا نشد.",
                 parse_mode="HTML", reply_markup=kb)
             return
         records = _parse_last_lines(lines)

@@ -123,6 +123,8 @@ import marzban_regional_filtering as marzban_regional
 import marzban_observability
 import marzban_alerting
 import nvl_daily_business
+import nvl_agent_applications
+import nvl_agent_signup
 from ssh_refund_policy import calculate_ssh_refund
 from ssh_delete_settlement import (
     finalize_ssh_delete, preflight_ssh_delete, SSHDeleteSettlementHold,
@@ -1451,6 +1453,7 @@ def init_db():
         marzban_observability.install_schema(conn)
         marzban_alerting.install_schema(conn)
         nvl_daily_business.install_schema(conn)
+        nvl_agent_applications.install_schema(conn)
         # ---------------------------------------------------------
         
 
@@ -5659,17 +5662,9 @@ def _db_get_agent_receipts(agent_id):
 def _db_find_agent_by_ref(ref):
     with db_conn() as conn: res = conn.execute("SELECT id FROM agents WHERE referral_code=?", (ref,)).fetchone(); return res[0] if res else 0
 def _db_create_agent(u, p, n, pid):
-    ref = "REF-" + "".join(random.choices(string.ascii_uppercase + string.digits, k=6))
     try:
         with db_conn() as conn:
-            cursor = conn.execute(
-                "INSERT INTO agents (username, password, name, referral_code, parent_id) VALUES (?,?,?,?,?)",
-                (u, hash_password(p), n, ref, pid),
-            )
-            nvl_daily_business.record_event(
-                conn, kind="AGENT_CREATED", agent_id=cursor.lastrowid,
-                source_key=f"agent:{cursor.lastrowid}",
-            )
+            _, ref = nvl_agent_applications.insert_agent(conn, u, hash_password(p), n, pid)
         return True, ref
     except sqlite3.IntegrityError:
         return False, None
@@ -7675,9 +7670,8 @@ def _v2ray_management_target_from_callback(data, context):
 
 
 async def require_login(update):
-    text = "⛔️ <b>سیستم قفل است.</b>\n\n👤 لطفاً نام کاربری (Username) خود را بفرستید:"
-    if update.message: await update.message.reply_text(text, parse_mode="HTML")
-    else: await update.effective_message.reply_text(text, parse_mode="HTML")
+    await nvl_agent_signup.welcome(update.effective_message)
+
 
 PORTAL_DISPLAY_NAME = "NeVeL"  # 🔒 نام ثابت پورتال و مدیریت — با تغییر «نام برند» در تنظیمات عوض نمی‌شود
 
@@ -8874,8 +8868,9 @@ async def _show_nav_infrastructure(target):
         await target.reply_text("🌐 <b>زیرساخت</b>", reply_markup=markup, parse_mode="HTML")
 
 
-async def _show_nav_agents(target):
+async def _show_nav_agents(target, *, superadmin=False):
     await _nav_render(target, "🤝 <b>نمایندگان</b>", [
+        *([[nvl_agent_signup.INBOX]] if superadmin else []),
         [("📋 فهرست نمایندگان", "agm_list"), ("➕ افزودن نماینده", "agm_add")],
         [("📊 گزارش مالی نمایندگان", "agm_finlist"), ("📢 اطلاعیه‌ها", "bcast_menu")],
         [("🏠 منوی اصلی", "uact_back_to_menu")],
@@ -8975,6 +8970,23 @@ async def show_main_menu(update_or_query, context):
         await update_or_query.effective_message.reply_text(text, reply_markup=reply_markup)
 
 
+async def _signup_login(update, context, aid, username):
+    uid = update.effective_user.id
+    _register_login_success(uid)
+    await asyncio.to_thread(_db_remove_admin_chat_id, uid)
+    context.user_data.update(logged_in=True, role="agent", agent_id=aid, state=None)
+    await update.message.reply_text(
+        f"✅ نمایندگی شما فعال است.\nنام کاربری برای ورود بعدی — <code>{esc(username)}</code>",
+        parse_mode="HTML")
+    await show_main_menu(update, context)
+
+
+_signup = nvl_agent_signup.Signup(
+    nvl_agent_applications.Applications(db_conn, MASTER_USER),
+    lambda: active_superadmin_ids(DB_PATH), _is_superadmin_update, hash_password, _signup_login,
+)
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id if hasattr(update, 'effective_chat') else 0
     
@@ -8996,7 +9008,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if not is_auth(context):
+        await nvl_agent_signup.dismiss_contact(update, context)
         context.user_data.clear(); context.user_data['state'] = 'LOGIN_USER'
+        if context.args and context.args[0].startswith("ref_"):
+            return await _signup.handle(update, context)
         await require_login(update)
     else: 
         safe_clear_context(context)
@@ -9024,6 +9039,8 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "⚠️ ورودی متوقف شد ولی پروندهٔ نصب همچنان باز است. "
                     "از وضعیت Edge آن را بررسی کنید.")
                 return
+    if context.user_data.get("state") == "JOIN_CONTACT":
+        await nvl_agent_signup.dismiss_contact(update, context)
     # Cancel non-persistent in-memory wizard sessions as well as persisted
     # user_data so /cancel is safe even after a navigation/state mismatch.
     with contextlib.suppress(Exception):
@@ -9037,6 +9054,7 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("✅ عملیات جاری لغو شد.")
         await show_main_menu(update, context)
     else:
+        context.user_data["state"] = "LOGIN_USER"
         await require_login(update)
 
 
@@ -12661,6 +12679,9 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     role = context.user_data.get('role')
     chat_id = update.effective_chat.id
 
+    if state in ("JOIN_CONTACT", "JOIN_REVIEW", "JOIN_NAME", "JOIN_PASSWORD"):
+        return await _signup.handle(update, context)
+
     # Retail shortcut is navigation only and does not interrupt an active wizard.
     if text == "🛍 مدیریت فروشگاه" and state is None:
         retail_path = context.bot_data.get("retail_admin_path")
@@ -14358,7 +14379,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _show_users_hub(update.message, context)
             return
         elif text in ('🤝 نمایندگان', '💼 مدیریت نماینده‌ها') and role == 'admin':
-            await _show_nav_agents(update.message)
+            await _show_nav_agents(update.message, superadmin=_is_superadmin_update(update, context))
             return
         elif text == '📊 گزارش‌ها' and role == 'agent':
             await _show_nav_agent_reports(update.message, context)
@@ -24279,7 +24300,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("✍️ یوزرنیم برای نماینده را بفرستید:", reply_markup=kb)
     elif d == "agm_menu_back" and role == 'admin':
         safe_clear_context(context)
-        await _show_nav_agents(query)
+        await _show_nav_agents(query, superadmin=_is_superadmin_update(update, context))
     elif d == "agm_list" and role == 'admin':
         agents = await asyncio.to_thread(_db_get_all_agents)
         kb = [[InlineKeyboardButton(f"💼 {a[1]} ({a[2]})", callback_data=f"agm_det_{a[0]}")] for a in agents]
@@ -24882,7 +24903,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif d.startswith("mysubs_") and role == 'agent':
         page = int(d.split("_")[1]) if d.split("_")[1].isdigit() else 1
         subs = await asyncio.to_thread(_db_get_sub_agents, ag_id)
-        kb_back = [[InlineKeyboardButton("🔙 بازگشت", callback_data="info_general")]]
+        kb_back = [
+            [InlineKeyboardButton("➕ دعوت نماینده", callback_data="join:invite")],
+            [InlineKeyboardButton("🔙 بازگشت", callback_data="info_general")],
+        ]
         if not subs:
             await query.edit_message_text(
                 "👥 <b>زیرمجموعه‌های من</b>\n\nهنوز هیچ نماینده‌ای با کد رفرال شما ثبت‌نام نکرده است.",
@@ -32903,6 +32927,8 @@ if __name__ == '__main__':
             log.error("RETAIL_ADMIN_UNAVAILABLE")
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
     app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
+    app.add_handler(MessageHandler(filters.CONTACT, _signup.handle))
+    app.add_handler(CallbackQueryHandler(_signup.handle, pattern=r"^join:"))
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_error_handler(error_handler)
     print(f"🏷️ نسخهٔ در حال اجرا: {BOT_VERSION_TAG}")

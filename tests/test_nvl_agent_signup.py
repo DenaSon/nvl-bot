@@ -1,0 +1,191 @@
+"""Offline onboarding tests against temporary SQLite and synthetic Telegram messages."""
+import contextlib
+import sqlite3
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, patch
+
+from telegram.error import Forbidden
+
+import nvl_daily_business
+from nvl_agent_applications import Applications, Unavailable, install_schema
+from nvl_agent_signup import Signup
+from nvl_superadmin_access import active_superadmin_ids, is_private_superadmin
+
+
+class Database:
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = str(Path(tmp.name) / "test.db")
+        with self.connect() as db:
+            db.executescript("""
+                CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);
+                CREATE TABLE bot_access(telegram_id INTEGER,role TEXT,active INTEGER);
+                INSERT INTO bot_access VALUES(11,'super_admin',1),(12,'super_admin',1),
+                                             (13,'super_admin',0),(14,'admin',1);
+                CREATE TABLE agents(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE,
+                    password TEXT,name TEXT,telegram_id INTEGER,referral_code TEXT UNIQUE,
+                    parent_id INTEGER,balance REAL DEFAULT 0);
+                INSERT INTO agents VALUES(1,'parent','hash','parent',101,'REF-ABC123',0,123);
+            """)
+            nvl_daily_business.install_schema(db)
+            install_schema(db)
+            install_schema(db)
+        self.store = Applications(self.connect, "master")
+
+    @contextlib.contextmanager
+    def connect(self):
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
+            yield db
+
+    def submit(self, uid=42, parent=0):
+        return self.store.submit(uid, "name", "+12025550123", parent)["id"]
+
+
+class StoreTests(Database, unittest.TestCase):
+    def test_submit_once_then_concurrent_decisions_create_only_one_account(self):
+        rid = self.submit(parent=1)
+        with self.assertRaises(Unavailable):
+            self.submit()
+        with self.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM agents").fetchone()[0], 1)
+        with ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(self.store.review, actor, rid, "approve") for actor in (11, 12)]
+        self.assertCountEqual([type(job.exception()) for job in jobs], [type(None), Unavailable])
+        with self.connect() as db:
+            self.assertEqual(db.execute("SELECT parent_id,balance,password FROM agents WHERE telegram_id=42").fetchall(),
+                             [(1, 0, None)])
+            self.assertEqual(db.execute("SELECT kind FROM nvl_business_events").fetchall(), [("AGENT_CREATED",)])
+        self.assertFalse(self.store.queue(11, False, 0))
+        self.assertEqual(self.store.queue(12, True, 0)[0]["id"], rid)
+
+    def test_activation_bound_to_applicant_once(self):
+        rid = self.submit()
+        with self.assertRaises(Unavailable):
+            self.store.activate(42, rid, "hash")
+        self.store.review(11, rid, "approve")
+        with self.assertRaises(Unavailable):
+            self.store.activate(43, rid, "hash")
+        self.store.activate(42, rid, "hash")
+        with self.assertRaises(Unavailable):
+            self.store.activate(42, rid, "another")
+        with self.connect() as db:
+            self.assertEqual(db.execute("SELECT password FROM agents WHERE telegram_id=42").fetchone()[0], "hash")
+
+    def test_deleted_inviter_never_becomes_public_signup(self):
+        rid = self.submit(parent=1)
+        with self.connect() as db:
+            db.execute("DELETE FROM agents WHERE id=1")
+        with self.assertRaises(Unavailable):
+            self.store.review(11, rid, "approve")
+        self.assertEqual(self.store.latest(42)["status"], "pending")
+        with self.assertRaises(Unavailable):
+            self.store.inviter(42, "REF-ABC123")
+
+    def test_toggle_on_existing_form_and_recheck_admin(self):
+        self.assertEqual(self.store.inviter(42, "REF-ABC123")[0], 1)
+        self.store.channels(11, "invite", "0")
+        with self.assertRaises(Unavailable):
+            self.submit(parent=1)
+        rid = self.submit()
+        for actor in (13, 14, 101):
+            with self.assertRaises(Unavailable):
+                self.store.review(actor, rid, "approve")
+            with self.assertRaises(Unavailable):
+                self.store.channels(actor, "invite", "1")
+        with self.assertRaises(Unavailable):
+            self.submit(uid=101, parent=1)
+
+    def test_rejection_and_resubmission_after_cooldown(self):
+        rid = self.submit()
+        row = self.store.review(12, rid, "info")
+        self.assertEqual(row["reviewer"], 12)
+        with self.assertRaises(Unavailable):
+            self.submit()
+        with patch("nvl_agent_applications.time.time", return_value=row["reviewed_at"] + 7*86400):
+            self.assertGreater(self.submit(), rid)
+        with self.assertRaises(Unavailable):
+            self.store.review(11, rid, "approve")
+
+    def test_ledger_failure_rolls_back_approval(self):
+        rid = self.submit()
+        with patch.object(nvl_daily_business, "record_event", side_effect=sqlite3.IntegrityError):
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.store.review(11, rid, "approve")
+        self.assertEqual(self.store.latest(42)["status"], "pending")
+        with self.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM agents").fetchone()[0], 1)
+
+
+class TelegramTests(Database, unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        super().setUp()
+        self.bot = NS(username="sample_bot", send_message=AsyncMock())
+        self.login = AsyncMock()
+        self.ui = Signup(self.store, lambda: active_superadmin_ids(self.path),
+                         lambda u, c: c.user_data.get("role") == "admin" and is_private_superadmin(
+                             self.path, u.effective_user.id, u.effective_chat.id, u.effective_chat.type),
+                         lambda _: "digest", self.login)
+        self.user = NS(user_data={}, bot=self.bot, args=None)
+        self.admin = NS(user_data=dict(logged_in=True, role="admin"), bot=self.bot, args=None)
+
+    async def event(self, action=None, uid=42, ctx=None, contact=None, text=None, group=False):
+        msg = NS(contact=contact, text=text, reply_text=AsyncMock(), delete=AsyncMock())
+        query = NS(data="join:" + action, answer=AsyncMock(), edit_message_text=AsyncMock()) if action else None
+        update = NS(effective_user=NS(id=uid, full_name="A <B>"), callback_query=query,
+                    effective_message=msg, message=msg,
+                    effective_chat=NS(id=uid, type="group" if group else "private"))
+        await self.ui.handle(update, ctx or self.user)
+        return update
+
+    async def test_invite_to_first_login(self):
+        reseller = NS(user_data=dict(logged_in=True, role="agent", agent_id=1), bot=self.bot)
+        invitation = await self.event("invite", 101, reseller)
+        self.assertIn("start=ref_REF-ABC123", invitation.callback_query.edit_message_text.await_args.args[0])
+        self.user.args = ["ref_REF-ABC123"]
+        await self.event()
+        self.user.args = None
+        await self.event(contact=NS(user_id=99, phone_number="+12025550123"))
+        self.assertEqual(self.user.user_data["state"], "JOIN_CONTACT")
+        await self.event(contact=NS(user_id=42, phone_number="+12025550123"))
+        token = self.user.user_data["token"]
+        await self.event("send:" + token)
+        self.assertEqual([x.kwargs["chat_id"] for x in self.bot.send_message.await_args_list], [11, 12])
+        self.assertIn("&lt;B&gt;", self.bot.send_message.await_args.kwargs["text"])
+        self.assertEqual(self.store.latest(42)["parent_id"], 1)
+        await self.event("approve:1", 11, self.admin)
+        self.assertEqual(self.bot.send_message.await_args.kwargs["chat_id"], 42)
+        await self.event("activate:1")
+        password = await self.event(text="test-long-password")
+        password.message.delete.assert_awaited_once()
+        self.login.assert_awaited_once()
+        self.assertNotIn("test-long-password", str(self.user.user_data))
+
+    async def test_public_edit_invalidates_old_confirmation_and_retries_via_status(self):
+        await self.event("apply")
+        await self.event(contact=NS(user_id=42, phone_number="+12025550123"))
+        token = self.user.user_data["token"]
+        await self.event("name:" + token)
+        await self.event(text="نام جدید")
+        await self.event("send:" + token)
+        self.assertIsNone(self.store.latest(42))
+        self.bot.send_message.side_effect = Forbidden("unavailable")
+        await self.event("send:" + self.user.user_data["token"])
+        self.assertEqual(self.store.latest(42)["name"], "نام جدید")
+        await self.event("approve:1", 11, self.admin)
+        self.user.user_data.clear()
+        status = await self.event("status")
+        kb = status.message.reply_text.await_args.kwargs["reply_markup"]
+        self.assertEqual(kb.inline_keyboard[0][0].callback_data, "join:activate:1")
+
+    async def test_no_group_or_shared_admin_access(self):
+        self.submit()
+        await self.event("approve:1", 11, self.admin, group=True)
+        await self.event("approve:1", 14, self.admin)
+        await self.event("approve:1")
+        self.assertEqual(self.store.latest(42)["status"], "pending")
+        self.bot.send_message.assert_not_awaited()

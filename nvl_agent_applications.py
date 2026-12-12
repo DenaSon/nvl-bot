@@ -77,7 +77,7 @@ def enabled(db, channel):
 def _parent(db, uid, parent_id):
     if not parent_id:
         return "بدون معرف"
-    row = db.execute("SELECT name,telegram_id FROM agents WHERE id=?", (parent_id,)).fetchone()
+    row = db.execute("SELECT name,telegram_id FROM agents WHERE id=? AND COALESCE(username_prefix,'') != ''", (parent_id,)).fetchone()
     if not row or row[1] == uid:
         raise Unavailable("معرف معتبر نیست. لینک دعوت جدید بگیرید.")
     return row[0]
@@ -115,8 +115,8 @@ class Applications:
     def invite_code(self, aid, uid):
         with self.connect() as db:
             _check_channel(db, "invite")
-            row = db.execute("SELECT referral_code FROM agents WHERE id=? AND telegram_id=?",
-                             (aid, uid)).fetchone()
+            row = db.execute("""SELECT referral_code FROM agents WHERE id=? AND telegram_id=?
+                                AND COALESCE(username_prefix,'') != ''""", (aid, uid)).fetchone()
             if not row or not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", row[0] or ""):
                 raise Unavailable("لینک دعوت در دسترس نیست.")
             return row[0]

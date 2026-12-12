@@ -29,8 +29,8 @@ class Database:
                                              (13,'super_admin',0),(14,'admin',1);
                 CREATE TABLE agents(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE,
                     password TEXT,name TEXT,telegram_id INTEGER,referral_code TEXT UNIQUE,
-                    parent_id INTEGER,balance REAL DEFAULT 0);
-                INSERT INTO agents VALUES(1,'parent','hash','parent',101,'REF-ABC123',0,123);
+                    parent_id INTEGER,balance REAL DEFAULT 0,username_prefix TEXT);
+                INSERT INTO agents VALUES(1,'parent','hash','parent',101,'REF-ABC123',0,123,'example');
             """)
             nvl_daily_business.install_schema(db)
             install_schema(db)
@@ -75,6 +75,19 @@ class StoreTests(Database, unittest.TestCase):
             self.store.activate(42, rid, "another")
         with self.connect() as db:
             self.assertEqual(db.execute("SELECT password FROM agents WHERE telegram_id=42").fetchone()[0], "hash")
+
+    def test_brand_required_before_inviting(self):
+        rid = self.submit()
+        aid = self.store.review(11, rid, "approve")["agent_id"]
+        self.store.activate(42, rid, "digest")
+        with self.assertRaises(Unavailable):
+            self.store.invite_code(aid, 42)
+        with self.assertRaises(Unavailable):
+            self.submit(uid=43, parent=aid)
+        with self.connect() as db:
+            db.execute("UPDATE agents SET username_prefix='demo' WHERE id=?", (aid,))
+        code = self.store.invite_code(aid, 42)
+        self.assertEqual(self.store.inviter(43, code)[0], aid)
 
     def test_deleted_inviter_never_becomes_public_signup(self):
         rid = self.submit(parent=1)

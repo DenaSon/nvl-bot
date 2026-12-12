@@ -8974,11 +8974,11 @@ async def _signup_login(update, context, aid, username):
     uid = update.effective_user.id
     _register_login_success(uid)
     await asyncio.to_thread(_db_remove_admin_chat_id, uid)
-    context.user_data.update(logged_in=True, role="agent", agent_id=aid, state=None)
+    context.user_data.update(logged_in=True, role="agent", agent_id=aid, state="AGENT_SELF_PREFIX_INPUT")
     await update.message.reply_text(
-        f"✅ نمایندگی شما فعال است.\nنام کاربری برای ورود بعدی — <code>{esc(username)}</code>",
+        f"✅ نمایندگی شما فعال است.\nنام کاربری برای ورود بعدی — <code>{esc(username)}</code>\n\n"
+        "برای شروع، نام برندتان را با حروف و اعداد انگلیسی و بدون فاصله بفرستید. مثلاً <code>AliVpn</code>",
         parse_mode="HTML")
-    await show_main_menu(update, context)
 
 
 _signup = nvl_agent_signup.Signup(

@@ -185,6 +185,101 @@ def summarize_direct_team(conn, parent_id, period="all", *, now=None):
                 detail_since=meta.get("team_detail_started_at_utc"), unattributed_commission=unattributed)
 
 
+TEAM_PERIODS = (("today", "امروز"), ("7d", "۷ روز"), ("30d", "۳۰ روز"), ("all", "کل"))
+TEAM_LABELS = dict(TEAM_PERIODS)
+
+
+def render_direct_team(report, *, view="overview", page=1, child_id=None, card_allowed=False):
+    """Pure presentation: never trust a callback's child ID outside scoped rows."""
+    period = report["period"]
+    if period not in TEAM_LABELS or view not in ("home", "overview", "list", "detail"):
+        raise ValueError("invalid team view")
+    members = report["rows"]
+    def name(row):
+        return " ".join(str(row["name"] or "—").split())[:64] or "—"
+    def total(key):
+        return sum(row[key] for row in members)
+    def cash(value):
+        return _money(value) + " تومان"
+    def date_label(value):
+        return datetime.fromisoformat(value).astimezone(TEHRAN).strftime("%Y-%m-%d") if value else "نامشخص"
+    filters = [[(("✓ " if key == period else "") + label, f"mysubs_{key}_1")
+                for key, label in TEAM_PERIODS]]
+    home = [("🔙 شبکه نمایندگان", "nav:agent_team")]
+    if view == "home":
+        text = ("🤝 <b>شبکه نمایندگان</b>\n\n"
+                f"نمایندگان مستقیم: <b>{len(members):,} نفر</b>\n"
+                f"شمارنده تاریخی فروش: <b>{total('lifetime'):,}</b>\n\n"
+                "مدیریت زیرمجموعه‌ها و مشاهده عملکرد فروش.")
+        keys = [[("📊 گزارش فروش", "mysubs_30d_1")],
+                [("👥 فهرست زیرمجموعه‌ها", "team_list_all_1")]]
+        if card_allowed:
+            keys.append([("💳 کارت اختصاصی", "nav:agent_card")])
+        keys.extend([[("➕ دعوت نماینده", "join:invite")],
+                     [("🏠 منوی اصلی", "uact_back_to_menu")]])
+        return text, keys
+    if view == "detail":
+        row = next((row for row in members if row["id"] == child_id), None)
+        if row is None:
+            return "⛔️ این نماینده در زیرمجموعه مستقیم شما نیست.", [home]
+        lines = [f"👤 <b>{escape(name(row))}</b> | {TEAM_LABELS[period]}",
+                 "", "<b>فروش اولیه ثبت‌شده</b>",
+                 f"کل: {row['created']:,} | SSH: {row['ssh']:,} | V2Ray: {row['v2ray']:,}",
+                 f"تمدید: {row['renewed']:,} | افزایش حجم/کاربر: {row['extras']:,}",
+                 "", "<b>عملکرد مالی</b>",
+                 f"خرید ناخالص: {cash(row['gross'])}", f"بازگشت اعتبار: {cash(row['refunds'])}",
+                 f"خالص خرید: <b>{cash(row['net'])}</b>",
+                 f"پورسانت منتسب: {cash(row['commission'])}"]
+        if period == "all":
+            lines.append(f"شمارنده تاریخی فروش: {row['lifetime']:,}")
+        if row["unclassified"]:
+            lines.append(f"خرید بدون تفکیک قدیمی: {row['unclassified']:,}")
+        lines.extend(["", f"دفتر مالی از: {date_label(report['ledger_since'])}",
+                      f"تفکیک جدید از: {date_label(report['detail_since'])}",
+                      "خرید ثبت‌شده در NVL؛ نه درآمد خرده‌فروشی."])
+        return "\n".join(lines), [[("🔙 فهرست زیرمجموعه‌ها", f"team_list_{period}_{page}")], home]
+    if view == "overview":
+        lines = [f"📊 <b>گزارش شبکه | {TEAM_LABELS[period]}</b>", "",
+                 f"نمایندگان مستقیم: <b>{len(members):,}</b>",
+                 f"خالص خرید: <b>{cash(total('net'))}</b>",
+                 f"پورسانت منتسب: {cash(total('commission'))}", "",
+                 f"فروش اولیه ثبت‌شده: <b>{total('created'):,}</b>",
+                 f"SSH: {total('ssh'):,} | V2Ray: {total('v2ray'):,}",
+                 f"تمدید: {total('renewed'):,} | افزایش حجم/کاربر: {total('extras'):,}",
+                 f"بازگشت اعتبار: {cash(total('refunds'))}"]
+        if period == "all":
+            lines.append(f"شمارنده تاریخی فروش: {total('lifetime'):,}")
+        if total("unclassified"):
+            lines.append(f"خرید بدون تفکیک قدیمی: {total('unclassified'):,}")
+        if report["unattributed_commission"]:
+            lines.append(f"پورسانت قدیمی بدون منشأ: {cash(report['unattributed_commission'])}")
+        lines.extend(["", f"دفتر مالی از: {date_label(report['ledger_since'])}",
+                      f"تفکیک جدید از: {date_label(report['detail_since'])}",
+                      "خرید ثبت‌شده در NVL؛ نه درآمد خرده‌فروشی."])
+        return "\n".join(lines), filters + [[("👥 جزئیات زیرمجموعه‌ها", f"team_list_{period}_1")], home]
+    # Compact list: detail buttons carry only ID, period and page, never amounts.
+    total_pages = max(1, (len(members) + 4) // 5)
+    page = max(1, min(page, total_pages))
+    lines = [f"👥 <b>زیرمجموعه‌های مستقیم | {TEAM_LABELS[period]}</b>",
+             f"{len(members):,} نفر · صفحه {page} از {total_pages}"]
+    keys = []
+    for row in members[(page-1)*5:page*5]:
+        lines.extend(["", f"<b>{escape(name(row))}</b>",
+                      f"فروش ثبت‌شده: {row['created']:,} | خالص خرید: {cash(row['net'])}"])
+        keys.append([(name(row), f"team_detail_{period}_{page}_{row['id']}")])
+    if not members:
+        lines.append("\nهنوز زیرمجموعه مستقیمی ثبت نشده است.")
+    nav = []
+    if page > 1:
+        nav.append(("◀️ قبلی", f"team_list_{period}_{page-1}"))
+    if page < total_pages:
+        nav.append(("بعدی ▶️", f"team_list_{period}_{page+1}"))
+    if nav:
+        keys.append(nav)
+    keys.extend([[("📊 گزارش شبکه", f"mysubs_{period}_1")], home])
+    return "\n".join(lines), keys
+
+
 def _bounds(day):
     chosen = date.fromisoformat(str(day))
     start = datetime.combine(chosen, time.min, tzinfo=TEHRAN).astimezone(UTC)
@@ -270,7 +365,7 @@ def render_report(summary, *, previous=None, label=None, preview=False):
         "💳 <b>افزایش اعتبار نمایندگان</b>",
         f"• واریزی بانکی تأییدشده: <b>{_money(totals['BANK_TOPUP'])}</b> تومان",
         f"• شارژ دستی مدیر (غیرنقدی/نامشخص): <b>{_money(totals['MANUAL_TOPUP'])}</b> تومان",
-        f"• انتقال اعتبار نمایندگان (بدون ایجاد اعتبار جدید): <b>{_money(totals['PARTNER_TRANSFER'])}</b> تومان",
+        f"• انتقال اعتبار نمایندگان (بدون ایجاد اعتبار جدید): <b>{_money(totals.get('PARTNER_TRANSFER', 0))}</b> تومان",
         f"• مجموع شارژ کیف پول: <b>{_money(summary['wallet_topups'])}</b> تومان",
         "",
         "🏦 <b>تفکیک وجوه بانکی</b>",
@@ -329,7 +424,7 @@ def render_rich_report(summary, *, previous=None, label=None, preview=False):
         ("بازگشت اعتبار خرید", f"{_money(totals['PURCHASE_REFUND'])} تومان"),
         ("واریز بانکی تأییدشده", f"{_money(totals['BANK_TOPUP'])} تومان"),
         ("شارژ دستی مدیر", f"{_money(totals['MANUAL_TOPUP'])} تومان"),
-        ("انتقال اعتبار نمایندگان", f"{_money(totals['PARTNER_TRANSFER'])} تومان"),
+        ("انتقال اعتبار نمایندگان", f"{_money(totals.get('PARTNER_TRANSFER', 0))} تومان"),
         ("واریز به کارت نمایندگان", f"{_money(summary['partner_bank'])} تومان"),
     ]
     blocks = [

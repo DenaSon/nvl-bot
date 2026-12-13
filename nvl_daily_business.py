@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 TEHRAN = ZoneInfo("Asia/Tehran")
 UTC = timezone.utc
 TYPES = frozenset({
-    "AGENT_CREATED", "BANK_TOPUP", "MANUAL_TOPUP",
+    "AGENT_CREATED", "BANK_TOPUP", "MANUAL_TOPUP", "PARTNER_TRANSFER",
     "PURCHASE", "PURCHASE_REFUND", "MANUAL_DEDUCT",
     "REFERRAL_COMMISSION", "AGENT_CASHBACK", "WITHDRAWABLE_TRANSFER",
     "WITHDRAWAL_REQUEST", "WITHDRAWAL_PAID", "WITHDRAWAL_CANCELLED",
@@ -49,6 +49,12 @@ def install_schema(conn: sqlite3.Connection, *, now=None):
           occurred_at_utc TEXT NOT NULL
         )
     """)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(nvl_business_events)")}
+    for name, spec in (("service_type", "TEXT"), ("operation", "TEXT"), ("source_agent_id", "INTEGER")):
+        if name not in columns:
+            conn.execute(f"ALTER TABLE nvl_business_events ADD COLUMN {name} {spec}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_business_agent_time ON nvl_business_events(agent_id, occurred_at_utc)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_business_commission_source ON nvl_business_events(agent_id, source_agent_id, occurred_at_utc)")
     conn.execute("""
         CREATE INDEX IF NOT EXISTS idx_nvl_business_events_time
         ON nvl_business_events (occurred_at_utc, kind)
@@ -73,25 +79,29 @@ def install_schema(conn: sqlite3.Connection, *, now=None):
         "INSERT OR IGNORE INTO nvl_business_metadata(key,value) "
         "VALUES('started_at_utc',?)", (_ts(now),)
     )
+    conn.execute("INSERT OR IGNORE INTO nvl_business_metadata(key,value) VALUES('team_detail_started_at_utc',?)", (_ts(now),))
 
 
 def record_event(conn, *, kind, agent_id=None, amount=0,
-                 source_key=None, card_owner_agent_id=None, now=None):
+                 source_key=None, card_owner_agent_id=None, now=None,
+                 service_type=None, operation=None, source_agent_id=None):
     if kind not in TYPES:
         raise ValueError("unknown business event")
     value = Decimal(str(amount))
     if not value.is_finite() or value < 0:
         raise ValueError("invalid business amount")
+    if service_type not in (None, "ssh", "v2ray", "v2ray_vol") or operation not in (None, "create", "renew", "add_seat", "add_volume"):
+        raise ValueError("invalid purchase classification")
     key = source_key or f"{kind}:{uuid.uuid4().hex}"
     return conn.execute(
         "INSERT OR IGNORE INTO nvl_business_events"
-        "(event_key,kind,agent_id,amount_toman,card_owner_agent_id,occurred_at_utc)"
-        " VALUES(?,?,?,?,?,?)",
-        (key, kind, agent_id, float(value), card_owner_agent_id, _ts(now)),
+        "(event_key,kind,agent_id,amount_toman,card_owner_agent_id,occurred_at_utc,service_type,operation,source_agent_id)"
+        " VALUES(?,?,?,?,?,?,?,?,?)",
+        (key, kind, agent_id, float(value), card_owner_agent_id, _ts(now), service_type, operation, source_agent_id),
     ).rowcount
 
 
-def charge_purchase(conn, agent_id, amount):
+def charge_purchase(conn, agent_id, amount, *, service_type=None, operation=None):
     """Use at existing wallet debit sites; debit and ledger are atomic."""
     if conn.execute(
         "UPDATE agents SET balance = balance - ? WHERE id=?",
@@ -99,7 +109,8 @@ def charge_purchase(conn, agent_id, amount):
     ).rowcount != 1:
         raise ValueError("agent not found for purchase")
     if Decimal(str(amount)) > 0:
-        record_event(conn, kind="PURCHASE", agent_id=agent_id, amount=amount)
+        record_event(conn, kind="PURCHASE", agent_id=agent_id, amount=amount,
+                     service_type=service_type, operation=operation)
 
 
 def refund_purchase(conn, agent_id, amount):
@@ -111,6 +122,162 @@ def refund_purchase(conn, agent_id, amount):
         raise ValueError("agent not found for refund")
     if Decimal(str(amount)) > 0:
         record_event(conn, kind="PURCHASE_REFUND", agent_id=agent_id, amount=amount)
+
+
+def summarize_direct_team(conn, parent_id, period="all", *, now=None):
+    """Read only, current direct children; historical unknown details stay unknown."""
+    if type(parent_id) is not int or parent_id <= 0 or period not in ("today", "7d", "30d", "all"):
+        raise ValueError("invalid team report scope")
+    instant = _utc(now)
+    day = instant.astimezone(TEHRAN).date()
+    start = None if period == "all" else _bounds(day - timedelta(days={"today":0,"7d":6,"30d":29}[period]))[0]
+    stop = _ts(instant)
+    lower = _ts(start) if start else ""
+    children = conn.execute(
+        "SELECT id,name,username,COALESCE(lifetime_accounts_sold,0) FROM agents "
+        "WHERE parent_id=? AND id<>? ORDER BY id", (parent_id,parent_id)).fetchall()
+    rows = {aid: dict(id=aid, name=name, username=username, lifetime=lifetime, created=0,
+                      renewed=0, extras=0, ssh=0, v2ray=0, gross=0, refunds=0,
+                      commission=0, unclassified=0) for aid,name,username,lifetime in children}
+    for aid,kind,service,op,amount,count in conn.execute(
+        "SELECT e.agent_id,e.kind,e.service_type,e.operation,SUM(e.amount_toman),COUNT(*) "
+        "FROM nvl_business_events e JOIN agents a ON a.id=e.agent_id "
+        "WHERE a.parent_id=? AND a.id<>? AND e.kind IN ('PURCHASE','PURCHASE_REFUND') "
+        "AND e.occurred_at_utc>=? AND e.occurred_at_utc<? "
+        "GROUP BY e.agent_id,e.kind,e.service_type,e.operation",
+        (parent_id,parent_id,lower,stop)):
+        row = rows.get(aid)
+        if row is None:
+            continue
+        if kind == "PURCHASE_REFUND":
+            row["refunds"] += amount
+            continue
+        row["gross"] += amount
+        if op == "create":
+            row["created"] += count
+            if service == "ssh":
+                row["ssh"] += count
+            elif service in ("v2ray","v2ray_vol"):
+                row["v2ray"] += count
+        elif op == "renew":
+            row["renewed"] += count
+        elif op in ("add_seat","add_volume"):
+            row["extras"] += count
+        else:
+            row["unclassified"] += count
+    for aid,amount in conn.execute(
+        "SELECT e.source_agent_id,SUM(e.amount_toman) FROM nvl_business_events e "
+        "JOIN agents a ON a.id=e.source_agent_id "
+        "WHERE e.kind='REFERRAL_COMMISSION' AND e.agent_id=? AND a.parent_id=? "
+        "AND a.id<>? AND e.occurred_at_utc>=? AND e.occurred_at_utc<? GROUP BY e.source_agent_id",
+        (parent_id,parent_id,parent_id,lower,stop)):
+        if aid in rows:
+            rows[aid]["commission"] = amount
+    meta = dict(conn.execute("SELECT key,value FROM nvl_business_metadata WHERE key IN "
+                             "('started_at_utc','team_detail_started_at_utc')"))
+    unattributed = conn.execute(
+        "SELECT COALESCE(SUM(amount_toman),0) FROM nvl_business_events WHERE kind='REFERRAL_COMMISSION' "
+        "AND agent_id=? AND source_agent_id IS NULL AND occurred_at_utc>=? AND occurred_at_utc<?",
+        (parent_id,lower,stop)).fetchone()[0]
+    for row in rows.values():
+        row["net"] = row["gross"] - row["refunds"]
+    return dict(rows=list(rows.values()), period=period, ledger_since=meta.get("started_at_utc"),
+                detail_since=meta.get("team_detail_started_at_utc"), unattributed_commission=unattributed)
+
+
+TEAM_PERIODS = (("today", "امروز"), ("7d", "۷ روز"), ("30d", "۳۰ روز"), ("all", "کل"))
+TEAM_LABELS = dict(TEAM_PERIODS)
+
+
+def render_direct_team(report, *, view="overview", page=1, child_id=None, card_allowed=False):
+    """Pure presentation: never trust a callback's child ID outside scoped rows."""
+    period = report["period"]
+    if period not in TEAM_LABELS or view not in ("home", "overview", "list", "detail"):
+        raise ValueError("invalid team view")
+    members = report["rows"]
+    def name(row):
+        return " ".join(str(row["name"] or "—").split())[:64] or "—"
+    def total(key):
+        return sum(row[key] for row in members)
+    def cash(value):
+        return _money(value) + " تومان"
+    def date_label(value):
+        return datetime.fromisoformat(value).astimezone(TEHRAN).strftime("%Y-%m-%d") if value else "نامشخص"
+    filters = [[(("✓ " if key == period else "") + label, f"mysubs_{key}_1")
+                for key, label in TEAM_PERIODS]]
+    home = [("🔙 شبکه نمایندگان", "nav:agent_team")]
+    if view == "home":
+        text = ("🤝 <b>شبکه نمایندگان</b>\n\n"
+                f"نمایندگان مستقیم: <b>{len(members):,} نفر</b>\n"
+                f"شمارنده تاریخی فروش: <b>{total('lifetime'):,}</b>\n\n"
+                "مدیریت زیرمجموعه‌ها و مشاهده عملکرد فروش.")
+        keys = [[("📊 گزارش فروش", "mysubs_30d_1")],
+                [("👥 فهرست زیرمجموعه‌ها", "team_list_all_1")]]
+        if card_allowed:
+            keys.append([("💳 کارت اختصاصی", "nav:agent_card")])
+        keys.extend([[("➕ دعوت نماینده", "join:invite")],
+                     [("🏠 منوی اصلی", "uact_back_to_menu")]])
+        return text, keys
+    if view == "detail":
+        row = next((row for row in members if row["id"] == child_id), None)
+        if row is None:
+            return "⛔️ این نماینده در زیرمجموعه مستقیم شما نیست.", [home]
+        lines = [f"👤 <b>{escape(name(row))}</b> | {TEAM_LABELS[period]}",
+                 "", "<b>فروش اولیه ثبت‌شده</b>",
+                 f"کل: {row['created']:,} | SSH: {row['ssh']:,} | V2Ray: {row['v2ray']:,}",
+                 f"تمدید: {row['renewed']:,} | افزایش حجم/کاربر: {row['extras']:,}",
+                 "", "<b>عملکرد مالی</b>",
+                 f"خرید ناخالص: {cash(row['gross'])}", f"بازگشت اعتبار: {cash(row['refunds'])}",
+                 f"خالص خرید: <b>{cash(row['net'])}</b>",
+                 f"پورسانت منتسب: {cash(row['commission'])}"]
+        if period == "all":
+            lines.append(f"شمارنده تاریخی فروش: {row['lifetime']:,}")
+        if row["unclassified"]:
+            lines.append(f"خرید بدون تفکیک قدیمی: {row['unclassified']:,}")
+        lines.extend(["", f"دفتر مالی از: {date_label(report['ledger_since'])}",
+                      f"تفکیک جدید از: {date_label(report['detail_since'])}",
+                      "خرید ثبت‌شده در NVL؛ نه درآمد خرده‌فروشی."])
+        return "\n".join(lines), [[("🔙 فهرست زیرمجموعه‌ها", f"team_list_{period}_{page}")], home]
+    if view == "overview":
+        lines = [f"📊 <b>گزارش شبکه | {TEAM_LABELS[period]}</b>", "",
+                 f"نمایندگان مستقیم: <b>{len(members):,}</b>",
+                 f"خالص خرید: <b>{cash(total('net'))}</b>",
+                 f"پورسانت منتسب: {cash(total('commission'))}", "",
+                 f"فروش اولیه ثبت‌شده: <b>{total('created'):,}</b>",
+                 f"SSH: {total('ssh'):,} | V2Ray: {total('v2ray'):,}",
+                 f"تمدید: {total('renewed'):,} | افزایش حجم/کاربر: {total('extras'):,}",
+                 f"بازگشت اعتبار: {cash(total('refunds'))}"]
+        if period == "all":
+            lines.append(f"شمارنده تاریخی فروش: {total('lifetime'):,}")
+        if total("unclassified"):
+            lines.append(f"خرید بدون تفکیک قدیمی: {total('unclassified'):,}")
+        if report["unattributed_commission"]:
+            lines.append(f"پورسانت قدیمی بدون منشأ: {cash(report['unattributed_commission'])}")
+        lines.extend(["", f"دفتر مالی از: {date_label(report['ledger_since'])}",
+                      f"تفکیک جدید از: {date_label(report['detail_since'])}",
+                      "خرید ثبت‌شده در NVL؛ نه درآمد خرده‌فروشی."])
+        return "\n".join(lines), filters + [[("👥 جزئیات زیرمجموعه‌ها", f"team_list_{period}_1")], home]
+    # Compact list: detail buttons carry only ID, period and page, never amounts.
+    total_pages = max(1, (len(members) + 4) // 5)
+    page = max(1, min(page, total_pages))
+    lines = [f"👥 <b>زیرمجموعه‌های مستقیم | {TEAM_LABELS[period]}</b>",
+             f"{len(members):,} نفر · صفحه {page} از {total_pages}"]
+    keys = []
+    for row in members[(page-1)*5:page*5]:
+        lines.extend(["", f"<b>{escape(name(row))}</b>",
+                      f"فروش ثبت‌شده: {row['created']:,} | خالص خرید: {cash(row['net'])}"])
+        keys.append([(name(row), f"team_detail_{period}_{page}_{row['id']}")])
+    if not members:
+        lines.append("\nهنوز زیرمجموعه مستقیمی ثبت نشده است.")
+    nav = []
+    if page > 1:
+        nav.append(("◀️ قبلی", f"team_list_{period}_{page-1}"))
+    if page < total_pages:
+        nav.append(("بعدی ▶️", f"team_list_{period}_{page+1}"))
+    if nav:
+        keys.append(nav)
+    keys.extend([[("📊 گزارش شبکه", f"mysubs_{period}_1")], home])
+    return "\n".join(lines), keys
 
 
 def _bounds(day):
@@ -144,13 +311,15 @@ def summarize(conn, day, *, now=None):
         counts[kind] += 1
         if kind == "PURCHASE" and agent_id:
             buyers.add(agent_id)
-        if kind in ("BANK_TOPUP", "MANUAL_TOPUP") and agent_id:
+        if kind in ("BANK_TOPUP", "MANUAL_TOPUP", "PARTNER_TRANSFER") and agent_id:
             topuppers.add(agent_id)
         if kind == "BANK_TOPUP":
             if card_owner is None:
                 central_bank += value
             else:
                 partner_bank += value
+        elif kind == "PARTNER_TRANSFER":
+            partner_bank += value
     started = conn.execute(
         "SELECT value FROM nvl_business_metadata WHERE key='started_at_utc'"
     ).fetchone()
@@ -163,7 +332,7 @@ def summarize(conn, day, *, now=None):
         "totals": total, "buyers": len(buyers),
         "topuppers": len(topuppers), "central_bank": central_bank,
         "partner_bank": partner_bank,
-        "wallet_topups": total["BANK_TOPUP"] + total["MANUAL_TOPUP"],
+        "wallet_topups": total["BANK_TOPUP"] + total["MANUAL_TOPUP"] + total["PARTNER_TRANSFER"],
         "net_purchases": total["PURCHASE"] - total["PURCHASE_REFUND"],
     }
 
@@ -196,6 +365,7 @@ def render_report(summary, *, previous=None, label=None, preview=False):
         "💳 <b>افزایش اعتبار نمایندگان</b>",
         f"• واریزی بانکی تأییدشده: <b>{_money(totals['BANK_TOPUP'])}</b> تومان",
         f"• شارژ دستی مدیر (غیرنقدی/نامشخص): <b>{_money(totals['MANUAL_TOPUP'])}</b> تومان",
+        f"• انتقال اعتبار نمایندگان (بدون ایجاد اعتبار جدید): <b>{_money(totals.get('PARTNER_TRANSFER', 0))}</b> تومان",
         f"• مجموع شارژ کیف پول: <b>{_money(summary['wallet_topups'])}</b> تومان",
         "",
         "🏦 <b>تفکیک وجوه بانکی</b>",
@@ -256,6 +426,9 @@ def render_rich_report(summary, *, previous=None, label=None, preview=False):
         ("شارژ دستی مدیر", f"{_money(totals['MANUAL_TOPUP'])} تومان"),
         ("واریز به کارت نمایندگان", f"{_money(summary['partner_bank'])} تومان"),
     ]
+    # Older summary payloads have no transfer dimension. Preserve their table contract.
+    if "PARTNER_TRANSFER" in totals:
+        details.insert(-1, ("انتقال اعتبار نمایندگان", f"{_money(totals['PARTNER_TRANSFER'])} تومان"))
     blocks = [
         {"type": "heading", "size": 3, "text": "📊 NVL | گزارش مالی روزانه"},
         {"type": "paragraph", "text": f"📅 {day} · {period} · تهران"},
@@ -286,7 +459,7 @@ def render_rich_report(summary, *, previous=None, label=None, preview=False):
             {
                 "type": "paragraph",
                 "text": (
-                    "واریز به کارت نمایندگان، ورودی حساب مرکزی نیست. "
+                    "واریز به کارت نمایندگان، ورودی حساب مرکزی نیست. انتقال اعتبار نمایندگان اعتبار جدید ایجاد نمی‌کند. "
                     "شارژ دستی الزاماً دریافت وجه نقدی نیست. "
                     "خرید با کیف پول دوباره ورودی نقدی حساب نمی‌شود. "
                     "فروش مستقیم مدیر بدون ثبت دریافت وجه منظور نشده است."

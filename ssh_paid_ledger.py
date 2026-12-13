@@ -264,14 +264,14 @@ def preview_delete(conn, username, *, agent, created, expiry, users,
     )
 
 
-def _charge(conn, agent, money):
+def _charge(conn, agent, money, *, operation):
     balance_row = conn.execute(
         "SELECT balance FROM agents WHERE id=?", (agent,)
     ).fetchone()
     if balance_row is None or _amount(balance_row[0]) < money:
         raise SSHFinanceHold("INSUFFICIENT_WALLET_FOR_PAID_ACCOUNT")
     if money > 0:
-        nvl_daily_business.charge_purchase(conn, agent, float(money))
+        nvl_daily_business.charge_purchase(conn, agent, float(money), service_type="ssh", operation=operation)
 
 
 def create_paid_purchase(conn, *, username, agent, amount,
@@ -292,7 +292,7 @@ def create_paid_purchase(conn, *, username, agent, amount,
     cost = _amount(amount)
     if cost <= 0:
         raise SSHFinanceHold("ZERO_COST_PAID_ACCOUNT")
-    _charge(conn, agent, cost)
+    _charge(conn, agent, cost, operation="create")
     conn.execute(
         "INSERT INTO ssh_paid_accounts "
         "(username,agent_id,created_on,expected_expiry,expected_users,verified)"
@@ -386,7 +386,7 @@ def apply_paid_change(conn, *, username, agent, expected_created,
             new_expiry != expected_expiry or new_users <= expected_users
         ):
             raise SSHFinanceHold("INVALID_PAID_SEAT_INCREASE")
-        _charge(conn, agent, cost)
+        _charge(conn, agent, cost, operation="renew" if kind == "EXTEND" else "add_seat")
     elif kind == "TIME_REDUCE":
         if not verified:
             raise SSHFinanceHold("HISTORICAL_PAYMENT_UNVERIFIED")

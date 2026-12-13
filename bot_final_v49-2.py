@@ -1564,6 +1564,11 @@ def init_db():
         try: c.execute("ALTER TABLE receipts ADD COLUMN card_owner_agent_id INTEGER DEFAULT NULL")
         except sqlite3.OperationalError: pass
 
+        # Receipt reviewer identity is auditable for both approval and rejection.
+        for column, sql_type in (("reviewer_role", "TEXT"), ("reviewer_id", "INTEGER")):
+            if column not in {row[1] for row in c.execute("PRAGMA table_info(receipts)")}:
+                c.execute(f"ALTER TABLE receipts ADD COLUMN {column} {sql_type}")
+
         # 🆕 درخواست‌های برداشت نقدی نماینده از استخر «قابل‌برداشت» (پورسانت شبکه + کش‌بک).
         # نماینده مبلغ + شماره کارت + نام و نام‌خانوادگی می‌فرستد؛ مبلغ همان لحظه از
         # withdrawable_balance کسر می‌شود (رزرو می‌شود) تا دوبار خرج نشود؛ وضعیت تا وقتی ادمین
@@ -5299,57 +5304,64 @@ def _db_get_sub_agents(aid):
             "SELECT id, name, username, balance, referral_income, lifetime_accounts_sold "
             "FROM agents WHERE parent_id=? ORDER BY id", (aid,)).fetchall()
 
-def _db_set_agent_card(aid, card_number, card_name):
-    """ثبت/به‌روزرسانی شمارهٔ کارت اختصاصی یک نماینده (برای نمایش به زیرمجموعه‌اش هنگام شارژ کیف‌پول)."""
+def _db_set_agent_card(aid, card_number, card_name, *, require_permission=False):
+    """Update an agent card; self-service writes enforce permission atomically."""
     with db_conn() as conn:
-        conn.execute("UPDATE agents SET custom_card_number=?, custom_card_name=? WHERE id=?", (card_number, card_name, aid))
+        return bool(conn.execute(
+            "UPDATE agents SET custom_card_number=?, custom_card_name=? WHERE id=?"
+            + (" AND card_permission=1" if require_permission else ""),
+            (card_number, card_name, aid)).rowcount)
 
-def _db_clear_agent_card(aid):
+
+def _db_clear_agent_card(aid, *, require_permission=False):
     with db_conn() as conn:
-        conn.execute("UPDATE agents SET custom_card_number=NULL, custom_card_name=NULL WHERE id=?", (aid,))
+        return bool(conn.execute(
+            "UPDATE agents SET custom_card_number=NULL, custom_card_name=NULL WHERE id=?"
+            + (" AND card_permission=1" if require_permission else ""), (aid,)).rowcount)
+
 
 def _db_get_agent_card(aid):
-    """فقط کارت اختصاصیِ خودِ همین نماینده (بدون بالارفتن از زنجیرهٔ والدین) — برای نمایش در فرم تنظیمات."""
     with db_conn() as conn:
         return conn.execute("SELECT custom_card_number, custom_card_name FROM agents WHERE id=?", (aid,)).fetchone()
 
-def _db_get_agent_card_permission(aid):
-    """🆕 آیا این نماینده مجوز ثبت/ویرایش خودگردانِ کارت اختصاصیِ خودش را دارد؟ (۰/۱)"""
-    with db_conn() as conn:
-        row = conn.execute("SELECT card_permission FROM agents WHERE id=?", (aid,)).fetchone()
-        return bool(row[0]) if row and row[0] is not None else False
 
-def _db_toggle_agent_card_permission(aid):
-    """🆕 صدور/لغو مجوز کارت اختصاصیِ خودگردان برای یک نماینده — فقط از پنل ادمین (گزارش مالی
-    نمایندگان) صدا زده می‌شود. مقدار جدید را برمی‌گرداند تا پیام تأیید دقیق نمایش داده شود."""
+def _db_get_agent_card_permission(aid):
     with db_conn() as conn:
         row = conn.execute("SELECT card_permission FROM agents WHERE id=?", (aid,)).fetchone()
-        new_val = 0 if (row and row[0]) else 1
-        conn.execute("UPDATE agents SET card_permission=? WHERE id=?", (new_val, aid))
-        return bool(new_val)
+        return bool(row and row[0] == 1)
+
+
+def _db_set_agent_card_permission(aid, enabled):
+    """Explicit, idempotent permission change; retain stored card on revocation."""
+    with db_conn() as conn:
+        return bool(conn.execute("UPDATE agents SET card_permission=? WHERE id=?",
+                                 (int(bool(enabled)), aid)).rowcount)
+
+
+def _db_get_agent_card_status(aid):
+    with db_conn() as conn:
+        return conn.execute(
+            "SELECT custom_card_number, custom_card_name, card_permission FROM agents WHERE id=?",
+            (aid,)).fetchone()
+
+
+def _agent_card_valid(number, name):
+    # Preserve the accepted legacy format while rejecting incomplete placeholders.
+    return bool(isinstance(number, str) and re.fullmatch(r"[0-9]{12,19}", number)
+                and isinstance(name, str) and len(name.strip()) >= 3)
+
 
 def _db_get_effective_card_for_agent(aid):
-    """
-    🆕 کارتی که باید هنگام شارژ کیف‌پول به این نماینده نشان داده شود را برمی‌گرداند:
-    از خودِ نماینده شروع می‌کند، اگر کارت اختصاصی ثبت نکرده باشد یک سطح بالاتر (والد) را چک
-    می‌کند و همین‌طور بالا می‌رود؛ اگر تا ریشهٔ زنجیره هیچ‌کس کارت ثبت نکرده باشد، کارت سراسریِ
-    سیستم (تنظیمات ادمین) برگردانده می‌شود.
-    خروجی: (card_number, card_name_or_None, owner_agent_id_or_None)
-    owner_agent_id فقط وقتی None نیست که کارت واقعاً متعلق به یک نمایندهٔ بالادستی باشد (نه سیستم).
-    """
+    """Only an eligible direct sponsor can receive a new payment; never the payer."""
     with db_conn() as conn:
-        current = aid
-        seen = set()  # 🛡️ محافظت در برابر حلقهٔ احتمالی نامعتبر در زنجیرهٔ parent_id
-        while current and current not in seen:
-            seen.add(current)
-            row = conn.execute("SELECT custom_card_number, custom_card_name, parent_id FROM agents WHERE id=?", (current,)).fetchone()
-            if not row: break
-            card_num, card_name, parent_id = row
-            if card_num:
-                return (card_num, card_name, current)
-            current = parent_id if parent_id else None
-    sys_card = _db_get_setting('bank_card', 'تنظیم نشده')
-    return (sys_card, None, None)
+        row = conn.execute(
+            "SELECT p.custom_card_number, p.custom_card_name, p.id, p.card_permission "
+            "FROM agents a JOIN agents p ON p.id=a.parent_id "
+            "WHERE a.id=? AND p.id<>a.id AND COALESCE(p.parent_id,0)<>a.id", (aid,)).fetchone()
+        if row and row[3] == 1 and _agent_card_valid(row[0], row[1]):
+            return (row[0], row[1], row[2])
+    return (_db_get_setting('bank_card', 'تنظیم نشده'), None, None)
+
 
 def _db_admin_topup_agent(aid, amount):
     """شارژ دستی مستقیم کیف‌پول یک نماینده توسط ادمین (مستقل از جریان تایید رسید کارت‌به‌کارت).
@@ -5401,6 +5413,68 @@ def _apply_emergency_repayment(conn, aid, topup_amount):
     used = (row[0] or 0.0) if row else 0.0
     deduct = min(used, topup_amount) if used > 0 else 0.0
     conn.execute("UPDATE agents SET emergency_used = emergency_used - ?, emergency_request_count = 0 WHERE id=?", (deduct, aid))
+def _db_review_agent_receipt(receipt_id, aid, quoted_amount, *, approve, role, actor_aid, actor_uid):
+    """Review once, under a write lock. Partner receipts never create wallet credit."""
+    if role not in ('admin', 'agent') or not actor_uid:
+        return ("denied", None)
+    with db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT agent_id, amount, status, card_owner_agent_id FROM receipts WHERE id=?",
+            (receipt_id,)).fetchone()
+        if not row or row[0] != aid:
+            return ("invalid", None)
+        recipient, amount, status, owner = row
+        if role == 'agent':
+            eligible = conn.execute(
+                "SELECT 1 FROM agents WHERE id=? AND telegram_id=? AND card_permission=1",
+                (actor_aid, actor_uid)).fetchone()
+            parent = conn.execute("SELECT parent_id FROM agents WHERE id=?", (recipient,)).fetchone()
+            if (not owner or owner != actor_aid or owner == recipient or not eligible
+                    or not parent or parent[0] != owner):
+                return ("denied", None)
+        if status != 'pending':
+            return ("reviewed", None)
+        target = conn.execute("SELECT name,telegram_id FROM agents WHERE id=?", (recipient,)).fetchone()
+        if not target:
+            return ("invalid", None)
+        if approve:
+            if (not isinstance(amount, (int, float)) or not 0 < amount < float("inf")
+                    or quoted_amount != amount):
+                return ("invalid", None)
+            if owner is not None:
+                # Old self-card or orphaned receipts require manual reconciliation.
+                if owner == recipient or not conn.execute(
+                        "SELECT 1 FROM agents WHERE id=?", (owner,)).fetchone():
+                    return ("reconcile", None)
+                if conn.execute(
+                    "UPDATE agents SET balance=balance-? WHERE id=? AND balance>=? AND balance<?",
+                    (amount, owner, amount, float("inf"))).rowcount != 1:
+                    return ("insufficient", None)
+            if conn.execute("UPDATE agents SET balance=balance+? WHERE id=?",
+                            (amount, recipient)).rowcount != 1:
+                raise RuntimeError("RECEIPT_RECIPIENT_MISSING")
+            _apply_emergency_repayment(conn, recipient, amount)
+            nvl_agent_applications.mark_funded(conn, recipient)
+            if nvl_daily_business.record_event(
+                conn, kind="PARTNER_TRANSFER" if owner is not None else "BANK_TOPUP",
+                agent_id=recipient, amount=amount, card_owner_agent_id=owner,
+                source_key=f"receipt:{receipt_id}",
+            ) != 1:
+                raise sqlite3.IntegrityError("DUPLICATE_RECEIPT_EVENT")
+        if conn.execute(
+            "UPDATE receipts SET status=?, reviewer_role=?, reviewer_id=? WHERE id=? AND status='pending'",
+            ("approved" if approve else "rejected", role, actor_uid, receipt_id),
+        ).rowcount != 1:
+            raise RuntimeError("RECEIPT_REVIEW_CONFLICT")
+        owner_tid = None
+        if owner is not None:
+            owner_row = conn.execute("SELECT telegram_id FROM agents WHERE id=?", (owner,)).fetchone()
+            owner_tid = owner_row[0] if owner_row else None
+        return ("approved" if approve else "rejected",
+                (recipient, amount, owner, target[0], target[1], owner_tid))
+
+
 def _db_agent_register_emergency_use(aid, amount):
     """مصرف یک بار «شارژ اضطراری» را ثبت می‌کند: مبلغ به emergency_used اضافه (تا سقف
     EMERGENCY_CREDIT_LIMIT) و emergency_request_count یکی افزایش می‌یابد."""
@@ -5743,7 +5817,7 @@ def _db_distribute_commission(aid, retail_amount):
             if updated != 1:
                 raise ValueError("REFERRAL_PARENT_NOT_FOUND")
             nvl_daily_business.record_event(
-                conn, kind="REFERRAL_COMMISSION", agent_id=p1, amount=share2,
+                conn, kind="REFERRAL_COMMISSION", agent_id=p1, amount=share2, source_agent_id=aid,
             )
         if p2:
             ag3 = conn.execute("SELECT l3_pct FROM agents WHERE id=?", (p2,)).fetchone()
@@ -5757,7 +5831,7 @@ def _db_distribute_commission(aid, retail_amount):
                     if updated != 1:
                         raise ValueError("REFERRAL_GRANDPARENT_NOT_FOUND")
                     nvl_daily_business.record_event(
-                        conn, kind="REFERRAL_COMMISSION", agent_id=p2, amount=share3,
+                        conn, kind="REFERRAL_COMMISSION", agent_id=p2, amount=share3, source_agent_id=aid,
                     )
 
 # ==========================================
@@ -8808,7 +8882,7 @@ async def _show_nav_agent_wallet(target, context):
     pending_wds = await asyncio.to_thread(_db_get_agent_pending_withdrawals, ag_id)
     if pending_wds:
         kb.append([(f"🧾 برداشت‌های در انتظار ({len(pending_wds)})", "wd_mylist")])
-    kb.append([("👥 زیرمجموعه‌ها", "mysubs_1")])
+    kb.append([("🤝 شبکه نمایندگان", "mysubs_1")])
     kb.append([("🏠 منوی اصلی", "uact_back_to_menu")])
     await _nav_render(target, txt, kb)
 
@@ -8844,7 +8918,8 @@ async def _show_nav_agent_reports(target, context):
                 f"امروز: {today} · هفته: {week} · ماه: {month}")
     await _nav_render(target, "📊 <b>گزارش فروش</b>\n\n" + "\n\n".join((
         summary("مجموع", totals), summary("SSH", ssh), summary("V2Ray", v2ray))),
-        [[("⚡️ کاربران آنلاین", "info_online")],
+        [[("🤝 شبکه نمایندگان", "nav:agent_team")],
+         [("⚡️ کاربران آنلاین", "info_online")],
          [("🏠 منوی اصلی", "uact_back_to_menu")]])
 
 
@@ -8918,21 +8993,66 @@ async def _show_nav_agent_brand(target, context):
         [[("🔙 انصراف", "nav:settings")]] if prefix else [])
 
 
+async def _show_nav_agent_team(target, context, *, view="home", period="all", page=1, child_id=None):
+    aid = context.user_data.get("agent_id", 0)
+    if not is_auth(context) or context.user_data.get("role") != "agent" or not aid:
+        return
+    def read_team():
+        with db_conn() as conn:
+            conn.execute("BEGIN")
+            report = nvl_daily_business.summarize_direct_team(conn, aid, period)
+            allowed = conn.execute("SELECT card_permission FROM agents WHERE id=?", (aid,)).fetchone()
+            return report, bool(allowed and allowed[0] == 1)
+    report, allowed = await asyncio.to_thread(read_team)
+    text, rows = nvl_daily_business.render_direct_team(
+        report, view=view, page=page, child_id=child_id, card_allowed=allowed)
+    await _nav_render(target, text, rows)
+
+
 async def _show_nav_agent_card(target, context):
     aid = context.user_data.get('agent_id', 0)
-    if (context.user_data.get('role') != 'agent' or not aid
-            or not await asyncio.to_thread(_db_get_agent_card_permission, aid)):
-        await _nav_render(target, "❌ شما مجوز استفاده از این بخش را ندارید.",
+    if not is_auth(context) or context.user_data.get('role') != 'agent' or not aid:
+        return
+    card = await asyncio.to_thread(_db_get_agent_card_status, aid)
+    if not card or card[2] != 1:
+        await _nav_render(target, "❌ مجوز کارت اختصاصی فعال نیست.",
                           [[("🔙 بازگشت", "nav:settings")]])
         return
-    card_row = await asyncio.to_thread(_db_get_agent_card, aid)
-    if card_row and card_row[0]:
-        status = f"💳 کارت فعلی شما:\n<code>{esc(card_row[0])}</code>\n👤 {esc(card_row[1] or '')}"
-        rows = [[("✏️ ویرایش کارت", "agself_card_set")], [("🗑 حذف کارت", "agself_card_clear")]]
-    else:
-        status = "💳 هنوز کارت اختصاصی ثبت نکرده‌اید."
-        rows = [[("✏️ ثبت کارت", "agself_card_set")]]
-    await _nav_render(target, status, rows + [[("🔙 بازگشت", "nav:settings")]])
+    number, name, _ = card
+    valid = _agent_card_valid(number, name)
+    status = ("فعال" if valid else "در انتظار ثبت کارت")
+    txt = f"💳 <b>کارت اختصاصی</b>\n\nوضعیت: <b>{status}</b>\nمجوز: فعال"
+    if number:
+        txt += f"\n\nشماره کارت: <code>{esc(number)}</code>\nصاحب کارت: {esc(name or '—')}"
+    txt += "\n\nاین کارت فقط برای پرداخت زیرمجموعه‌های مستقیم شما نمایش داده می‌شود."
+    rows = [[("✏️ ویرایش کارت" if number else "➕ ثبت کارت", "agself_card_set")]]
+    if number:
+        rows.append([("🗑 حذف کارت", "agself_card_clear")])
+    await _nav_render(target, txt, rows + [[("🤝 شبکه نمایندگان", "nav:agent_team"), ("🔙 تنظیمات", "nav:settings")]])
+
+
+async def _show_admin_agent_card(target, aid):
+    info = await asyncio.to_thread(_db_get_agent_info, aid)
+    card = await asyncio.to_thread(_db_get_agent_card_status, aid)
+    if not info or not card:
+        await _nav_render(target, "نماینده یافت نشد.", [[("🔙 بازگشت", "fin_agents_1")]])
+        return
+    number, name, permission = card
+    active = permission == 1 and _agent_card_valid(number, name)
+    status = "فعال" if active else ("در انتظار ثبت کارت" if permission == 1 else "غیرفعال")
+    txt = (f"💳 <b>کارت اختصاصی نماینده</b>\n\n"
+           f"نماینده: <b>{esc(info[0])}</b>\nوضعیت پرداخت: <b>{status}</b>\n"
+           f"مجوز: {'فعال' if permission == 1 else 'غیرفعال'}")
+    if number:
+        txt += f"\n\nشماره کارت: <code>{esc(number)}</code>\nصاحب کارت: {esc(name or '—')}"
+    txt += ("\n\nزیرمجموعه‌های مستقیم از این کارت استفاده می‌کنند." if active
+            else "\n\nتا فعال شدن مجوز و ثبت کارت معتبر، کارت مدیریت نمایش داده می‌شود.")
+    rows = [[("🔒 لغو مجوز" if permission == 1 else "🔓 فعال‌سازی مجوز",
+              f"fin_agent_card_perm_{aid}_{0 if permission == 1 else 1}")],
+            [("✏️ ویرایش کارت" if number else "➕ ثبت کارت", f"fin_agent_card_set_{aid}")]]
+    if number:
+        rows.append([("🗑 حذف کارت", f"fin_agent_card_clear_{aid}")])
+    await _nav_render(target, txt, rows + [[("🔙 بازگشت", "fin_agents_1")]])
 
 
 async def _nav_send_backup(message):
@@ -8950,7 +9070,7 @@ async def _nav_send_backup(message):
 def _nav_callback_allowed(action, role):
     if action in ('nav:settings', 'nav:finance', 'nav:logout', 'nav:sale_favorites'):
         return role in ('admin', 'agent')
-    if action in ('nav:agent_brand', 'nav:agent_card', 'nav:agent_reports'):
+    if action in ('nav:agent_brand', 'nav:agent_card', 'nav:agent_reports', 'nav:agent_team'):
         return role == 'agent'
     if action == 'nav:backup':
         return role == 'admin'
@@ -15558,7 +15678,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await asyncio.to_thread(_db_set_agent_card, target_aid, card, full_name)
         await update.message.reply_text(
             f"✅ کارت نمایندهٔ «{esc(ainf[0] if ainf else target_aid)}» ثبت شد.\n\n💳 <code>{esc(card)}</code>\n👤 {esc(full_name)}\n\n"
-            f"از این پس زیرمجموعه‌های این نماینده هنگام شارژ کیف‌پول، همین کارت را می‌بینند.",
+            f"کارت در صورت فعال بودن مجوز، برای زیرمجموعه‌های مستقیم نمایش داده می‌شود.",
             parse_mode="HTML")
         await show_main_menu(update, context)
         return
@@ -15586,10 +15706,11 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         safe_clear_context(context)
         if not card:
             await update.message.reply_text("❌ خطا: اطلاعات ناقص شد؛ لطفاً از اول تلاش کنید."); return
-        await asyncio.to_thread(_db_set_agent_card, ag_id, card, full_name)
+        if not await asyncio.to_thread(_db_set_agent_card, ag_id, card, full_name, require_permission=True):
+            await update.message.reply_text("❌ مجوز کارت فعال نیست."); return
         await update.message.reply_text(
             f"✅ کارت اختصاصی شما ثبت شد.\n\n💳 <code>{esc(card)}</code>\n👤 {esc(full_name)}\n\n"
-            f"از این پس زیرمجموعه‌های شما هنگام شارژ کیف‌پول، همین کارت را می‌بینند.", parse_mode="HTML")
+            f"این کارت برای پرداخت زیرمجموعه‌های مستقیم شما نمایش داده می‌شود.", parse_mode="HTML")
         await show_main_menu(update, context)
         return
 
@@ -15678,7 +15799,7 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     cap_owner = (f"🧾 <b>واریزی زیرمجموعهٔ شما به کارت اختصاصی‌تان</b>\n\n"
                                  f"👤 زیرمجموعه: {esc(sub_name)} (کد: {agent_id})\n"
                                  f"💰 مبلغ: {int(amount):,} تومان\n📅 تاریخ: {date_str}\n\n"
-                                 f"لطفاً پس از بررسی واریز به کارتتان، تایید یا رد کنید:")
+                                 f"پس از بررسی واریز، تأیید کنید. مبلغ رسید از کیف پول شما به زیرمجموعه منتقل می‌شود.")
                     await context.bot.send_photo(chat_id=owner_chat_id, photo=photo_id, caption=cap_owner,
                                                   reply_markup=InlineKeyboardMarkup(kb_owner), parse_mode="HTML")
             except Exception as e:
@@ -17898,6 +18019,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _show_nav_agent_card(query, context)
         elif d == 'nav:agent_reports':
             await _show_nav_agent_reports(query, context)
+        elif d == 'nav:agent_team':
+            await _show_nav_agent_team(query, context)
         elif d == 'nav:sale_favorites':
             await _show_nav_sale_favorites(query, context)
         elif d == 'nav:backup':
@@ -22847,75 +22970,77 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # از جمله رسید خودش را «تایید» و کیف پول را شارژ کند. الان این عملیات یا برای ادمین مجاز
     # است، یا برای همان نماینده‌ای که کارت اختصاصی‌اش برای این واریزی استفاده شده (card_owner_agent_id) —
     # که همیشه از خودِ دیتابیس (نه از callback_data قابل‌جعل) خوانده می‌شود.
-    if d.startswith("c2c_acc_") or d.startswith("c2c_rej_"):
-        _receipt_id_check = int(d.split("_")[2])
-        with db_conn() as _conn:
-            _row = _conn.execute("SELECT card_owner_agent_id FROM receipts WHERE id=?", (_receipt_id_check,)).fetchone()
-        _owner_aid_check = _row[0] if _row else None
-        _is_owner = (role == 'agent' and _owner_aid_check is not None and context.user_data.get('agent_id') == _owner_aid_check)
-        if role != 'admin' and not _is_owner:
-            await query.message.reply_text("⛔️ شما اجازهٔ تایید/رد این رسید را ندارید."); return
-
-    if d.startswith("c2c_acc_"):
-        parts = d.split("_"); receipt_id, aid, amt = int(parts[2]), int(parts[3]), float(parts[4])
-        with db_conn() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            receipt = conn.execute(
-                "SELECT agent_id, amount, status, card_owner_agent_id FROM receipts WHERE id=?",
-                (receipt_id,),
-            ).fetchone()
-            if (receipt and receipt[2] == 'pending'
-                    and receipt[0] == aid and abs(float(receipt[1]) - amt) < 0.01):
-                amt = float(receipt[1])
-                conn.execute("UPDATE agents SET balance = balance + ? WHERE id=?", (amt, aid))
-                _apply_emergency_repayment(conn, aid, amt)
-                nvl_agent_applications.mark_funded(conn, aid)
-                conn.execute("UPDATE receipts SET status='approved' WHERE id=?", (receipt_id,))
-                nvl_daily_business.record_event(
-                    conn, kind="BANK_TOPUP", agent_id=aid, amount=amt,
-                    card_owner_agent_id=receipt[3],
-                    source_key=f"receipt:{receipt_id}",
-                )
-                
-                # ثبت در دیتابیس حسابداری
-                ag_name_row = conn.execute("SELECT name FROM agents WHERE id=?", (aid,)).fetchone()
-                ag_name = ag_name_row[0] if ag_name_row else str(aid)
-                try:
-                    with sqlite3.connect(ACCOUNTING_DB_PATH) as acc_conn:
-                        acc_conn.execute("INSERT INTO finance_logs (date, agent_name, action_type, service, amount, details) VALUES (?, ?, ?, ?, ?, ?)",
-                                         (datetime.now(IRAN_TZ).strftime("%Y-%m-%d %H:%M:%S"), ag_name, "واریز بانکی (تایید شده)", "-", amt, f"شناسه رسید: {receipt_id}"))
-                        acc_conn.commit()
-                except: pass
-
-                conn.commit()
-                await _notify_signup_credit(context.bot, aid)
-                log.info(f"رسید {receipt_id} تایید و حساب نماینده {aid} مبلغ {amt} شارژ شد.")
-                await query.edit_message_caption(caption=query.message.caption + f"\n\n✅ <b>تایید شد و حساب نماینده شارژ گردید.</b>", parse_mode="HTML")
-                # اطلاع به نماینده
-                ag_tid = conn.execute("SELECT telegram_id FROM agents WHERE id=?", (aid,)).fetchone()
-                if ag_tid and ag_tid[0]:
-                    try: await context.bot.send_message(chat_id=ag_tid[0], text=f"🎉 <b>تاییدیه واریز</b>\nرسید شما تایید شد و مبلغ {int(amt):,} تومان به کیف پول شما اضافه گردید.", parse_mode="HTML")
-                    except: pass
-                
-                await _notify_super_admin(context.application, f"💰 <b>تایید رسید بانکی</b>\nحساب نماینده (کد {aid}) مبلغ {int(amt):,} تومان توسط ادمین شارژ شد.", tg_user=update.effective_user)
-            else: await query.message.reply_text("❌ این رسید قبلاً بررسی شده است.")
-        return
-        
-    elif d.startswith("c2c_rej_"):
-        parts = d.split("_"); receipt_id, aid = int(parts[2]), int(parts[3])
-        with db_conn() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            status = conn.execute("SELECT status FROM receipts WHERE id=? AND agent_id=?", (receipt_id, aid)).fetchone()
-            if status and status[0] == 'pending':
-                conn.execute("UPDATE receipts SET status='rejected' WHERE id=?", (receipt_id,))
-                conn.commit()
-                await query.edit_message_caption(caption=query.message.caption + "\n\n❌ <b>رسید رد شد.</b>", parse_mode="HTML")
-                ag_tid = conn.execute("SELECT telegram_id FROM agents WHERE id=?", (aid,)).fetchone()
-                if ag_tid and ag_tid[0]:
-                    try: await context.bot.send_message(chat_id=ag_tid[0], text="❌ <b>رد رسید</b>\nرسید پرداختی شما توسط مدیریت تایید نشد. لطفا با پشتیبانی تماس بگیرید.", parse_mode="HTML")
-                    except: pass
-                await _notify_signup_credit(context.bot, aid)
-            else: await query.message.reply_text("❌ این رسید قبلاً بررسی شده است.")
+    if d.startswith(("c2c_acc_", "c2c_rej_")):
+        approve = d.startswith("c2c_acc_")
+        try:
+            parts = d.split("_")
+            if len(parts) != (5 if approve else 4):
+                raise ValueError("invalid receipt callback")
+            receipt_id, aid = int(parts[2]), int(parts[3])
+            quoted = float(parts[4]) if approve else None
+        except (ValueError, IndexError):
+            await query.message.reply_text("❌ اطلاعات رسید نامعتبر است.")
+            return
+        try:
+            result, details = await asyncio.to_thread(
+                _db_review_agent_receipt, receipt_id, aid, quoted, approve=approve,
+                role=role, actor_aid=ag_id, actor_uid=update.effective_user.id,
+            )
+        except Exception:
+            log.exception("Receipt review failed: %s", receipt_id)
+            await query.message.reply_text("⚠️ بررسی رسید ناموفق بود؛ هیچ تغییری ثبت نشد.")
+            return
+        if not details:
+            messages = {
+                "denied": "⛔️ دسترسی بررسی این رسید را ندارید.",
+                "invalid": "❌ اطلاعات رسید نامعتبر است.",
+                "reviewed": "ℹ️ این رسید قبلاً بررسی شده است.",
+                "insufficient": "⏳ موجودی کیف پول صاحب کارت کافی نیست. رسید در انتظار بررسی باقی ماند؛ با مدیریت هماهنگ کنید.",
+                "reconcile": "⚠️ این رسید نیازمند تطبیق مالی توسط مدیریت است؛ هیچ اعتباری منتقل نشد.",
+            }
+            await query.message.reply_text(messages[result])
+            return
+        recipient, amt, owner, agent_name, ag_tid, owner_tid = details
+        # Financial commit completed before any external notification or legacy log.
+        if result == "approved":
+            action = "انتقال اعتبار نماینده" if owner is not None else "واریز بانکی (تایید شده)"
+            try:
+                with sqlite3.connect(ACCOUNTING_DB_PATH) as acc_conn:
+                    acc_conn.execute(
+                        "INSERT INTO finance_logs (date, agent_name, action_type, service, amount, details) VALUES (?, ?, ?, ?, ?, ?)",
+                        (datetime.now(IRAN_TZ).strftime("%Y-%m-%d %H:%M:%S"), agent_name, action,
+                         "-", amt, f"شناسه رسید: {receipt_id} | صاحب کارت: {owner or 'مرکزی'}"))
+            except Exception:
+                log.exception("Legacy accounting mirror failed for committed receipt %s", receipt_id)
+            caption = ("✅ <b>تأیید شد؛ اعتبار از کیف پول صاحب کارت منتقل شد.</b>"
+                       if owner is not None else "✅ <b>تأیید شد؛ کیف پول شارژ شد.</b>")
+            notice = f"✅ رسید شما تأیید شد. مبلغ {int(amt):,} تومان به کیف پول شما اضافه شد."
+        else:
+            caption = "❌ <b>رسید رد شد.</b>"
+            notice = "❌ رسید پرداختی شما رد شد. لطفاً با پشتیبانی تماس بگیرید."
+        log.info("Receipt %s %s by %s/%s; recipient=%s owner=%s",
+                 receipt_id, result, role, update.effective_user.id, recipient, owner)
+        with contextlib.suppress(Exception):
+            await query.edit_message_caption(
+                caption=(query.message.caption or "") + "\n\n" + caption,
+                parse_mode="HTML", reply_markup=None)
+        if ag_tid:
+            with contextlib.suppress(Exception):
+                await context.bot.send_message(chat_id=ag_tid, text=notice)
+        if owner_tid and owner != recipient and result == "approved":
+            with contextlib.suppress(Exception):
+                await context.bot.send_message(chat_id=owner_tid,
+                    text=f"💳 انتقال اعتبار زیرمجموعه\nمبلغ: {int(amt):,} تومان\nشناسه رسید: {receipt_id}\nاین مبلغ از کیف پول شما کسر شد.")
+        with contextlib.suppress(Exception):
+            await _notify_signup_credit(context.bot, recipient)
+        with contextlib.suppress(Exception):
+            await _notify_super_admin(
+                context.application,
+                f"🧾 <b>نتیجه بررسی رسید</b>\nشناسه: {receipt_id}\n"
+                f"وضعیت: {'تأیید' if result == 'approved' else 'رد'}\n"
+                f"نماینده: {recipient} | صاحب کارت: {owner or 'مرکزی'}\n"
+                f"مبلغ: {int(amt or 0):,} تومان\nبررسی‌کننده: {'مدیر' if role == 'admin' else 'نماینده'}",
+                tg_user=update.effective_user)
         return
 
     # جستجو و منو
@@ -23157,7 +23282,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             
             if role == 'agent':
                 if mode == 'extend':
-                    with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost)
+                    with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost, service_type="v2ray", operation="renew")
                     await asyncio.to_thread(_db_distribute_commission, ag_id, retail_dec)
                     await _apply_agent_cashback_if_eligible(ag_id, retail_dec)
                     emergency_shortfall = max(0.0, cost - ainf[2])
@@ -23304,7 +23429,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 
             if role == 'agent':
                 try:
-                    with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost)
+                    with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost, service_type="v2ray_vol", operation="add_volume")
                     await asyncio.to_thread(_db_distribute_commission, ag_id, retail_dec)
                     await _apply_agent_cashback_if_eligible(ag_id, retail_dec)
                     emergency_shortfall = max(0.0, cost - ainf[2])
@@ -24390,39 +24515,17 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # در دسترس ادمینه. با صدور مجوز، دکمهٔ «کارت اختصاصی من» توی پنل خودِ این نماینده ظاهر
         # می‌شود (و فقط برای همین نماینده؛ بقیهٔ نمایندگان همچنان چیزی نمی‌بینند).
         has_perm = await asyncio.to_thread(_db_get_agent_card_permission, a_id)
-        perm_btn_txt = "🔒 لغو مجوز کارت اختصاصی" if has_perm else "🔓 صدور مجوز کارت اختصاصی"
+        perm_btn_txt = "💳 مدیریت کارت اختصاصی"
         kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton(perm_btn_txt, callback_data=f"agm_cardperm_{a_id}")],
+            [InlineKeyboardButton(perm_btn_txt, callback_data=f"fin_agent_{a_id}")],
             [InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="agm_finlist")]])
         await query.edit_message_text(txt, reply_markup=kb, parse_mode="HTML")
     # 🆕 صدور/لغو مجوز کارت اختصاصی خودگردان یک نماینده (toggle) — پیام را با وضعیت جدید بازسازی می‌کند.
     elif d.startswith("agm_cardperm_") and role == 'admin':
+        # Old keyboards now open the explicit permission screen instead of toggling.
         a_id = int(d.split("_", 2)[2])
-        info = await asyncio.to_thread(_db_get_agent_info, a_id)
-        if not info:
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="agm_finlist")]])
-            await query.edit_message_text("❌ این نماینده دیگر وجود ندارد.", reply_markup=kb); return
-        new_state = await asyncio.to_thread(_db_toggle_agent_card_permission, a_id)
-        await query.message.reply_text("✅ مجوز صادر شد." if new_state else "🔒 مجوز لغو شد.")
-        # 🔁 همون صفحهٔ گزارش مالی همین نماینده را با وضعیت تازهٔ دکمه دوباره نمایش می‌دهیم
-        rows = await asyncio.to_thread(_db_get_agent_receipts, a_id)
-        if not rows:
-            txt = f"📊 <b>گزارش مالی «{esc(info[0])}»</b>\n\nهنوز هیچ واریزی تاییدشده‌ای از این نماینده ثبت نشده."
-        else:
-            shown = rows[:50]
-            lines = []
-            for amt, dt, sub_aid, sub_name in shown:
-                tag = f" (زیرمجموعه: {esc(sub_name)})" if sub_aid != a_id else ""
-                lines.append(f"💰 {int(amt):,} تومان — {format_db_datetime_to_jalali(dt)}{tag}")
-            more_note = f"\n\n… و {len(rows) - 50} واریزی قدیمی‌تر (نمایش داده نشد)" if len(rows) > 50 else ""
-            total = sum(r[0] for r in rows)
-            txt = (f"📊 <b>گزارش مالی «{esc(info[0])}»</b>\n\n" + "\n".join(lines) + more_note +
-                   f"\n\n💵 جمع کل: {int(total):,} تومان ({len(rows)} واریزی)")
-        perm_btn_txt = "🔒 لغو مجوز کارت اختصاصی" if new_state else "🔓 صدور مجوز کارت اختصاصی"
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton(perm_btn_txt, callback_data=f"agm_cardperm_{a_id}")],
-            [InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="agm_finlist")]])
-        await query.edit_message_text(txt, reply_markup=kb, parse_mode="HTML")
+        safe_clear_context(context)
+        await _show_admin_agent_card(query, a_id)
     elif d.startswith("agm_det_") and role == 'admin':
         a_id = int(d.split("_")[2])
         safe_clear_context(context)
@@ -24634,9 +24737,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ag_id = context.user_data.get('agent_id', 0)
         if not ag_id or not await asyncio.to_thread(_db_get_agent_card_permission, ag_id):
             await query.message.reply_text("❌ شما مجوز این بخش را ندارید."); return
-        await asyncio.to_thread(_db_clear_agent_card, ag_id)
+        if not await asyncio.to_thread(_db_clear_agent_card, ag_id, require_permission=True):
+            await query.message.reply_text("❌ مجوز کارت فعال نیست."); return
         await query.edit_message_text(
-            "✅ کارت اختصاصی شما حذف شد.\n\nاز این پس زیرمجموعه‌های شما دوباره کارت سیستم (یا کارت یکی از نمایندگان بالادستی‌تان، در صورت وجود) را می‌بینند.",
+            "✅ کارت اختصاصی شما حذف شد.\n\nاز این پس زیرمجموعه‌های شما دوباره کارت مدیریت را می‌بینند.",
             reply_markup=_nav_markup([[("🔙 بازگشت", "nav:agent_card")]]))
     elif d == "info_online_dashboard" and role == 'admin':
         snapshot = context.user_data.get("info_online_snapshot")
@@ -24954,32 +25058,30 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("\n".join(lines), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="info_general")]]), parse_mode="HTML")
 
     # 🆕 لیست زیرمجموعه‌های مستقیم یک نماینده (فرزندانی که parent_id آن‌ها این نماینده است)
-    elif d.startswith("mysubs_") and role == 'agent':
-        page = int(d.split("_")[1]) if d.split("_")[1].isdigit() else 1
-        subs = await asyncio.to_thread(_db_get_sub_agents, ag_id)
-        kb_back = [
-            [InlineKeyboardButton("➕ دعوت نماینده", callback_data="join:invite")],
-            [InlineKeyboardButton("🔙 بازگشت", callback_data="info_general")],
-        ]
-        if not subs:
-            await query.edit_message_text(
-                "👥 <b>زیرمجموعه‌های من</b>\n\nهنوز هیچ نماینده‌ای با کد رفرال شما ثبت‌نام نکرده است.",
-                parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb_back)); return
-        PER_PAGE = 10
-        total_pages = (len(subs) + PER_PAGE - 1) // PER_PAGE
-        page = max(1, min(page, total_pages))
-        chunk = subs[(page - 1) * PER_PAGE: page * PER_PAGE]
-        lines = [f"👥 <b>زیرمجموعه‌های من</b> ({len(subs)} نفر)\n"]
-        for sub_id, name, username, balance, ref_income, lifetime_sold in chunk:
-            lines.append(
-                f"• <b>{esc(name)}</b> (@{esc(username) if username else '—'})\n"
-                f"   💰 موجودی: {int(balance or 0):,} تومان | 📦 کل فروش: {lifetime_sold or 0} | "
-                f"💹 پورسانتی که از او گرفته‌اید: {int(ref_income or 0):,} تومان")
-        nav = []
-        if page > 1: nav.append(InlineKeyboardButton("◀️ قبلی", callback_data=f"mysubs_{page-1}"))
-        if page < total_pages: nav.append(InlineKeyboardButton("بعدی ▶️", callback_data=f"mysubs_{page+1}"))
-        kb = ([nav] if nav else []) + kb_back
-        await query.edit_message_text("\n\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+    elif d.startswith(("mysubs_", "team_list_", "team_detail_")):
+        if role != 'agent' or not ag_id:
+            await query.message.reply_text("⛔️ دسترسی غیرمجاز.")
+            return
+        parts = d.split("_")
+        view, period, page, child_id = "overview", "all", 1, None
+        try:
+            if parts[0] == "mysubs" and len(parts) == 2:
+                page = int(parts[1])
+                view = "home" if page == 1 else "list"
+            elif parts[0] == "mysubs" and len(parts) == 3:
+                period, page = parts[1], int(parts[2])
+            elif parts[:2] == ["team", "list"] and len(parts) == 4:
+                view, period, page = "list", parts[2], int(parts[3])
+            elif parts[:2] == ["team", "detail"] and len(parts) == 5:
+                view, period, page, child_id = "detail", parts[2], int(parts[3]), int(parts[4])
+            else:
+                return
+        except ValueError:
+            return
+        if period not in ("today", "7d", "30d", "all") or page < 1:
+            return
+        safe_clear_context(context)
+        await _show_nav_agent_team(query, context, view=view, period=period, page=page, child_id=child_id)
 
     # 🆕 «تنظیمات مالی» ادمین: دو زیرگزینه — کارت مدیر (سیستم) / کارت هرکدام از نمایندگان
     elif d == "fin_menu" and role == 'admin':
@@ -25005,8 +25107,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kb = []
         for r in chunk:
             aid_r, name_r = r[0], r[1]
-            card_row = await asyncio.to_thread(_db_get_agent_card, aid_r)
-            has_card = "💳" if (card_row and card_row[0]) else "▫️"
+            card_row = await asyncio.to_thread(_db_get_agent_card_status, aid_r)
+            has_card = ("🟢" if card_row and card_row[2] == 1 and _agent_card_valid(*card_row[:2])
+                        else "🟡" if card_row and card_row[2] == 1 else "⚪")
             kb.append([InlineKeyboardButton(f"{has_card} {name_r}", callback_data=f"fin_agent_{aid_r}")])
         nav = []
         if page > 1: nav.append(InlineKeyboardButton("◀️ قبلی", callback_data=f"fin_agents_{page-1}"))
@@ -25014,28 +25117,22 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if nav: kb.append(nav)
         kb.extend(kb_back)
         await query.edit_message_text(
-            f"💳 <b>شماره کارت نمایندگان</b> ({len(rows)} نفر)\n\nیک نماینده را انتخاب کنید (💳 یعنی از قبل کارت ثبت شده):",
+            f"💳 <b>شماره کارت نمایندگان</b> ({len(rows)} نفر)\n\n🟢 فعال | 🟡 بدون کارت معتبر | ⚪ بدون مجوز\n\nنماینده را انتخاب کنید:",
             parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
     elif d.startswith("fin_agent_") and not d.startswith("fin_agent_card") and role == 'admin':
         target_aid = int(d.split("_")[2])
-        ainf = await asyncio.to_thread(_db_get_agent_info, target_aid)
-        if not ainf:
-            await query.message.reply_text("❌ این نماینده دیگر وجود ندارد."); return
-        card_row = await asyncio.to_thread(_db_get_agent_card, target_aid)
-        card_num, card_name = (card_row if card_row else (None, None))
-        kb = [[InlineKeyboardButton("✏️ ثبت/ویرایش کارت", callback_data=f"fin_agent_card_set_{target_aid}")]]
-        if card_num:
-            kb.append([InlineKeyboardButton("🗑 حذف کارت این نماینده", callback_data=f"fin_agent_card_clear_{target_aid}")])
-        kb.append([InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="fin_agents_1")])
-        if card_num:
-            txt = (f"💳 <b>کارت نماینده «{esc(ainf[0])}»</b>\n\n"
-                   f"شمارهٔ کارت: <code>{esc(card_num)}</code>\n👤 به‌نام: {esc(card_name or '—')}\n\n"
-                   f"از این پس، زیرمجموعه‌های این نماینده هنگام شارژ کیف‌پول همین کارت را می‌بینند، نه کارت مدیر.")
-        else:
-            txt = (f"💳 <b>کارت نماینده «{esc(ainf[0])}»</b>\n\n"
-                   f"هنوز برای این نماینده کارتی ثبت نشده — زیرمجموعه‌های او فعلاً کارت مدیر را می‌بینند.")
-        await query.edit_message_text(txt, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        safe_clear_context(context)
+        await _show_admin_agent_card(query, target_aid)
+
+    elif d.startswith("fin_agent_card_perm_") and role == 'admin':
+        parts = d.split("_")
+        if len(parts) != 6 or not parts[4].isdigit() or parts[5] not in ("0", "1"):
+            return
+        target_aid = int(parts[4])
+        safe_clear_context(context)
+        await asyncio.to_thread(_db_set_agent_card_permission, target_aid, parts[5] == "1")
+        await _show_admin_agent_card(query, target_aid)
 
     elif d.startswith("fin_agent_card_set_") and role == 'admin':
         target_aid = int(d.rsplit("_", 1)[1])
@@ -25044,9 +25141,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("💳 لطفاً شمارهٔ کارت این نماینده را بفرستید (فقط عدد، ۱۲ تا ۱۹ رقم):")
     elif d.startswith("fin_agent_card_clear_") and role == 'admin':
         target_aid = int(d.rsplit("_", 1)[1])
+        safe_clear_context(context)
         await asyncio.to_thread(_db_clear_agent_card, target_aid)
-        await query.edit_message_text("✅ کارت این نماینده حذف شد؛ زیرمجموعه‌هایش دوباره کارت مدیر را می‌بینند.",
-                                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="fin_agents_1")]]))
+        await _show_admin_agent_card(query, target_aid)
 
     elif d == "wdconf_no" and role == 'agent':
         a_id_local = context.user_data.get('agent_id', ag_id); amount = context.user_data.get('pending_wd_amount', 0)
@@ -25346,7 +25443,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if role == 'agent':
                     with contextlib.suppress(Exception): await asyncio.to_thread(_db_increment_lifetime_sold, ag_id)
                     try:
-                        with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost)
+                        with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost, service_type="v2ray_vol", operation="create")
                         await asyncio.to_thread(_db_distribute_commission, ag_id, retail_dec)
                         await _apply_agent_cashback_if_eligible(ag_id, retail_dec)
                         emergency_shortfall = max(0.0, cost - ainf[2])
@@ -25540,7 +25637,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if role == 'agent':
                     with contextlib.suppress(Exception): await asyncio.to_thread(_db_increment_lifetime_sold, ag_id)
                     try:
-                        with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost)
+                        with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost, service_type="v2ray", operation="create")
                         await asyncio.to_thread(_db_distribute_commission, ag_id, retail_dec)
                         await _apply_agent_cashback_if_eligible(ag_id, retail_dec)
                         emergency_shortfall = max(0.0, cost - ainf[2])

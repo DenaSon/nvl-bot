@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import logging
+import math
 import re
 import secrets
 import sqlite3
@@ -13,7 +14,8 @@ from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton
                       ReplyKeyboardMarkup, ReplyKeyboardRemove)
 from telegram.error import TelegramError
 
-from nvl_agent_applications import CHANNELS, COOLDOWN, PAGE_SIZE, REASONS, Unavailable
+from nvl_agent_applications import (CHANNELS, COOLDOWN, CREDIT_FLAGS, PAGE_SIZE,
+                                    REASONS, Unavailable, needs_credit)
 
 log = logging.getLogger(__name__)
 CANCEL = "انصراف از ثبت‌نام"
@@ -50,6 +52,23 @@ async def welcome(message):
                              reply_markup=markup([LOGIN], [APPLY, TRACK]))
 
 
+def credit_note(amount):
+    if not amount:
+        return "شارژ اولیه الزامی نیست."
+    return (f"حداقل شارژ پس از تأیید — {amount:,} تومان\n"
+            "تمام مبلغ در کیف پول شما قابل استفاده است.")
+
+
+def credit_settings(amount, flags):
+    rows = [[("✏️ تغییر حداقل مبلغ", "join:amount")]]
+    for key, active in flags.items():
+        rows.append([(("🟢 " if active else "⚪️ ") + CREDIT_FLAGS[key],
+                      f"join:credit:{key}:{int(not active)}")])
+    return (f"💳 شارژ اولیه نمایندگی\nحداقل مبلغ — {amount:,} تومان\n"
+            "تغییرات فقط برای درخواست‌های جدید اعمال می‌شوند.",
+            markup(*rows, [("بازگشت", "join:settings")]))
+
+
 def review_card(row):
     rid = row["id"]
     text = (f"🤝 درخواست نمایندگی #{rid}\n\n"
@@ -57,21 +76,41 @@ def review_card(row):
             f"شماره — <code>{row['phone']}</code>\n"
             f"شناسه تلگرام — <code>{row['telegram_id']}</code>\n"
             f"معرف — {escape(row['parent_name'])}\n\n{LABELS[row['status']]}")
+    text += f"\nحداقل شارژ — {row['minimum']:,} تومان"
+    extra = []
     actions = []
     if row["status"] == "pending":
-        actions = [("✅ تأیید و فعال‌سازی", f"join:approve:{rid}"),
+        if row["minimum"]:
+            extra = [("تأیید با معافیت از شارژ", f"join:exempt:{rid}")]
+        actions = [("✅ تأیید درخواست", f"join:approve:{rid}"),
                    ("❌ رد", f"join:reject:{rid}")]
     else:
         text += f"\nبررسی‌کننده — {row['reviewer']}"
         if row["reason"]:
             text += "\n" + row["reason"]
-    return text, markup(actions, [INBOX])
+        if row["waived_by"]:
+            text += f"\nمعافیت توسط مدیر {row['waived_by']}"
+        elif needs_credit(row):
+            text += "\n⏳ در انتظار شارژ"
+            extra = [("معافیت از شارژ اولیه", f"join:waive:{rid}")]
+        elif row["funded_at"]:
+            text += "\n✅ شارژ اولیه تکمیل شد."
+    return text, markup(actions, extra, [INBOX])
 
 
 def status_card(row):
     if not row:
         return "هنوز درخواستی ثبت نکرده‌اید.", markup([APPLY], [LOGIN])
     text = f"درخواست نمایندگی #{row['id']}\n{LABELS[row['status']]}"
+    if needs_credit(row):
+        if row["balance"] is None:
+            return text + "\nبا مدیر تماس بگیرید.", markup([TRACK])
+        due = math.ceil(row["minimum"] - row["balance"])
+        text += f"\n{credit_note(row['minimum'])}\nموجودی — {int(row['balance']):,} تومان"
+        if "pending_receipt" in row.keys() and row["pending_receipt"]:
+            return text + "\nرسید در حال بررسی است. دوباره واریز نکنید.", markup([TRACK])
+        return text, markup([(f"💳 شارژ {due:,} تومان", f"join:pay:{row['id']}")],
+                            [("🔄 بررسی موجودی", "join:status")])
     if row["status"] == "approved" and not row["activated_at"]:
         return text + "\nحساب شما آماده است.", markup(
             [("🔑 تعیین رمز و ورود", f"join:activate:{row['id']}")])
@@ -103,18 +142,19 @@ async def summary(message, data):
     data.update(state="JOIN_REVIEW", token=token)
     await message.reply_text(
         f"نام — {data['name']}\nشماره — {data['phone']}\nمعرف — {data['parent']}\n\n"
-        "این اطلاعات برای بررسی به مدیر ارسال می‌شود.",
+        f"{credit_note(data['minimum'])}\nاین اطلاعات برای بررسی به مدیر ارسال می‌شود.",
         reply_markup=markup([("✅ ثبت درخواست", "join:send:" + token)],
                             [("ویرایش نام", "join:name:" + token), ("انصراف", "join:cancel")]))
 
 
 class Signup:
-    def __init__(self, store, recipients, superadmin, hash_password, login):
+    def __init__(self, store, recipients, superadmin, hash_password, login, payment=None):
         self.store = store
         self.recipients = recipients
         self.superadmin = superadmin
         self.hash_password = hash_password
         self.login = login
+        self.payment = payment
 
     async def handle(self, update, context):
         if not private(update):
@@ -149,8 +189,24 @@ class Signup:
                     return
                 if not self.superadmin(update, context):
                     raise Unavailable("دسترسی ندارید.")
+                if data.get("state") == "JOIN_MINIMUM":
+                    data.pop("state")
+                if action == "amount":
+                    if data.get("state"):
+                        raise Unavailable("ابتدا با /cancel عملیات جاری را لغو کنید.")
+                    data["state"] = "JOIN_MINIMUM"
+                    return await message.reply_text("حداقل شارژ جدید را به تومان بفرستید. برای لغو /cancel را بزنید.")
                 return await self._admin(query, context.bot, uid, action)
         elif data.get("logged_in"):
+            if data.get("state") == "JOIN_MINIMUM" and self.superadmin(update, context):
+                raw = message.text.strip()
+                if not re.fullmatch(r"(?:\d{1,16}|\d{1,3}(?:[,٬]\d{3}){1,5})", raw):
+                    raise Unavailable("مبلغ را به تومان و فقط با عدد وارد کنید.")
+                amount = int(raw.replace(",", "").replace("٬", ""))
+                policy = await asyncio.to_thread(self.store.policy, uid, "minimum", amount)
+                data.pop("state")
+                text, keyboard = credit_settings(*policy)
+                await message.reply_text("✅ ذخیره شد.\n" + text, reply_markup=keyboard)
             return
         elif message.contact:
             if data.get("state") != "JOIN_CONTACT":
@@ -179,13 +235,18 @@ class Signup:
             return
         if action == "apply":
             return await self._apply(update, data)
+        if re.fullmatch(r"pay:[0-9]{1,12}", action):
+            rid = int(action.split(":")[1])
+            aid, amount = await asyncio.to_thread(self.store.due, uid, rid)
+            data.clear()
+            return await self.payment(message, context, amount, signup=(rid, aid))
         if action == "status" or action.startswith("activate:"):
             await dismiss_contact(update, context)
             data.clear()
             data["state"] = "LOGIN_USER"
             row = await asyncio.to_thread(self.store.latest, uid)
             if (row and action == f"activate:{row['id']}" and row["status"] == "approved"
-                    and not row["activated_at"]):
+                    and not row["activated_at"] and not needs_credit(row)):
                 data.clear()
                 data.update(state="JOIN_PASSWORD", rid=row["id"])
                 await message.reply_text("یک رمز تازه با حداقل ۸ کاراکتر بفرستید. از رمز حساب‌های دیگرتان استفاده نکنید.",
@@ -193,14 +254,14 @@ class Signup:
                 return
             text, keyboard = status_card(row)
             return await message.reply_text(text, reply_markup=keyboard)
-        if data.get("state") != "JOIN_REVIEW":
+        if data.get("state") != "JOIN_REVIEW" or "minimum" not in data:
             raise Unavailable(EXPIRED)
         if action == "name:" + data["token"]:
             data["state"] = "JOIN_NAME"
             return await message.reply_text("نام و نام خانوادگی‌تان را بفرستید.")
         if action != "send:" + data["token"]:
             raise Unavailable(EXPIRED)
-        row = await asyncio.to_thread(self.store.submit, uid, data["name"], data["phone"], data["parent_id"])
+        row = await asyncio.to_thread(self.store.submit, uid, data["name"], data["phone"], data["parent_id"], data["minimum"])
         data.clear()
         data["state"] = "LOGIN_USER"
         for recipient in await asyncio.to_thread(self.recipients):
@@ -219,10 +280,12 @@ class Signup:
             raise Unavailable("لینک دعوت معتبر نیست.")
         pid, parent = await asyncio.to_thread(self.store.inviter, uid, code)
         data.clear()
-        data.update(state="JOIN_CONTACT", parent_id=pid, parent=parent,
+        minimum = await asyncio.to_thread(self.store.quote, pid)
+        data.update(state="JOIN_CONTACT", parent_id=pid, parent=parent, minimum=minimum,
                     name=display_name(update.effective_user.full_name) or "کاربر تلگرام")
         await message.reply_text(
             (f"معرف شما — {parent}\n" if pid else "") +
+            credit_note(minimum) + "\n\n" +
             "برای درخواست نمایندگی، شماره خودتان را با دکمه زیر بفرستید. پیش از ثبت می‌توانید نامتان را ویرایش کنید.",
             reply_markup=ReplyKeyboardMarkup([[KeyboardButton("📱 ارسال شماره", request_contact=True)],
                                               [CANCEL]], resize_keyboard=True, one_time_keyboard=True))
@@ -236,6 +299,8 @@ class Signup:
             await message.reply_text("ثبت‌نام لغو شد.", reply_markup=ReplyKeyboardRemove())
             return await welcome(message)
         if data["state"] == "JOIN_NAME":
+            if "minimum" not in data:
+                raise Unavailable(EXPIRED)
             name = display_name(text)
             if not name or len(text) > 80:
                 raise Unavailable("نام را در حداکثر ۸۰ کاراکتر بفرستید.")
@@ -255,14 +320,19 @@ class Signup:
         await message.reply_text("از دکمه‌های مرحله قبل استفاده کنید. برای لغو /cancel را بزنید.")
 
     async def _admin(self, query, bot, actor, action):
-        match = re.fullmatch(r"(queue|history|view|approve|reject|info|capacity|other):([0-9]{1,12})", action)
+        credit = re.fullmatch(r"credit(?::(required|direct|referred):([01]))?", action)
+        if credit:
+            policy = await asyncio.to_thread(self.store.policy, actor, *credit.groups())
+            text, keyboard = credit_settings(*policy)
+            return await query.edit_message_text(text, reply_markup=keyboard)
+        match = re.fullmatch(r"(queue|history|view|approve|exempt|waive|reject|info|capacity|other):([0-9]{1,12})", action)
         settings = re.fullmatch(r"settings(?::(invite|public):([01]))?", action)
         if settings:
             channels = await asyncio.to_thread(self.store.channels, actor, *settings.groups())
             buttons = [[(("🟢 " if v else "⚪️ ") + CHANNELS[k], f"join:settings:{k}:{int(not v)}")]
                        for k, v in channels.items()]
             return await query.edit_message_text("برای تغییر وضعیت هر روش ثبت‌نام، روی آن بزنید.",
-                                                 reply_markup=markup(*buttons, [INBOX]))
+                                                 reply_markup=markup(*buttons, [("💳 شارژ اولیه", "join:credit")], [INBOX]))
         if not match:
             raise Unavailable(EXPIRED)
         op, number = match[1], int(match[2])

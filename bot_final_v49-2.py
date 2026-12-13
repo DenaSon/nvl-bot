@@ -5272,6 +5272,10 @@ def _db_verify_agent(u, p):
         row = conn.execute("SELECT id, name, password FROM agents WHERE username=?", (u,)).fetchone()
         if not row: return None
         aid, name, stored_pw = row
+        if conn.execute("""SELECT 1 FROM agent_applications
+                           WHERE agent_id=? AND activated_at IS NULL AND minimum>0""",
+                        (aid,)).fetchone():
+            return None
         if not verify_password(p, stored_pw): return None
         if is_legacy_plaintext(stored_pw): conn.execute("UPDATE agents SET password=? WHERE id=?", (hash_password(p), aid))
         return (aid, name)
@@ -5355,6 +5359,7 @@ def _db_admin_topup_agent(aid, amount):
     with db_conn() as conn:
         conn.execute("UPDATE agents SET balance = balance + ? WHERE id=?", (amount, aid))
         _apply_emergency_repayment(conn, aid, amount)
+        nvl_agent_applications.mark_funded(conn, aid)
         nvl_daily_business.record_event(
             conn, kind="MANUAL_TOPUP", agent_id=aid, amount=amount,
         )
@@ -5435,7 +5440,10 @@ def _db_update_agent_username(aid, new_username):
             return False
 def _db_update_agent_password(aid, new_password):
     """🆕 تغییر پسورد لاگین یک نماینده توسط ادمین — مثل ساخت نماینده، پسورد قبل از ذخیره هش می‌شود."""
-    with db_conn() as conn: conn.execute("UPDATE agents SET password=? WHERE id=?", (hash_password(new_password), aid))
+    with db_conn() as conn:
+        return conn.execute("""UPDATE agents SET password=? WHERE id=? AND NOT EXISTS
+            (SELECT 1 FROM agent_applications WHERE agent_id=? AND activated_at IS NULL
+             AND minimum>0)""", (hash_password(new_password), aid, aid)).rowcount == 1
 def _db_get_all_agents():
     with db_conn() as conn: return conn.execute("SELECT id, name, referral_code FROM agents").fetchall()
 
@@ -7073,11 +7081,13 @@ async def _show_agent_c2c_amount(message, context):
     context.user_data["c2c_picker_message_id"] = prompt.message_id
 
 
-async def _start_agent_c2c_payment(target, context, amount, *, edit=False):
+async def _start_agent_c2c_payment(target, context, amount, *, edit=False, signup=None):
     """Both manual and preset amounts use the existing effective card and receipt flow."""
     card_num, card_name, owner_aid = await asyncio.to_thread(
-        _db_get_effective_card_for_agent, context.user_data.get("agent_id", 0)
+        _db_get_effective_card_for_agent, signup[1] if signup else context.user_data.get("agent_id", 0)
     )
+    if signup and (not card_num or "تنظیم نشده" in card_num or "xxxx" in card_num.lower()):
+        raise nvl_agent_applications.Unavailable("کارت واریز تنظیم نشده است. با مدیر تماس بگیرید.")
     card_note = f"\n👤 به‌نام: {esc(card_name)}" if card_name else ""
     payment_text = (
         f"💳 لطفاً مبلغ <b>{amount:,} تومان</b> را به کارت زیر واریز کنید:\n\n"
@@ -7091,7 +7101,10 @@ async def _start_agent_c2c_payment(target, context, amount, *, edit=False):
     context.user_data["c2c_amount"] = float(amount)
     context.user_data["c2c_card_owner_agent_id"] = owner_aid
     context.user_data.pop("c2c_picker_message_id", None)
-    context.user_data["state"] = "C2C_PHOTO"
+    if signup:
+        context.user_data.update(state="JOIN_PHOTO", rid=signup[0], signup_aid=signup[1])
+    else:
+        context.user_data["state"] = "C2C_PHOTO"
 
 
 async def _handle_agent_c2c_pick(query, context, role):
@@ -8983,8 +8996,20 @@ async def _signup_login(update, context, aid, username):
 
 _signup = nvl_agent_signup.Signup(
     nvl_agent_applications.Applications(db_conn, MASTER_USER),
-    lambda: active_superadmin_ids(DB_PATH), _is_superadmin_update, hash_password, _signup_login,
+    lambda: active_superadmin_ids(DB_PATH), _is_superadmin_update, hash_password, _signup_login, _start_agent_c2c_payment,
 )
+
+
+async def _notify_signup_credit(bot, aid):
+    """Offer the next signup step only for the original applicant after commit."""
+    try:
+        uid = await asyncio.to_thread(_db_get_agent_telegram_id, aid)
+        if uid:
+            row = await asyncio.to_thread(_signup.store.latest, uid)
+            if row and row["agent_id"] == aid and not row["activated_at"]:
+                await nvl_agent_signup.notify(bot, uid, nvl_agent_signup.status_card(row))
+    except sqlite3.Error:
+        log.warning("Signup status unavailable after credit")
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -12679,7 +12704,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     role = context.user_data.get('role')
     chat_id = update.effective_chat.id
 
-    if state in ("JOIN_CONTACT", "JOIN_REVIEW", "JOIN_NAME", "JOIN_PASSWORD"):
+    if state in ("JOIN_CONTACT", "JOIN_REVIEW", "JOIN_NAME", "JOIN_PASSWORD", "JOIN_MINIMUM", "JOIN_PHOTO"):
         return await _signup.handle(update, context)
 
     # Retail shortcut is navigation only and does not interrupt an active wizard.
@@ -15575,19 +15600,31 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = context.user_data.get('state')
     role = context.user_data.get('role')
     
-    if state == 'C2C_PHOTO' and role == 'agent':
+    signup = state == "JOIN_PHOTO" and not is_auth(context)
+    if signup and not nvl_agent_signup.private(update):
+        return
+    if signup or (state == 'C2C_PHOTO' and role == 'agent'):
         photo_id = update.message.photo[-1].file_id
         amount = context.user_data.get('c2c_amount')
-        agent_id = context.user_data.get('agent_id')
+        agent_id = context.user_data.get("signup_aid" if signup else "agent_id")
         card_owner_agent_id = context.user_data.get('c2c_card_owner_agent_id')  # 🆕 ممکن است None باشد (کارت سیستم)
         date_str = datetime.now().strftime("%Y-%m-%d %H:%M")
         
         # ذخیره در دیتابیس در حالت انتظار
-        with db_conn() as conn:
-            cur = conn.cursor()
-            cur.execute("INSERT INTO receipts (agent_id, amount, photo_id, created_at, card_owner_agent_id) VALUES (?, ?, ?, ?, ?)",
-                        (agent_id, amount, photo_id, date_str, card_owner_agent_id))
-            receipt_id = cur.lastrowid
+        try:
+            with db_conn() as conn:
+                if signup:
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("BEGIN IMMEDIATE")
+                    nvl_agent_applications.validate_payment_owner(
+                        conn, update.effective_user.id, context.user_data["rid"], agent_id)
+                receipt_id = conn.execute("""INSERT INTO receipts
+                    (agent_id,amount,photo_id,created_at,card_owner_agent_id) VALUES (?,?,?,?,?)""",
+                    (agent_id, amount, photo_id, date_str, card_owner_agent_id)).lastrowid
+        except nvl_agent_applications.Unavailable as exc:
+            safe_clear_context(context)
+            await update.message.reply_text(str(exc), reply_markup=nvl_agent_signup.markup([nvl_agent_signup.TRACK]))
+            return
 
         # 🔧 رفع باگ: قبلاً ابتدا به خودِ نماینده گفته می‌شد «رسید برای مدیریت ارسال گردید» و بعد
         # تازه تلاش برای ارسال واقعی به ادمین انجام می‌شد؛ اگر admin_chat_id هنوز تنظیم نشده بود
@@ -15601,6 +15638,8 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # می‌شد. حالا چتِ فرستندهٔ رسید همیشه از لیست گیرنده‌های ادمین کنار گذاشته می‌شود.
         current_chat_id = update.effective_chat.id
         admin_ids = await asyncio.to_thread(_db_get_admin_chat_ids)
+        if signup:
+            admin_ids = set(admin_ids) | await asyncio.to_thread(active_superadmin_ids, DB_PATH)
         admin_ids = {a for a in admin_ids if a != current_chat_id}
         sent_to_admin = False
         if admin_ids:
@@ -15653,6 +15692,10 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await update.message.reply_text("✅ رسید شما ثبت شد و در صف بررسی مدیریت قرار گرفت؛ ممکن است ارسال آنی به مدیریت با تاخیر مواجه شود. پس از تایید، حساب شما شارژ خواهد شد.")
         safe_clear_context(context)
+        if signup:
+            context.user_data["state"] = "LOGIN_USER"
+            await update.message.reply_text("نتیجه شارژ را از اینجا بررسی کنید.",
+                                            reply_markup=nvl_agent_signup.markup([nvl_agent_signup.TRACK]))
 
     # 📤 ادمین دارد عکس رسید واریزِ یک درخواست برداشت را برای همان نماینده ارسال می‌کند
     elif state == 'ADMIN_SEND_RECEIPT_PHOTO' and role == 'admin':
@@ -22816,14 +22859,17 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if d.startswith("c2c_acc_"):
         parts = d.split("_"); receipt_id, aid, amt = int(parts[2]), int(parts[3]), float(parts[4])
         with db_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             receipt = conn.execute(
                 "SELECT agent_id, amount, status, card_owner_agent_id FROM receipts WHERE id=?",
                 (receipt_id,),
             ).fetchone()
             if (receipt and receipt[2] == 'pending'
                     and receipt[0] == aid and abs(float(receipt[1]) - amt) < 0.01):
+                amt = float(receipt[1])
                 conn.execute("UPDATE agents SET balance = balance + ? WHERE id=?", (amt, aid))
                 _apply_emergency_repayment(conn, aid, amt)
+                nvl_agent_applications.mark_funded(conn, aid)
                 conn.execute("UPDATE receipts SET status='approved' WHERE id=?", (receipt_id,))
                 nvl_daily_business.record_event(
                     conn, kind="BANK_TOPUP", agent_id=aid, amount=amt,
@@ -22841,6 +22887,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         acc_conn.commit()
                 except: pass
 
+                conn.commit()
+                await _notify_signup_credit(context.bot, aid)
                 log.info(f"رسید {receipt_id} تایید و حساب نماینده {aid} مبلغ {amt} شارژ شد.")
                 await query.edit_message_caption(caption=query.message.caption + f"\n\n✅ <b>تایید شد و حساب نماینده شارژ گردید.</b>", parse_mode="HTML")
                 # اطلاع به نماینده
@@ -22856,14 +22904,17 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif d.startswith("c2c_rej_"):
         parts = d.split("_"); receipt_id, aid = int(parts[2]), int(parts[3])
         with db_conn() as conn:
-            status = conn.execute("SELECT status FROM receipts WHERE id=?", (receipt_id,)).fetchone()
+            conn.execute("BEGIN IMMEDIATE")
+            status = conn.execute("SELECT status FROM receipts WHERE id=? AND agent_id=?", (receipt_id, aid)).fetchone()
             if status and status[0] == 'pending':
                 conn.execute("UPDATE receipts SET status='rejected' WHERE id=?", (receipt_id,))
+                conn.commit()
                 await query.edit_message_caption(caption=query.message.caption + "\n\n❌ <b>رسید رد شد.</b>", parse_mode="HTML")
                 ag_tid = conn.execute("SELECT telegram_id FROM agents WHERE id=?", (aid,)).fetchone()
                 if ag_tid and ag_tid[0]:
                     try: await context.bot.send_message(chat_id=ag_tid[0], text="❌ <b>رد رسید</b>\nرسید پرداختی شما توسط مدیریت تایید نشد. لطفا با پشتیبانی تماس بگیرید.", parse_mode="HTML")
                     except: pass
+                await _notify_signup_credit(context.bot, aid)
             else: await query.message.reply_text("❌ این رسید قبلاً بررسی شده است.")
         return
 
@@ -24489,7 +24540,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await query.edit_message_text("❌ تراکنش منقضی شده است.")
         info = await asyncio.to_thread(_db_get_agent_info, a_id)
         if not info: return await query.edit_message_text("❌ این نماینده دیگر وجود ندارد.")
-        await asyncio.to_thread(_db_update_agent_password, a_id, new_p)
+        if not await asyncio.to_thread(_db_update_agent_password, a_id, new_p):
+            safe_clear_context(context)
+            await query.edit_message_text("ابتدا نماینده باید فعال‌سازی و تعیین رمز را تکمیل کند.")
+            return
         context.user_data.pop('pending_new_agent_pass', None)
         safe_clear_context(context)
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت به پنل نماینده", callback_data=f"agm_det_{a_id}")]])
@@ -26079,6 +26133,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not info:
             await query.edit_message_text("❌ این نماینده دیگر وجود ندارد."); safe_clear_context(context); return
         await asyncio.to_thread(_db_admin_topup_agent, a_id, amount)
+        await _notify_signup_credit(context.bot, a_id)
         new_balance = info[2] + amount
         await query.edit_message_text(f"✅ مبلغ {int(amount):,} تومان به کیف‌پول «{esc(info[0])}» اضافه شد.\n💰 موجودی جدید: {int(new_balance):,} تومان")
         if info[8]:  # telegram_id نماینده — در صورت وجود، به او هم اطلاع داده می‌شود

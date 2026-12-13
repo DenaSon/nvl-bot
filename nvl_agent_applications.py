@@ -1,4 +1,5 @@
 """Private reseller onboarding. All writes use the bot's master DB transaction."""
+import math
 import re
 import secrets
 import sqlite3
@@ -35,6 +36,71 @@ def install_schema(db):
                   ON agent_applications(telegram_id,id)""")
     db.execute("""CREATE INDEX IF NOT EXISTS agent_application_queue
                   ON agent_applications(status,id)""")
+
+    # Zero preserves applications already submitted before this migration.
+    columns = {r[1] for r in db.execute("PRAGMA table_info(agent_applications)")}
+    for name, spec in (("minimum", "INTEGER NOT NULL DEFAULT 0"),
+                       ("waived_by", "INTEGER"), ("funded_at", "INTEGER")):
+        if name not in columns:
+            db.execute(f"ALTER TABLE agent_applications ADD COLUMN {name} {spec}")
+
+
+DEFAULT_MINIMUM = 200_000
+CREDIT_FLAGS = {"required": "الزام شارژ اولیه", "direct": "شارژ ثبت‌نام مستقیم",
+                "referred": "شارژ ثبت‌نام دعوتی"}
+
+
+def _amount(db):
+    row = db.execute("SELECT value FROM settings WHERE key='signup_minimum'").fetchone()
+    return int(row[0]) if row else DEFAULT_MINIMUM
+
+
+def _minimum(db, parent_id):
+    return (_amount(db) if enabled(db, "required") and
+            enabled(db, "referred" if parent_id else "direct") else 0)
+
+
+def needs_credit(row):
+    return (row["status"] == "approved" and not row["activated_at"]
+            and row["minimum"] > 0 and not row["waived_by"] and not row["funded_at"])
+
+
+def mark_funded(db, aid):
+    """Latch qualification inside the same transaction as the wallet credit."""
+    db.execute("""UPDATE agent_applications SET funded_at=? WHERE agent_id=?
+        AND status='approved' AND activated_at IS NULL AND minimum>0
+        AND waived_by IS NULL AND funded_at IS NULL AND EXISTS (
+            SELECT 1 FROM agents WHERE id=? AND telegram_id=agent_applications.telegram_id
+            AND balance>=agent_applications.minimum)""", (int(time.time()), aid, aid))
+
+
+def check_pending_receipt(db, aid):
+    if db.execute("SELECT 1 FROM receipts WHERE agent_id=? AND status='pending'",
+                  (aid,)).fetchone():
+        raise Unavailable("رسید شما در انتظار بررسی است. دوباره واریز نکنید.")
+
+
+def validate_payment_owner(db, uid, rid, aid):
+    # The applicant may already have transferred the quoted sum when the
+    # wallet changes. Keep the original amount and require receipt review.
+    row = _one(db, rid)
+    if (row["telegram_id"] != uid or row["agent_id"] != aid or row["balance"] is None
+            or row["status"] != "approved" or row["activated_at"] or not row["minimum"]):
+        raise Unavailable("وضعیت حساب تغییر کرد. اگر پرداخت کرده‌اید با مدیر تماس بگیرید.")
+    check_pending_receipt(db, aid)
+
+
+def payment_due(db, uid, rid):
+    row = _one(db, rid)
+    if row["telegram_id"] != uid or not needs_credit(row):
+        raise Unavailable("وضعیت درخواست تغییر کرده است. پیگیری درخواست را بزنید.")
+    if row["balance"] is None:
+        raise Unavailable("برای بررسی حساب با مدیر تماس بگیرید.")
+    check_pending_receipt(db, row["agent_id"])
+    amount = math.ceil(row["minimum"] - row["balance"])
+    if amount <= 0:
+        raise Unavailable("موجودی کافی است. پیگیری درخواست را بزنید.")
+    return row["agent_id"], amount
 
 
 def insert_agent(db, username, password_hash, name, parent_id, telegram_id=0):
@@ -84,7 +150,10 @@ def _parent(db, uid, parent_id):
 
 
 def _one(db, rid):
-    row = db.execute("SELECT * FROM agent_applications WHERE id=?", (rid,)).fetchone()
+    row = db.execute("""SELECT r.*, a.balance, a.username AS login_username
+                        FROM agent_applications r LEFT JOIN agents a
+                        ON a.id=r.agent_id AND a.telegram_id=r.telegram_id
+                        WHERE r.id=?""", (rid,)).fetchone()
     if not row:
         raise Unavailable("درخواست پیدا نشد.")
     return row
@@ -98,12 +167,20 @@ class Applications:
     def latest(self, uid):
         with self.connect() as db:
             db.row_factory = sqlite3.Row
-            return db.execute("""
-                SELECT r.*, a.username AS login_username
+            row = db.execute("""
+                SELECT r.*, a.balance, a.username AS login_username,
+                       EXISTS(SELECT 1 FROM receipts WHERE agent_id=r.agent_id
+                              AND status='pending') AS pending_receipt
                 FROM agent_applications AS r
                 LEFT JOIN agents AS a ON a.id=r.agent_id AND a.telegram_id=r.telegram_id
                 WHERE r.telegram_id=? ORDER BY r.id DESC LIMIT 1
             """, (uid,)).fetchone()
+
+            if (row and needs_credit(row) and row["balance"] is not None
+                    and row["balance"] >= row["minimum"]):
+                mark_funded(db, row["agent_id"])
+                return _one(db, row["id"])
+            return row
 
     def inviter(self, uid, code):
         with self.connect() as db:
@@ -125,7 +202,30 @@ class Applications:
                 raise Unavailable("لینک دعوت در دسترس نیست.")
             return row[0]
 
-    def submit(self, uid, name, phone, parent_id):
+    def quote(self, parent_id):
+        with self.connect() as db:
+            return _minimum(db, parent_id)
+
+    def policy(self, actor, key=None, value=None):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            _check_admin(db, actor)
+            if key is not None:
+                if key == "minimum":
+                    if type(value) is not int or not 1 <= value <= 2**53 - 1:
+                        raise Unavailable("مبلغ معتبر به تومان وارد کنید.")
+                elif key not in CREDIT_FLAGS or value not in ("0", "1"):
+                    raise Unavailable("گزینه نامعتبر است.")
+                db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                           ("signup_" + key, str(value)))
+            return _amount(db), {k: enabled(db, k) for k in CREDIT_FLAGS}
+
+    def due(self, uid, rid):
+        with self.connect() as db:
+            db.row_factory = sqlite3.Row
+            return payment_due(db, uid, rid)
+
+    def submit(self, uid, name, phone, parent_id, quoted=None):
         if not (1 <= len(name) <= 80 and re.fullmatch(r"\+?[0-9]{7,15}", phone)):
             raise Unavailable("نام یا شماره تماس معتبر نیست.")
         with self.connect() as db:
@@ -142,9 +242,12 @@ class Applications:
                     raise Unavailable("قبلاً ثبت شده است. پیگیری درخواست را بزنید.")
                 if last[1] + COOLDOWN > now:
                     raise Unavailable("۷ روز بعد از رد درخواست می‌توانید دوباره اقدام کنید.")
+            minimum = _minimum(db, parent_id)
+            if quoted is not None and quoted != minimum:
+                raise Unavailable("مبلغ شارژ تغییر کرد. لطفاً از /start درخواست جدید ثبت کنید.")
             rid = db.execute("""INSERT INTO agent_applications
-                (telegram_id,name,phone,parent_id,parent_name,status,created_at)
-                VALUES(?,?,?,?,?,'pending',?)""", (uid, name, phone, parent_id, parent, now)).lastrowid
+                (telegram_id,name,phone,parent_id,parent_name,status,created_at,minimum)
+                VALUES(?,?,?,?,?,'pending',?,?)""", (uid, name, phone, parent_id, parent, now, minimum)).lastrowid
             return _one(db, rid)
 
     def review(self, actor, rid, decision):
@@ -153,6 +256,9 @@ class Applications:
             db.execute("BEGIN IMMEDIATE")
             _check_admin(db, actor)
             row = _one(db, rid)
+            if decision == "waive" and needs_credit(row):
+                db.execute("UPDATE agent_applications SET waived_by=? WHERE id=?", (actor, rid))
+                return _one(db, rid)
             if row["status"] != "pending":
                 raise Unavailable("این درخواست قبلاً بررسی شده است.")
             uid = row["telegram_id"]
@@ -161,7 +267,7 @@ class Applications:
                 db.execute("""UPDATE agent_applications SET status='rejected',reviewer=?,
                               reviewed_at=?,reason=? WHERE id=?""",
                            (actor, now, REASONS[decision], rid))
-            elif decision == "approve":
+            elif decision in ("approve", "exempt"):
                 _check_new(db, uid)
                 _parent(db, uid, row["parent_id"])
                 username = "agent_" + secrets.token_hex(4)
@@ -169,7 +275,8 @@ class Applications:
                     raise Unavailable("لطفاً دوباره تلاش کنید.")
                 aid, _ = insert_agent(db, username, None, row["name"], row["parent_id"], uid)
                 db.execute("""UPDATE agent_applications SET status='approved',reviewer=?,
-                              reviewed_at=?,agent_id=? WHERE id=?""", (actor, now, aid, rid))
+                              reviewed_at=?,agent_id=?,waived_by=? WHERE id=?""",
+                           (actor, now, aid, actor if decision == "exempt" else None, rid))
             else:
                 raise Unavailable("گزینه معتبر نیست.")
             return _one(db, rid)
@@ -182,6 +289,10 @@ class Applications:
             if row["telegram_id"] != uid or row["status"] != "approved" or row["activated_at"]:
                 raise Unavailable("امکان تعیین رمز برای این درخواست وجود ندارد.")
             aid = row["agent_id"]
+            if needs_credit(row):
+                mark_funded(db, aid)
+                if needs_credit(_one(db, rid)):
+                    raise Unavailable("ابتدا شارژ اولیه را تکمیل کنید.")
             changed = db.execute("""UPDATE agents SET password=?
                 WHERE id=? AND telegram_id=? AND password IS NULL""", (password_hash, aid, uid))
             if changed.rowcount != 1:

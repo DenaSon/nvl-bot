@@ -424,9 +424,11 @@ def render_rich_report(summary, *, previous=None, label=None, preview=False):
         ("بازگشت اعتبار خرید", f"{_money(totals['PURCHASE_REFUND'])} تومان"),
         ("واریز بانکی تأییدشده", f"{_money(totals['BANK_TOPUP'])} تومان"),
         ("شارژ دستی مدیر", f"{_money(totals['MANUAL_TOPUP'])} تومان"),
-        ("انتقال اعتبار نمایندگان", f"{_money(totals.get('PARTNER_TRANSFER', 0))} تومان"),
         ("واریز به کارت نمایندگان", f"{_money(summary['partner_bank'])} تومان"),
     ]
+    # Older summary payloads have no transfer dimension. Preserve their table contract.
+    if "PARTNER_TRANSFER" in totals:
+        details.insert(-1, ("انتقال اعتبار نمایندگان", f"{_money(totals['PARTNER_TRANSFER'])} تومان"))
     blocks = [
         {"type": "heading", "size": 3, "text": "📊 NVL | گزارش مالی روزانه"},
         {"type": "paragraph", "text": f"📅 {day} · {period} · تهران"},

@@ -8882,7 +8882,7 @@ async def _show_nav_agent_wallet(target, context):
     pending_wds = await asyncio.to_thread(_db_get_agent_pending_withdrawals, ag_id)
     if pending_wds:
         kb.append([(f"🧾 برداشت‌های در انتظار ({len(pending_wds)})", "wd_mylist")])
-    kb.append([("👥 زیرمجموعه‌ها", "mysubs_1")])
+    kb.append([("🤝 شبکه نمایندگان", "mysubs_1")])
     kb.append([("🏠 منوی اصلی", "uact_back_to_menu")])
     await _nav_render(target, txt, kb)
 
@@ -8918,7 +8918,8 @@ async def _show_nav_agent_reports(target, context):
                 f"امروز: {today} · هفته: {week} · ماه: {month}")
     await _nav_render(target, "📊 <b>گزارش فروش</b>\n\n" + "\n\n".join((
         summary("مجموع", totals), summary("SSH", ssh), summary("V2Ray", v2ray))),
-        [[("⚡️ کاربران آنلاین", "info_online")],
+        [[("🤝 شبکه نمایندگان", "nav:agent_team")],
+         [("⚡️ کاربران آنلاین", "info_online")],
          [("🏠 منوی اصلی", "uact_back_to_menu")]])
 
 
@@ -8992,6 +8993,22 @@ async def _show_nav_agent_brand(target, context):
         [[("🔙 انصراف", "nav:settings")]] if prefix else [])
 
 
+async def _show_nav_agent_team(target, context, *, view="home", period="all", page=1, child_id=None):
+    aid = context.user_data.get("agent_id", 0)
+    if not is_auth(context) or context.user_data.get("role") != "agent" or not aid:
+        return
+    def read_team():
+        with db_conn() as conn:
+            conn.execute("BEGIN")
+            report = nvl_daily_business.summarize_direct_team(conn, aid, period)
+            allowed = conn.execute("SELECT card_permission FROM agents WHERE id=?", (aid,)).fetchone()
+            return report, bool(allowed and allowed[0] == 1)
+    report, allowed = await asyncio.to_thread(read_team)
+    text, rows = nvl_daily_business.render_direct_team(
+        report, view=view, page=page, child_id=child_id, card_allowed=allowed)
+    await _nav_render(target, text, rows)
+
+
 async def _show_nav_agent_card(target, context):
     aid = context.user_data.get('agent_id', 0)
     if not is_auth(context) or context.user_data.get('role') != 'agent' or not aid:
@@ -9011,7 +9028,7 @@ async def _show_nav_agent_card(target, context):
     rows = [[("✏️ ویرایش کارت" if number else "➕ ثبت کارت", "agself_card_set")]]
     if number:
         rows.append([("🗑 حذف کارت", "agself_card_clear")])
-    await _nav_render(target, txt, rows + [[("🔙 بازگشت", "nav:settings")]])
+    await _nav_render(target, txt, rows + [[("🤝 شبکه نمایندگان", "nav:agent_team"), ("🔙 تنظیمات", "nav:settings")]])
 
 
 async def _show_admin_agent_card(target, aid):
@@ -9053,7 +9070,7 @@ async def _nav_send_backup(message):
 def _nav_callback_allowed(action, role):
     if action in ('nav:settings', 'nav:finance', 'nav:logout', 'nav:sale_favorites'):
         return role in ('admin', 'agent')
-    if action in ('nav:agent_brand', 'nav:agent_card', 'nav:agent_reports'):
+    if action in ('nav:agent_brand', 'nav:agent_card', 'nav:agent_reports', 'nav:agent_team'):
         return role == 'agent'
     if action == 'nav:backup':
         return role == 'admin'
@@ -18002,6 +18019,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _show_nav_agent_card(query, context)
         elif d == 'nav:agent_reports':
             await _show_nav_agent_reports(query, context)
+        elif d == 'nav:agent_team':
+            await _show_nav_agent_team(query, context)
         elif d == 'nav:sale_favorites':
             await _show_nav_sale_favorites(query, context)
         elif d == 'nav:backup':
@@ -25039,61 +25058,30 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("\n".join(lines), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="info_general")]]), parse_mode="HTML")
 
     # 🆕 لیست زیرمجموعه‌های مستقیم یک نماینده (فرزندانی که parent_id آن‌ها این نماینده است)
-    elif d.startswith("mysubs_") and role == 'agent':
-        if not ag_id:
+    elif d.startswith(("mysubs_", "team_list_", "team_detail_")):
+        if role != 'agent' or not ag_id:
+            await query.message.reply_text("⛔️ دسترسی غیرمجاز.")
             return
         parts = d.split("_")
-        period = parts[1] if len(parts) == 3 else "all"
-        raw_page = parts[-1]
-        if period not in ("today", "7d", "30d", "all") or not raw_page.isdigit():
+        view, period, page, child_id = "overview", "all", 1, None
+        try:
+            if parts[0] == "mysubs" and len(parts) == 2:
+                page = int(parts[1])
+                view = "home" if page == 1 else "list"
+            elif parts[0] == "mysubs" and len(parts) == 3:
+                period, page = parts[1], int(parts[2])
+            elif parts[:2] == ["team", "list"] and len(parts) == 4:
+                view, period, page = "list", parts[2], int(parts[3])
+            elif parts[:2] == ["team", "detail"] and len(parts) == 5:
+                view, period, page, child_id = "detail", parts[2], int(parts[3]), int(parts[4])
+            else:
+                return
+        except ValueError:
             return
-        page = int(raw_page)
-        def read_team():
-            with db_conn() as conn:
-                conn.execute("BEGIN")
-                return nvl_daily_business.summarize_direct_team(conn, ag_id, period)
-        report = await asyncio.to_thread(read_team)
-        subs = report["rows"]
-        labels = {"today":"امروز", "7d":"۷ روز", "30d":"۳۰ روز", "all":"کل سوابق"}
-        def money(value):
-            return f"{int(value):,}"
-        lines = [f"👥 <b>زیرمجموعه‌های من</b> | {labels[period]}",
-                 f"نمایندگان مستقیم: <b>{len(subs)}</b>",
-                 f"خالص خرید ثبت‌شده: <b>{money(sum(r['net'] for r in subs))}</b> تومان",
-                 f"فروش اولیه ثبت‌شده: {sum(r['created'] for r in subs)} | تمدید: {sum(r['renewed'] for r in subs)}",
-                 f"پورسانت منتسب به زیرمجموعه مستقیم: {money(sum(r['commission'] for r in subs))} تومان"]
-        if period == "all":
-            lines.append(f"شمارنده تاریخی فروش: {sum(r['lifetime'] for r in subs)}")
-        if report["unattributed_commission"]:
-            lines.append(f"پورسانت قدیمی بدون منشأ مشخص: {money(report['unattributed_commission'])} تومان")
-        if not subs:
-            lines.append("هنوز زیرمجموعه مستقیمی ثبت نشده است.")
-        total_pages = max(1, (len(subs) + 4) // 5)
-        page = max(1, min(page, total_pages))
-        for sub in subs[(page-1)*5:page*5]:
-            lines.extend(["", f"<b>{esc(str(sub['name'] or '—')[:80])}</b>",
-                          f"خالص خرید: {money(sub['net'])} تومان | بازگشت: {money(sub['refunds'])}",
-                          f"فروش اولیه: {sub['created']} (SSH: {sub['ssh']} | V2Ray: {sub['v2ray']})",
-                          f"تمدید: {sub['renewed']} | افزایش حجم/کاربر: {sub['extras']}",
-                          f"پورسانت منتسب: {money(sub['commission'])} تومان"])
-            if period == "all":
-                lines.append(f"شمارنده تاریخی فروش: {sub['lifetime']}")
-            if sub["unclassified"]:
-                lines.append(f"عملیات خرید بدون تفکیک قدیمی: {sub['unclassified']}")
-        lines.extend(["", "ℹ️ مبلغ خرید از کیف پول NVL است، نه درآمد خرده‌فروشی.",
-                      "سوابق پیش از آغاز دفتر مالی یا ثبت جزئیات ممکن است ناقص باشند؛ اعداد تفکیکی فقط ثبت‌های دارای نوع مشخص‌اند."])
-        kb = [[InlineKeyboardButton(("• " if key == period else "") + label, callback_data=f"mysubs_{key}_1")
-               for key,label in (("today","امروز"),("7d","۷ روز"),("30d","۳۰ روز"),("all","کل"))]]
-        nav = []
-        if page > 1:
-            nav.append(InlineKeyboardButton("◀️ قبلی", callback_data=f"mysubs_{period}_{page-1}"))
-        if page < total_pages:
-            nav.append(InlineKeyboardButton("بعدی ▶️", callback_data=f"mysubs_{period}_{page+1}"))
-        if nav:
-            kb.append(nav)
-        kb.extend([[InlineKeyboardButton("➕ دعوت نماینده", callback_data="join:invite")],
-                   [InlineKeyboardButton("🔙 بازگشت", callback_data="info_general")]])
-        await query.edit_message_text("\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        if period not in ("today", "7d", "30d", "all") or page < 1:
+            return
+        safe_clear_context(context)
+        await _show_nav_agent_team(query, context, view=view, period=period, page=page, child_id=child_id)
 
     # 🆕 «تنظیمات مالی» ادمین: دو زیرگزینه — کارت مدیر (سیستم) / کارت هرکدام از نمایندگان
     elif d == "fin_menu" and role == 'admin':

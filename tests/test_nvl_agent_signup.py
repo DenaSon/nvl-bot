@@ -12,7 +12,8 @@ from telegram.error import Forbidden
 
 import nvl_daily_business
 from nvl_agent_applications import Applications, Unavailable, install_schema, mark_funded, needs_credit, validate_payment_owner
-from nvl_agent_signup import Signup
+from nvl_agent_signup import Signup, welcome
+from nvl_retail_signup import RetailSignup, serve, request
 from nvl_superadmin_access import active_superadmin_ids, is_private_superadmin
 
 
@@ -223,13 +224,21 @@ class TelegramTests(Database, unittest.IsolatedAsyncioTestCase):
         self.user = NS(user_data={}, bot=self.bot, args=None)
         self.admin = NS(user_data=dict(logged_in=True, role="admin"), bot=self.bot, args=None)
 
+        self.sales = NS(user_data={}, bot=NS(username="sales_bot", send_message=AsyncMock()), args=None)
+        self.ui.retail = self.sales.bot
+        self.intake = RetailSignup(lambda payload: self.ui.intake(self.bot, payload))
+
+    async def sale(self, action=None, **kw):
+        return await self.event(action, ctx=self.sales, **kw)
+
     async def event(self, action=None, uid=42, ctx=None, contact=None, text=None, group=False):
+        retail = ctx is self.sales
         msg = NS(contact=contact, text=text, reply_text=AsyncMock(), delete=AsyncMock())
-        query = NS(data="join:" + action, answer=AsyncMock(), edit_message_text=AsyncMock()) if action else None
+        query = NS(data=("apply:" if retail else "join:") + action, answer=AsyncMock(), edit_message_text=AsyncMock()) if action else None
         update = NS(effective_user=NS(id=uid, full_name="A <B>"), callback_query=query,
                     effective_message=msg, message=msg,
                     effective_chat=NS(id=uid, type="group" if group else "private"))
-        await self.ui.handle(update, ctx or self.user)
+        await (self.intake if retail else self.ui).handle(update, ctx or self.user)
         return update
 
     async def test_change_amount_in_bot_and_recheck_identity(self):
@@ -260,23 +269,68 @@ class TelegramTests(Database, unittest.IsolatedAsyncioTestCase):
         await self.event("activate:1")
         self.assertEqual(self.user.user_data["state"], "JOIN_PASSWORD")
 
+    async def test_only_private_storefront_can_apply(self):
+        message = NS(reply_text=AsyncMock())
+        await welcome(message)
+        self.assertNotIn("join:apply", str(message.reply_text.await_args))
+        for action in ("apply", "send:abc", "name:abc"):
+            self.user.user_data.update(state="JOIN_REVIEW", token="abc")
+            await self.event(action)
+            self.assertEqual(self.user.user_data, {"state": "LOGIN_USER"})
+        await self.sale("begin", group=True)
+        await self.sale("begin", uid=11)
+        self.assertFalse(self.sales.user_data)
+        self.assertIsNone(self.store.latest(42))
+        self.intake.exchange = AsyncMock(side_effect=ConnectionRefusedError)
+        failed = await self.sale("begin")
+        self.assertIn("apply:status", str(failed.message.reply_text.await_args))
+
+    async def test_local_transport(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "signup.sock")
+            try:
+                server = await serve(self.intake.exchange, path)
+            except PermissionError:
+                self.skipTest("local socket unavailable")
+            async with server:
+                self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
+                reply = await request(dict(op="begin", uid=42), path)
+                self.assertEqual(reply["minimum"], 200000)
+                Path(path).chmod(0o666)
+                with self.assertRaises(PermissionError):
+                    await request(dict(op="status", uid=42), path)
+
     async def test_invite_to_first_login(self):
         reseller = NS(user_data=dict(logged_in=True, role="agent", agent_id=1), bot=self.bot)
         invitation = await self.event("invite", 101, reseller)
-        self.assertIn("start=ref_REF-ABC123", invitation.callback_query.edit_message_text.await_args.args[0])
+        link = "https://t.me/sales_bot?start=ref_REF-ABC123"
+        self.assertIn(link, invitation.callback_query.edit_message_text.await_args.args[0])
         self.user.args = ["ref_REF-ABC123"]
-        await self.event()
+        legacy = await self.event()
+        self.assertEqual(legacy.message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0].url, link)
         self.user.args = None
-        await self.event(contact=NS(user_id=99, phone_number="+12025550123"))
-        self.assertEqual(self.user.user_data["state"], "JOIN_CONTACT")
-        await self.event(contact=NS(user_id=42, phone_number="+12025550123"))
-        token = self.user.user_data["token"]
-        await self.event("send:" + token)
+        self.sales.args = ["ref_REF-ABC123"]
+        await self.sale(text="/start ref_REF-ABC123")
+        self.sales.args = None
+        await self.sale(contact=NS(user_id=99, phone_number="+12025550123"))
+        self.assertEqual(self.sales.user_data["application"]["state"], "contact")
+        await self.sale(contact=NS(user_id=42, phone_number="+12025550123"))
+        token = self.sales.user_data["application"]["token"]
+        await self.sale("send:" + token)
+        await self.sale("send:" + token)
         self.assertEqual([x.kwargs["chat_id"] for x in self.bot.send_message.await_args_list], [11, 12])
         self.assertIn("&lt;B&gt;", self.bot.send_message.await_args.kwargs["text"])
         self.assertEqual(self.store.latest(42)["parent_id"], 1)
         await self.event("approve:1", 11, self.admin)
-        self.assertEqual(self.bot.send_message.await_args.kwargs["chat_id"], 42)
+        sent = self.sales.bot.send_message.await_args.kwargs
+        self.assertEqual(sent["chat_id"], 42)
+        self.assertEqual(sent["reply_markup"].inline_keyboard[0][0].url,
+                         "https://t.me/sample_bot?start=agent_status")
+        self.user.args = ["agent_status"]
+        panel = await self.event(text="/start agent_status")
+        self.user.args = None
+        self.assertEqual(panel.message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data,
+                         "join:pay:1")
         self.credit(200000)
         await self.event("activate:1")
         password = await self.event(text="test-long-password")
@@ -285,15 +339,16 @@ class TelegramTests(Database, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("test-long-password", str(self.user.user_data))
 
     async def test_public_edit_invalidates_old_confirmation_and_retries_via_status(self):
-        await self.event("apply")
-        await self.event(contact=NS(user_id=42, phone_number="+12025550123"))
-        token = self.user.user_data["token"]
-        await self.event("name:" + token)
-        await self.event(text="نام جدید")
-        await self.event("send:" + token)
+        await self.sale("begin")
+        await self.sale(contact=NS(user_id=42, phone_number="+12025550123"))
+        token = self.sales.user_data["application"]["token"]
+        await self.sale("name:" + token)
+        await self.sale(text="نام جدید")
+        await self.sale("send:" + token)
         self.assertIsNone(self.store.latest(42))
+        self.sales.bot.send_message.side_effect = Forbidden("blocked")
         self.bot.send_message.side_effect = Forbidden("unavailable")
-        await self.event("send:" + self.user.user_data["token"])
+        await self.sale("send:" + self.sales.user_data["application"]["token"])
         self.assertEqual(self.store.latest(42)["name"], "نام جدید")
         await self.event("approve:1", 11, self.admin)
         self.credit(200000)

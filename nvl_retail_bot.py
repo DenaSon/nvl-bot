@@ -22,6 +22,7 @@ import nvl_retail_receipts as receipts
 import nvl_retail_redelivery as redelivery
 import nvl_retail_guides as guides
 import nvl_retail_changes as changes
+import nvl_retail_signup as signup
 
 _NAMESPACE = uuid.UUID("61ccda5a-9b07-4c5d-82b5-95694f85da5b")
 _TYPES = {"ssh": "SSH", "v2ray": "V2Ray نامحدود", "v2ray_vol": "V2Ray حجمی"}
@@ -72,11 +73,13 @@ WELCOME = ("<b>🛍 فروشگاه VPN نِوِل</b>\n\n"
            "برای شروع، گزینه موردنظر را انتخاب کنید.")
 
 
-def menu():
+def menu(*, applications=False):
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🛒 خرید اشتراک", style="success", callback_data="retail:catalog")],
         [InlineKeyboardButton("📦 اشتراک‌های من", style="primary", callback_data="retail:services"),
          InlineKeyboardButton("📋 سفارش‌های من", style="primary", callback_data="retail:orders")],
+        *([[InlineKeyboardButton("🤝 درخواست نمایندگی", callback_data="apply:begin"),
+            InlineKeyboardButton("پیگیری درخواست", callback_data="apply:status")]] if applications else []),
         [InlineKeyboardButton("📚 راهنما", callback_data="retail:help")],
     ])
 
@@ -241,6 +244,7 @@ class RetailUI:
                  change_checkout_types=(), redelivery_enabled=False):
         if preview_orders and receipt_checkout:
             raise ValueError("preview and real checkout cannot run together")
+        self.intake = signup.RetailSignup() if receipt_checkout else None
         self.path = path
         self.preview_orders = preview_orders
         self.receipt_checkout = receipt_checkout
@@ -274,15 +278,21 @@ class RetailUI:
     async def read(self, fn, **kwargs):
         return await asyncio.to_thread(db_call, self.path, fn, **kwargs)
 
+    def menu(self):
+        return menu(applications=self.intake is not None)
+
     async def start(self, update, context):
         if private_user(update) is None:
             return
         if context is not None:
             context.user_data.pop("receipt_order",None)
             context.user_data.pop("change_offer",None)
+            await signup.dismiss(update.effective_message, context.user_data)
+            if self.intake and getattr(context, "args", None) and context.args[0].startswith("ref_"):
+                return await self.intake.handle(update, context)
         await update.effective_message.reply_text(
             WELCOME, parse_mode="HTML",
-            reply_markup=menu())
+            reply_markup=self.menu())
 
     async def callback(self, update, context):
         q = update.callback_query
@@ -295,9 +305,10 @@ class RetailUI:
         # A receipt is only associated with the explicitly selected order.
         if context is not None:
             context.user_data.pop("receipt_order",None)
+            await signup.dismiss(q.message, context.user_data)
         try:
             if data == "retail:home":
-                await q.edit_message_text(WELCOME, parse_mode="HTML", reply_markup=menu())
+                await q.edit_message_text(WELCOME, parse_mode="HTML", reply_markup=self.menu())
                 return
             if data in ("retail:help","retail:help:ssh","retail:help:v2ray"):
                 kind=data.split(":")[-1] if data!="retail:help" else None
@@ -359,7 +370,7 @@ class RetailUI:
                 oid=data.removeprefix("retail:order:")
                 order=await self.read(customer_order_detail,telegram_user_id=uid,order_id=oid)
                 if order is None:
-                    await q.edit_message_text("سفارش در دسترس نیست.",reply_markup=menu())
+                    await q.edit_message_text("سفارش در دسترس نیست.",reply_markup=self.menu())
                     return
                 buttons=[]
                 notice=""
@@ -400,7 +411,7 @@ class RetailUI:
                 if not source or not self.change_enabled(uid, source["service_type"]):
                     raise ValueError("change unavailable")
                 if not await self.read(receipts.card):
-                    await q.edit_message_text("پرداخت فعلاً در دسترس نیست.", reply_markup=menu())
+                    await q.edit_message_text("پرداخت فعلاً در دسترس نیست.", reply_markup=self.menu())
                     return
                 visible = options[page*8:page*8+8]
                 nonce = uuid.uuid4().hex[:16]
@@ -434,7 +445,7 @@ class RetailUI:
                 if not source or not self.change_enabled(uid, source["service_type"]):
                     raise ValueError("change unavailable")
                 if not await self.read(receipts.card):
-                    await q.edit_message_text("پرداخت فعلاً در دسترس نیست.", reply_markup=menu())
+                    await q.edit_message_text("پرداخت فعلاً در دسترس نیست.", reply_markup=self.menu())
                     return
                 oid = change_order_id(uid, source_id, option_id, nonce)
                 await self.read(changes.create_change_order, telegram_user_id=uid,
@@ -469,7 +480,7 @@ class RetailUI:
             if data.startswith("retail:resend:"):
                 oid=data.removeprefix("retail:resend:")
                 if not self.can_redeliver(uid):
-                    await q.edit_message_text("درخواست در دسترس نیست.",reply_markup=menu())
+                    await q.edit_message_text("درخواست در دسترس نیست.",reply_markup=self.menu())
                     return
                 result=await self.read(redelivery.request,telegram_user_id=uid,order_id=oid)
                 message={"QUEUED":"درخواست ارسال اطلاعات اتصال ثبت شد.",
@@ -482,7 +493,7 @@ class RetailUI:
                 oid = data.removeprefix("retail:cancel:")
                 changed = await self.read(store.cancel_order, telegram_user_id=uid, order_id=oid)
                 await q.edit_message_text("سفارش لغو شد." if changed else "سفارش قابل لغو نیست.",
-                                          reply_markup=menu())
+                                          reply_markup=self.menu())
                 return
             if data.startswith("retail:receipt:"):
                 oid = data.removeprefix("retail:receipt:")
@@ -505,7 +516,7 @@ class RetailUI:
                     plans = await self.read(store.catalog)
                     plan = next((p for p in plans if p["id"] == pid), None)
                     if plan is None or plan["price_toman"] is None:
-                        await q.edit_message_text("پلن در دسترس نیست.", reply_markup=menu())
+                        await q.edit_message_text("پلن در دسترس نیست.", reply_markup=self.menu())
                         return
                     buttons = []
                     if self.preview_orders or self.receipt_checkout:
@@ -517,11 +528,11 @@ class RetailUI:
                         parse_mode="HTML",reply_markup=InlineKeyboardMarkup(buttons))
                     return
                 if not self.preview_orders and not self.receipt_checkout:
-                    await q.edit_message_text("ثبت سفارش هنوز فعال نیست.", reply_markup=menu())
+                    await q.edit_message_text("ثبت سفارش هنوز فعال نیست.", reply_markup=self.menu())
                     return
                 oid = preview_order_id(uid, q.message.message_id, pid, nonce)
                 if self.receipt_checkout and not await self.read(receipts.card):
-                    await q.edit_message_text("پرداخت فعلاً در دسترس نیست.",reply_markup=menu())
+                    await q.edit_message_text("پرداخت فعلاً در دسترس نیست.",reply_markup=self.menu())
                     return
                 order = await self.read(store.create_order, telegram_user_id=uid,
                                         product_id=pid, order_id=oid,
@@ -533,28 +544,28 @@ class RetailUI:
                 await q.edit_message_text(
                     plan_text(order) + "\n\nسفارش آزمایشی ثبت شد؛ مبلغی دریافت نمی‌شود."
                     if order["state"] == "PENDING_PAYMENT" else "این سفارش قبلاً لغو شده است.",
-                    parse_mode="HTML",reply_markup=menu())
+                    parse_mode="HTML",reply_markup=self.menu())
                 return
-            await q.edit_message_text("گزینه معتبر نیست.", reply_markup=menu())
+            await q.edit_message_text("گزینه معتبر نیست.", reply_markup=self.menu())
         except (ValueError, core.OperationConflict):
-            await q.edit_message_text("درخواست معتبر نیست یا پلن در دسترس نیست.", reply_markup=menu())
+            await q.edit_message_text("درخواست معتبر نیست یا پلن در دسترس نیست.", reply_markup=self.menu())
         except (sqlite3.Error, RuntimeError):
-            await q.edit_message_text("فروشگاه موقتاً در دسترس نیست.", reply_markup=menu())
+            await q.edit_message_text("فروشگاه موقتاً در دسترس نیست.", reply_markup=self.menu())
 
 
     async def receipt_prompt(self,q,context,uid,oid):
         if not self.receipt_checkout:
-            await q.edit_message_text("ارسال رسید فعال نیست.",reply_markup=menu())
+            await q.edit_message_text("ارسال رسید فعال نیست.",reply_markup=self.menu())
             return
         order = await self.read(receipts.order,telegram_user_id=uid,order_id=oid)
         card = await self.read(receipts.card)
         if (not self.can_pay(uid, order) or not card or order["checkout_mode"]!="LIVE"
                 or order["state"]!="PENDING_PAYMENT" or order["payment_state"]!="UNPAID"
                 or order["checkout_id"] is not None or context is None):
-            await q.edit_message_text("سفارش قابل پرداخت نیست.",reply_markup=menu())
+            await q.edit_message_text("سفارش قابل پرداخت نیست.",reply_markup=self.menu())
             return
         if order["receipt_state"]=="PENDING":
-            await q.edit_message_text("رسید این سفارش در انتظار بررسی است. دوباره پرداخت نکنید.",reply_markup=menu())
+            await q.edit_message_text("رسید این سفارش در انتظار بررسی است. دوباره پرداخت نکنید.",reply_markup=self.menu())
             return
         context.user_data["receipt_order"] = oid
         await q.edit_message_text(
@@ -574,7 +585,7 @@ class RetailUI:
         msg=update.effective_message
         oid=context.user_data.get("receipt_order")
         if not oid:
-            await msg.reply_text("ابتدا سفارش را از بخش سفارش‌های من انتخاب کنید.",reply_markup=menu())
+            await msg.reply_text("ابتدا سفارش را از بخش سفارش‌های من انتخاب کنید.",reply_markup=self.menu())
             return
         try:
             order = await self.read(receipts.order, telegram_user_id=uid, order_id=oid)
@@ -590,10 +601,10 @@ class RetailUI:
             await self.read(receipts.submit,telegram_user_id=uid,order_id=oid,
                             file_unique_id=photo.file_unique_id,photo=data)
         except (ValueError,core.OperationConflict):
-            await msg.reply_text("رسید قابل ثبت نیست؛ سفارش و تصویر را بررسی کنید.",reply_markup=menu())
+            await msg.reply_text("رسید قابل ثبت نیست؛ سفارش و تصویر را بررسی کنید.",reply_markup=self.menu())
             return
         except (sqlite3.Error,RuntimeError,OSError,TelegramError):
-            await msg.reply_text("ثبت رسید موقتاً در دسترس نیست.",reply_markup=menu())
+            await msg.reply_text("ثبت رسید موقتاً در دسترس نیست.",reply_markup=self.menu())
             return
         context.user_data.pop("receipt_order",None)
         await msg.reply_text("رسید ثبت شد و در انتظار بررسی است.",
@@ -621,6 +632,10 @@ def build_application(token, path, *, preview_orders=False, receipt_checkout=Fal
     app = builder.build()
     app.add_handler(CommandHandler("start", ui.start))
     app.add_handler(CallbackQueryHandler(ui.callback, pattern=r"^retail:"))
+    if ui.intake:
+        app.add_handler(CallbackQueryHandler(ui.intake.handle, pattern=r"^apply:"))
+        app.add_handler(CommandHandler("cancel", ui.intake.handle))
+        app.add_handler(MessageHandler(filters.CONTACT | (filters.TEXT & ~filters.COMMAND), ui.intake.handle))
     app.add_handler(MessageHandler(filters.PHOTO,ui.photo))
     return app
 

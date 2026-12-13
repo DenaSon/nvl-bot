@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 from telegram.error import Forbidden
 
 import nvl_daily_business
-from nvl_agent_applications import Applications, Unavailable, install_schema
+from nvl_agent_applications import Applications, Unavailable, install_schema, mark_funded, needs_credit, validate_payment_owner
 from nvl_agent_signup import Signup
 from nvl_superadmin_access import active_superadmin_ids, is_private_superadmin
 
@@ -23,6 +23,7 @@ class Database:
         self.path = str(Path(tmp.name) / "test.db")
         with self.connect() as db:
             db.executescript("""
+                CREATE TABLE receipts(agent_id INTEGER, status TEXT);
                 CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);
                 CREATE TABLE bot_access(telegram_id INTEGER,role TEXT,active INTEGER);
                 INSERT INTO bot_access VALUES(11,'super_admin',1),(12,'super_admin',1),
@@ -42,11 +43,85 @@ class Database:
         with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             yield db
 
+    def credit(self, amount, aid=2):
+        with self.connect() as db:
+            db.execute("UPDATE agents SET balance=balance+? WHERE id=?", (amount, aid))
+            mark_funded(db, aid)
+
     def submit(self, uid=42, parent=0):
         return self.store.submit(uid, "name", "+12025550123", parent)["id"]
 
 
 class StoreTests(Database, unittest.TestCase):
+    def test_minimum_snapshot_and_legacy_migration(self):
+        with self.connect() as db:
+            for column in ("minimum", "funded_at", "waived_by"):
+                db.execute("ALTER TABLE agent_applications DROP COLUMN " + column)
+            db.execute("""INSERT INTO agent_applications(telegram_id,name,phone,parent_name,status,created_at)
+                          VALUES(100,'legacy','12345678','','pending',1)""")
+            install_schema(db)
+            install_schema(db)
+        self.assertEqual(self.store.latest(100)["minimum"], 0)
+        self.assertEqual(self.store.quote(0), 200000)
+        self.submit()
+        self.store.policy(11, "minimum", 350000)
+        self.assertEqual(self.store.latest(42)["minimum"], 200000)
+        self.assertEqual(self.store.quote(0), 350000)
+        with self.assertRaises(Unavailable):
+            self.store.submit(43, "name", "+12025550123", 0, quoted=200000)
+
+    def test_settings_access_channels_and_exemptions(self):
+        for actor in (13, 14, 101):
+            with self.assertRaises(Unavailable):
+                self.store.policy(actor, "minimum", 1)
+        self.store.policy(11, "referred", "0")
+        self.assertEqual(self.store.quote(1), 0)
+        self.assertEqual(self.store.quote(0), 200000)
+        rid = self.submit()
+        self.store.policy(11, "required", "0")
+        self.assertEqual(self.store.quote(0), 0)
+        self.assertTrue(needs_credit(self.store.review(11, rid, "approve")))
+        with self.assertRaises(Unavailable):
+            self.store.review(14, rid, "waive")
+        self.assertEqual(self.store.review(12, rid, "waive")["waived_by"], 12)
+        self.store.activate(42, rid, "hash")
+
+    def test_receipt_keeps_original_payment_after_balance_change(self):
+        rid = self.submit()
+        self.store.review(11, rid, "approve")
+        aid, amount = self.store.due(42, rid)
+        self.assertEqual(amount, 200000)
+        self.credit(10000)
+        with self.connect() as db:
+            db.row_factory = sqlite3.Row
+            validate_payment_owner(db, 42, rid, aid)
+            with self.assertRaises(Unavailable):
+                validate_payment_owner(db, 43, rid, aid)
+            db.execute("INSERT INTO receipts VALUES(2,'pending')")
+            with self.assertRaises(Unavailable):
+                validate_payment_owner(db, 42, rid, aid)
+
+    def test_partial_credit_pending_receipt_and_one_time_gate(self):
+        rid = self.submit(parent=1)
+        self.store.review(11, rid, "approve")
+        self.credit(199999)
+        with self.assertRaises(Unavailable):
+            self.store.activate(42, rid, "hash")
+        with self.assertRaises(Unavailable):
+            self.store.due(43, rid)
+        self.assertEqual(self.store.due(42, rid), (2, 1))
+        with self.connect() as db:
+            db.execute("INSERT INTO receipts VALUES(2,'pending')")
+        with self.assertRaises(Unavailable):
+            self.store.due(42, rid)
+        self.credit(1)
+        self.assertEqual(self.store.latest(42)["balance"], 200000)
+        self.store.activate(42, rid, "hash")
+        self.credit(-150000)
+        self.assertFalse(needs_credit(self.store.latest(42)))
+        self.assertEqual(self.store.latest(42)["balance"], 50000)
+
+
     def test_submit_once_then_concurrent_decisions_create_only_one_account(self):
         rid = self.submit(parent=1)
         with self.assertRaises(Unavailable):
@@ -70,6 +145,7 @@ class StoreTests(Database, unittest.TestCase):
         self.store.review(11, rid, "approve")
         with self.assertRaises(Unavailable):
             self.store.activate(43, rid, "hash")
+        self.credit(200000)
         self.store.activate(42, rid, "hash")
         with self.assertRaises(Unavailable):
             self.store.activate(42, rid, "another")
@@ -79,6 +155,7 @@ class StoreTests(Database, unittest.TestCase):
     def test_brand_required_before_inviting(self):
         rid = self.submit()
         aid = self.store.review(11, rid, "approve")["agent_id"]
+        self.credit(200000)
         self.store.activate(42, rid, "digest")
         with self.assertRaises(Unavailable):
             self.store.invite_code(aid, 42)
@@ -155,6 +232,34 @@ class TelegramTests(Database, unittest.IsolatedAsyncioTestCase):
         await self.ui.handle(update, ctx or self.user)
         return update
 
+    async def test_change_amount_in_bot_and_recheck_identity(self):
+        await self.event("amount", 11, self.admin)
+        await self.event(uid=11, ctx=self.admin, text="-500")
+        self.assertEqual(self.store.quote(0), 200000)
+        await self.event(uid=11, ctx=self.admin, text="۳۵۰٬۰۰۰")
+        self.assertEqual(self.store.quote(0), 350000)
+        await self.event("amount", 11, self.admin)
+        with self.connect() as db:
+            db.execute("UPDATE bot_access SET active=0 WHERE telegram_id=11")
+        await self.event(uid=11, ctx=self.admin, text="1000")
+        self.assertEqual(self.store.quote(0), 350000)
+
+    async def test_payment_uses_shortfall_and_blocks_early_password(self):
+        self.ui.payment = AsyncMock()
+        self.submit()
+        await self.event("approve:1", 11, self.admin)
+        self.credit(50000)
+        await self.event("activate:1")
+        self.assertNotEqual(self.user.user_data["state"], "JOIN_PASSWORD")
+        await self.event("pay:1")
+        self.assertEqual(self.ui.payment.await_args.args[2], 150000)
+        self.assertEqual(self.ui.payment.await_args.kwargs["signup"], (1, 2))
+        self.credit(150000)
+        await self.event("pay:1")
+        self.ui.payment.assert_awaited_once()
+        await self.event("activate:1")
+        self.assertEqual(self.user.user_data["state"], "JOIN_PASSWORD")
+
     async def test_invite_to_first_login(self):
         reseller = NS(user_data=dict(logged_in=True, role="agent", agent_id=1), bot=self.bot)
         invitation = await self.event("invite", 101, reseller)
@@ -172,6 +277,7 @@ class TelegramTests(Database, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.latest(42)["parent_id"], 1)
         await self.event("approve:1", 11, self.admin)
         self.assertEqual(self.bot.send_message.await_args.kwargs["chat_id"], 42)
+        self.credit(200000)
         await self.event("activate:1")
         password = await self.event(text="test-long-password")
         password.message.delete.assert_awaited_once()
@@ -190,6 +296,7 @@ class TelegramTests(Database, unittest.IsolatedAsyncioTestCase):
         await self.event("send:" + self.user.user_data["token"])
         self.assertEqual(self.store.latest(42)["name"], "نام جدید")
         await self.event("approve:1", 11, self.admin)
+        self.credit(200000)
         self.user.user_data.clear()
         status = await self.event("status")
         kb = status.message.reply_text.await_args.kwargs["reply_markup"]
@@ -199,6 +306,7 @@ class TelegramTests(Database, unittest.IsolatedAsyncioTestCase):
         rid = self.submit()
         self.store.review(11, rid, "approve")
         # Simulate a restart between the activation commit and the first reply.
+        self.credit(200000)
         aid, username = self.store.activate(42, rid, "digest")
         status = await self.event("status")
         reply = status.message.reply_text.await_args

@@ -83,6 +83,40 @@ class DirectTeamReportTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT balance FROM agents WHERE id=2").fetchone()[0],900)
         self.assertEqual(self.db.execute("SELECT service_type,operation FROM nvl_business_events").fetchone(),("ssh","create"))
 
+    def test_network_hub_hides_card_without_permission(self):
+        report = self.report()
+        text, keys = business.render_direct_team(report, view="home")
+        callbacks = {cb for group in keys for _,cb in group}
+        self.assertIn("mysubs_30d_1", callbacks)
+        self.assertIn("join:invite", callbacks)
+        self.assertNotIn("nav:agent_card", callbacks)
+        _, keys = business.render_direct_team(report, view="home", card_allowed=True)
+        self.assertIn("nav:agent_card", {cb for group in keys for _,cb in group})
+
+    def test_detail_rejects_non_direct_members_and_escapes_names(self):
+        self.db.execute("UPDATE agents SET name='<Child & test>' WHERE id=2")
+        report = self.report()
+        text, keys = business.render_direct_team(report,view="detail",child_id=2,page=1)
+        self.assertIn("&lt;Child &amp; test&gt;", text)
+        self.assertIn("team_list_all_1", {cb for group in keys for _,cb in group})
+        for aid in (1,3,4,999):
+            text, keys = business.render_direct_team(report,view="detail",child_id=aid)
+            self.assertIn("نیست", text)
+            self.assertEqual(keys, [[("🔙 شبکه نمایندگان","nav:agent_team")]])
+
+    def test_paginated_list_and_overview(self):
+        for aid in range(10,17):
+            self.db.execute("INSERT INTO agents VALUES(?,1,?,?,0,0)", (aid, f"Agent {aid}",f"u{aid}"))
+        report = self.report("30d")
+        text, keys = business.render_direct_team(report,view="overview")
+        self.assertIn("team_list_30d_1", {cb for group in keys for _,cb in group})
+        text, keys = business.render_direct_team(report,view="list",page=999)
+        callbacks = {cb for group in keys for _,cb in group}
+        self.assertIn("team_list_30d_1", callbacks)
+        self.assertIn("team_detail_30d_2_16", callbacks)
+        self.assertNotIn("team_detail_30d_2_2", callbacks)
+        self.assertTrue(all(len(cb.encode()) <= 64 for cb in callbacks))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 TEHRAN = ZoneInfo("Asia/Tehran")
 UTC = timezone.utc
 TYPES = frozenset({
-    "AGENT_CREATED", "BANK_TOPUP", "MANUAL_TOPUP",
+    "AGENT_CREATED", "BANK_TOPUP", "MANUAL_TOPUP", "PARTNER_TRANSFER",
     "PURCHASE", "PURCHASE_REFUND", "MANUAL_DEDUCT",
     "REFERRAL_COMMISSION", "AGENT_CASHBACK", "WITHDRAWABLE_TRANSFER",
     "WITHDRAWAL_REQUEST", "WITHDRAWAL_PAID", "WITHDRAWAL_CANCELLED",
@@ -144,13 +144,15 @@ def summarize(conn, day, *, now=None):
         counts[kind] += 1
         if kind == "PURCHASE" and agent_id:
             buyers.add(agent_id)
-        if kind in ("BANK_TOPUP", "MANUAL_TOPUP") and agent_id:
+        if kind in ("BANK_TOPUP", "MANUAL_TOPUP", "PARTNER_TRANSFER") and agent_id:
             topuppers.add(agent_id)
         if kind == "BANK_TOPUP":
             if card_owner is None:
                 central_bank += value
             else:
                 partner_bank += value
+        elif kind == "PARTNER_TRANSFER":
+            partner_bank += value
     started = conn.execute(
         "SELECT value FROM nvl_business_metadata WHERE key='started_at_utc'"
     ).fetchone()
@@ -163,7 +165,7 @@ def summarize(conn, day, *, now=None):
         "totals": total, "buyers": len(buyers),
         "topuppers": len(topuppers), "central_bank": central_bank,
         "partner_bank": partner_bank,
-        "wallet_topups": total["BANK_TOPUP"] + total["MANUAL_TOPUP"],
+        "wallet_topups": total["BANK_TOPUP"] + total["MANUAL_TOPUP"] + total["PARTNER_TRANSFER"],
         "net_purchases": total["PURCHASE"] - total["PURCHASE_REFUND"],
     }
 
@@ -196,6 +198,7 @@ def render_report(summary, *, previous=None, label=None, preview=False):
         "💳 <b>افزایش اعتبار نمایندگان</b>",
         f"• واریزی بانکی تأییدشده: <b>{_money(totals['BANK_TOPUP'])}</b> تومان",
         f"• شارژ دستی مدیر (غیرنقدی/نامشخص): <b>{_money(totals['MANUAL_TOPUP'])}</b> تومان",
+        f"• انتقال اعتبار نمایندگان (بدون ایجاد اعتبار جدید): <b>{_money(totals['PARTNER_TRANSFER'])}</b> تومان",
         f"• مجموع شارژ کیف پول: <b>{_money(summary['wallet_topups'])}</b> تومان",
         "",
         "🏦 <b>تفکیک وجوه بانکی</b>",
@@ -254,6 +257,7 @@ def render_rich_report(summary, *, previous=None, label=None, preview=False):
         ("بازگشت اعتبار خرید", f"{_money(totals['PURCHASE_REFUND'])} تومان"),
         ("واریز بانکی تأییدشده", f"{_money(totals['BANK_TOPUP'])} تومان"),
         ("شارژ دستی مدیر", f"{_money(totals['MANUAL_TOPUP'])} تومان"),
+        ("انتقال اعتبار نمایندگان", f"{_money(totals['PARTNER_TRANSFER'])} تومان"),
         ("واریز به کارت نمایندگان", f"{_money(summary['partner_bank'])} تومان"),
     ]
     blocks = [
@@ -286,7 +290,7 @@ def render_rich_report(summary, *, previous=None, label=None, preview=False):
             {
                 "type": "paragraph",
                 "text": (
-                    "واریز به کارت نمایندگان، ورودی حساب مرکزی نیست. "
+                    "واریز به کارت نمایندگان، ورودی حساب مرکزی نیست. انتقال اعتبار نمایندگان اعتبار جدید ایجاد نمی‌کند. "
                     "شارژ دستی الزاماً دریافت وجه نقدی نیست. "
                     "خرید با کیف پول دوباره ورودی نقدی حساب نمی‌شود. "
                     "فروش مستقیم مدیر بدون ثبت دریافت وجه منظور نشده است."

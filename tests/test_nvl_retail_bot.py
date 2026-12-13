@@ -36,6 +36,22 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
     def orders(self, user=123):
         return bot.db_call(self.path, store.customer_orders, telegram_user_id=user)
 
+    async def test_live_signup_menu_and_referral(self):
+        ui = bot.RetailUI(self.path, receipt_checkout=True)
+        update = self.update(None)
+        update.callback_query = None
+        update.effective_message = SimpleNamespace(reply_text=AsyncMock(), text="/start")
+        ctx = SimpleNamespace(user_data={}, args=[])
+        await ui.start(update, ctx)
+        keyboard = update.effective_message.reply_text.await_args.kwargs["reply_markup"]
+        self.assertIn("apply:begin", str(keyboard))
+        self.assertIn("apply:status", str(keyboard))
+        self.assertNotIn("apply:", str(self.ui.menu()))
+        ctx.args = ["ref_ABCD"]
+        ui.intake.handle = AsyncMock()
+        await ui.start(update, ctx)
+        ui.intake.handle.assert_awaited_once_with(update, ctx)
+
     async def test_catalog_and_plan_preview(self):
         update = self.update("retail:catalog:v2ray:0")
         await self.ui.callback(update, None)

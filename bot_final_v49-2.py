@@ -9035,7 +9035,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_auth(context):
         await nvl_agent_signup.dismiss_contact(update, context)
         context.user_data.clear(); context.user_data['state'] = 'LOGIN_USER'
-        if context.args and context.args[0].startswith("ref_"):
+        if context.args and (context.args[0].startswith("ref_") or context.args[0] == "agent_status"):
             return await _signup.handle(update, context)
         await require_login(update)
     else: 
@@ -32833,6 +32833,11 @@ async def _post_init(app):
                  build_delivery=_build_retail_ssh_delivery)
         except Exception as exc:
             log.error("RETAIL_STAGE_UNAVAILABLE (%s)", type(exc).__name__)
+    if app.bot_data.get("retail_sender"):
+        try:
+            await _signup.start(app, app.bot_data["retail_sender"], ACCOUNTANT_IDS)
+        except Exception as exc:
+            log.error("RETAIL_SIGNUP_UNAVAILABLE (%s)", type(exc).__name__)
     if app.bot_data.get("retail_admin_path"):
         try:
             from nvl_retail_notifications import start, admin_tick
@@ -32890,6 +32895,7 @@ async def _post_init(app):
     app.bot_data['weekly_accounting_task'] = asyncio.create_task(_weekly_accounting_report_loop(app))
 
 async def _cd_post_stop(app):
+    await _signup.stop()
     if app.bot_data.get("retail_stage_task"):
         try:
             from nvl_retail_runtime import stop_stage
@@ -32982,7 +32988,7 @@ if __name__ == '__main__':
             log.error("RETAIL_ADMIN_UNAVAILABLE")
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
     app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
-    app.add_handler(MessageHandler(filters.CONTACT, _signup.handle))
+
     app.add_handler(CallbackQueryHandler(_signup.handle, pattern=r"^join:"))
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_error_handler(error_handler)

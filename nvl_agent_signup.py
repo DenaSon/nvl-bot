@@ -4,24 +4,23 @@ import contextlib
 import logging
 import math
 import re
-import secrets
 import sqlite3
 import time
 from html import escape
 from urllib.parse import quote
 
-from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
-                      ReplyKeyboardMarkup, ReplyKeyboardRemove)
+from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardRemove)
 from telegram.error import TelegramError
 
 from nvl_agent_applications import (CHANNELS, COOLDOWN, CREDIT_FLAGS, PAGE_SIZE,
                                     REASONS, Unavailable, needs_credit)
 
+from nvl_retail_signup import credit_note, result_card, serve
+from nvl_superadmin_access import is_revoked_principal
+
 log = logging.getLogger(__name__)
-CANCEL = "انصراف از ثبت‌نام"
 LOGIN = ("🔐 ورود به پنل", "join:login")
 TRACK = ("📋 پیگیری درخواست", "join:status")
-APPLY = ("🤝 درخواست نمایندگی", "join:apply")
 INBOX = ("📥 درخواست‌های نمایندگی", "join:queue:0")
 LABELS = {"pending": "⏳ در انتظار بررسی", "approved": "✅ تأیید شد", "rejected": "❌ رد شد"}
 EXPIRED = "این مرحله منقضی شده. دوباره /start را بزنید."
@@ -38,10 +37,6 @@ def private(update):
             and update.effective_chat.id == update.effective_user.id)
 
 
-def display_name(name):
-    return " ".join("".join(c for c in name if c.isprintable() or c == "‌").split())[:80]
-
-
 async def dismiss_contact(update, context):
     if private(update) and context.user_data.get("state") == "JOIN_CONTACT":
         await update.effective_message.reply_text("ثبت‌نام لغو شد.", reply_markup=ReplyKeyboardRemove())
@@ -49,14 +44,7 @@ async def dismiss_contact(update, context):
 
 async def welcome(message):
     await message.reply_text("به پنل NVL خوش آمدید.\nبرای ورود، نام کاربری‌تان را بفرستید.",
-                             reply_markup=markup([LOGIN], [APPLY, TRACK]))
-
-
-def credit_note(amount):
-    if not amount:
-        return "شارژ اولیه الزامی نیست."
-    return (f"حداقل شارژ پس از تأیید — {amount:,} تومان\n"
-            "تمام مبلغ در کیف پول شما قابل استفاده است.")
+                             reply_markup=markup([LOGIN, TRACK]))
 
 
 def credit_settings(amount, flags):
@@ -100,7 +88,7 @@ def review_card(row):
 
 def status_card(row):
     if not row:
-        return "هنوز درخواستی ثبت نکرده‌اید.", markup([APPLY], [LOGIN])
+        return "هنوز درخواستی ثبت نکرده‌اید.", markup([LOGIN])
     text = f"درخواست نمایندگی #{row['id']}\n{LABELS[row['status']]}"
     if needs_credit(row):
         if row["balance"] is None:
@@ -122,7 +110,7 @@ def status_card(row):
         return text, markup([LOGIN])
     if row["status"] == "rejected":
         text += "\n" + row["reason"] + "\n۷ روز پس از رد درخواست می‌توانید دوباره اقدام کنید."
-        return text, markup([APPLY], [LOGIN])
+        return text, markup([LOGIN])
     return text, markup([LOGIN], [TRACK] if row["status"] == "pending" else [])
 
 
@@ -137,14 +125,17 @@ async def notify(bot, uid, card):
     return True
 
 
-async def summary(message, data):
-    token = secrets.token_hex(6)
-    data.update(state="JOIN_REVIEW", token=token)
-    await message.reply_text(
-        f"نام — {data['name']}\nشماره — {data['phone']}\nمعرف — {data['parent']}\n\n"
-        f"{credit_note(data['minimum'])}\nاین اطلاعات برای بررسی به مدیر ارسال می‌شود.",
-        reply_markup=markup([("✅ ثبت درخواست", "join:send:" + token)],
-                            [("ویرایش نام", "join:name:" + token), ("انصراف", "join:cancel")]))
+def storefront_status(row, panel):
+    if not row:
+        return {"text": "هنوز درخواستی ثبت نکرده‌اید."}
+    status = row["status"]
+    text = f"درخواست نمایندگی #{row['id']}\n{LABELS[status]}"
+    if status == "approved":
+        return {"text": text + "\nبرای ادامه وارد پنل نمایندگی شوید.",
+                "approved": True, "panel": panel}
+    if status == "rejected":
+        text += f"\n{row['reason']}\n۷ روز پس از رد درخواست می‌توانید دوباره اقدام کنید."
+    return {"text": text, "pending": status == "pending"}
 
 
 class Signup:
@@ -155,6 +146,62 @@ class Signup:
         self.hash_password = hash_password
         self.login = login
         self.payment = payment
+        self.retail = None
+        self.server = None
+
+    async def start(self, app, retail, reserved):
+        async def receive(payload):
+            return await self.intake(app.bot, payload, reserved, app.create_task)
+        self.server = await serve(receive)
+        self.retail = retail
+
+    async def stop(self):
+        if self.server:
+            self.server.close()
+            await self.server.wait_closed()
+        self.server = self.retail = None
+
+    async def intake(self, bot, payload, reserved=(), schedule=None):
+        """Only quote, submit and report status. Identity comes from the private storefront."""
+        try:
+            uid, op = payload["uid"], payload["op"]
+            if (type(uid) is not int or not 0 < uid < 2**53 or is_revoked_principal(uid)
+                    or uid in reserved or uid in await asyncio.to_thread(self.recipients)):
+                raise Unavailable("این حساب امکان ثبت درخواست ندارد.")
+            row = await asyncio.to_thread(self.store.latest, uid)
+            if op == "status" or (row and (row["status"] != "rejected"
+                                          or row["reviewed_at"] + COOLDOWN > time.time())):
+                return storefront_status(row, bot.username)
+            code = payload.get("code")
+            if code is not None and not re.fullmatch(r"[a-zA-Z0-9_-]{1,60}", code):
+                raise Unavailable("لینک دعوت معتبر نیست.")
+            pid, parent = await asyncio.to_thread(self.store.inviter, uid, code)
+            if op == "begin":
+                return dict(parent_id=pid, parent=parent, minimum=await asyncio.to_thread(self.store.quote, pid))
+            if (op != "send" or pid != payload["parent_id"] or type(payload["minimum"]) is not int
+                    or not isinstance(payload["name"], str) or not isinstance(payload["phone"], str)):
+                raise Unavailable(EXPIRED)
+            row = await asyncio.to_thread(self.store.submit, uid, payload["name"], payload["phone"],
+                                          pid, payload["minimum"])
+            # A slow Telegram recipient must not delay the storefront after commit.
+            if schedule:
+                schedule(self._announce(bot, row))
+            else:
+                await self._announce(bot, row)
+            return storefront_status(row, bot.username)
+        except Unavailable as exc:
+            return {"text": str(exc)}
+        except (ValueError, KeyError, TypeError, sqlite3.Error):
+            return {"text": "درخواست قابل بررسی نیست. وضعیت را دوباره بررسی کنید."}
+
+    async def _announce(self, bot, row):
+        for recipient in await asyncio.to_thread(self.recipients):
+            await notify(bot, recipient, review_card(row))
+
+    def retail_url(self, code):
+        if not self.retail:
+            raise Unavailable("ارتباط با فروشگاه برقرار نیست. بعداً تلاش کنید.")
+        return f"https://t.me/{self.retail.username}?start=ref_{code}"
 
     async def handle(self, update, context):
         if not private(update):
@@ -179,7 +226,7 @@ class Signup:
             if data.get("logged_in"):
                 if action == "invite" and data.get("role") == "agent":
                     code = await asyncio.to_thread(self.store.invite_code, data.get("agent_id"), uid)
-                    url = f"https://t.me/{context.bot.username}?start=ref_{code}"
+                    url = self.retail_url(code)
                     share = "https://t.me/share/url?url=" + quote(url, safe="")
                     await query.edit_message_text(
                         f"🔗 لینک دعوت شما\n\n{url}\n\nپس از تأیید مدیر، نماینده به زیرمجموعه شما اضافه می‌شود.",
@@ -208,19 +255,16 @@ class Signup:
                 text, keyboard = credit_settings(*policy)
                 await message.reply_text("✅ ذخیره شد.\n" + text, reply_markup=keyboard)
             return
-        elif message.contact:
-            if data.get("state") != "JOIN_CONTACT":
-                return
-            if message.contact.user_id != uid:
-                raise Unavailable("شماره خودتان را با دکمه ارسال شماره بفرستید.")
-            phone = message.contact.phone_number
-            if not re.fullmatch(r"\+?[0-9]{7,15}", phone):
-                raise Unavailable("شماره تماس معتبر نیست.")
-            data["phone"] = phone
-            await message.reply_text("📋 بررسی درخواست نمایندگی", reply_markup=ReplyKeyboardRemove())
-            return await summary(message, data)
         elif context.args and context.args[0].startswith("ref_"):
-            return await self._apply(update, data, context.args[0][4:])
+            code = context.args[0][4:]
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,60}", code):
+                raise Unavailable("لینک دعوت معتبر نیست.")
+            return await message.reply_text("برای ثبت درخواست، لینک دعوت را در فروشگاه باز کنید.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ادامه در فروشگاه", url=self.retail_url(code))]]))
+        elif context.args and context.args[0] == "agent_status":
+            action = "status"
+        elif data.get("state") in ("JOIN_CONTACT", "JOIN_REVIEW", "JOIN_NAME"):
+            action = "apply"
         else:
             return await self._text(update, context)
 
@@ -233,8 +277,11 @@ class Signup:
             data["state"] = "LOGIN_USER"
             await message.reply_text("نام کاربری‌تان را بفرستید.", reply_markup=ReplyKeyboardRemove())
             return
-        if action == "apply":
-            return await self._apply(update, data)
+        if action == "apply" or action.startswith(("send:", "name:")):
+            data.clear()
+            data["state"] = "LOGIN_USER"
+            return await message.reply_text("درخواست نمایندگی فقط در بات فروش ثبت می‌شود.",
+                                            reply_markup=ReplyKeyboardRemove())
         if re.fullmatch(r"pay:[0-9]{1,12}", action):
             rid = int(action.split(":")[1])
             aid, amount = await asyncio.to_thread(self.store.due, uid, rid)
@@ -254,58 +301,11 @@ class Signup:
                 return
             text, keyboard = status_card(row)
             return await message.reply_text(text, reply_markup=keyboard)
-        if data.get("state") != "JOIN_REVIEW" or "minimum" not in data:
-            raise Unavailable(EXPIRED)
-        if action == "name:" + data["token"]:
-            data["state"] = "JOIN_NAME"
-            return await message.reply_text("نام و نام خانوادگی‌تان را بفرستید.")
-        if action != "send:" + data["token"]:
-            raise Unavailable(EXPIRED)
-        row = await asyncio.to_thread(self.store.submit, uid, data["name"], data["phone"], data["parent_id"], data["minimum"])
-        data.clear()
-        data["state"] = "LOGIN_USER"
-        for recipient in await asyncio.to_thread(self.recipients):
-            await notify(context.bot, recipient, review_card(row))
-        text, keyboard = status_card(row)
-        await query.edit_message_text("درخواست شما ثبت شد.\n" + text, reply_markup=keyboard)
-
-    async def _apply(self, update, data, code=None):
-        uid = update.effective_user.id
-        message = update.effective_message
-        row = await asyncio.to_thread(self.store.latest, uid)
-        if row and (row["status"] != "rejected" or row["reviewed_at"] + COOLDOWN > time.time()):
-            text, keyboard = status_card(row)
-            return await message.reply_text(text, reply_markup=keyboard)
-        if code is not None and not re.fullmatch(r"[a-zA-Z0-9_-]{1,60}", code):
-            raise Unavailable("لینک دعوت معتبر نیست.")
-        pid, parent = await asyncio.to_thread(self.store.inviter, uid, code)
-        data.clear()
-        minimum = await asyncio.to_thread(self.store.quote, pid)
-        data.update(state="JOIN_CONTACT", parent_id=pid, parent=parent, minimum=minimum,
-                    name=display_name(update.effective_user.full_name) or "کاربر تلگرام")
-        await message.reply_text(
-            (f"معرف شما — {parent}\n" if pid else "") +
-            credit_note(minimum) + "\n\n" +
-            "برای درخواست نمایندگی، شماره خودتان را با دکمه زیر بفرستید. پیش از ثبت می‌توانید نامتان را ویرایش کنید.",
-            reply_markup=ReplyKeyboardMarkup([[KeyboardButton("📱 ارسال شماره", request_contact=True)],
-                                              [CANCEL]], resize_keyboard=True, one_time_keyboard=True))
+        raise Unavailable(EXPIRED)
 
     async def _text(self, update, context):
         message, data = update.effective_message, context.user_data
         text = message.text.strip()
-        if text == CANCEL:
-            data.clear()
-            data["state"] = "LOGIN_USER"
-            await message.reply_text("ثبت‌نام لغو شد.", reply_markup=ReplyKeyboardRemove())
-            return await welcome(message)
-        if data["state"] == "JOIN_NAME":
-            if "minimum" not in data:
-                raise Unavailable(EXPIRED)
-            name = display_name(text)
-            if not name or len(text) > 80:
-                raise Unavailable("نام را در حداکثر ۸۰ کاراکتر بفرستید.")
-            data["name"] = name
-            return await summary(message, data)
         if data["state"] == "JOIN_PASSWORD":
             with contextlib.suppress(TelegramError):
                 await message.delete()
@@ -361,7 +361,12 @@ class Signup:
                                   [("بازگشت", f"join:view:{number}")])
         else:
             row = await asyncio.to_thread(self.store.review, actor, number, op)
-            sent = await notify(bot, row["telegram_id"], status_card(row))
+            sent = False
+            if self.retail:
+                card = result_card(storefront_status(row, bot.username))
+                sent = await notify(self.retail, row["telegram_id"], card)
+            if not sent:
+                sent = await notify(bot, row["telegram_id"], status_card(row))
             text, keyboard = review_card(row)
             if not sent:
                 text += "\nاعلان ارسال نشد. نتیجه از بخش پیگیری در دسترس است."

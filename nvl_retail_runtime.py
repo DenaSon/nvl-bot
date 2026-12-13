@@ -381,6 +381,7 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
                 await loop(runtime)
             finally:
                 await bot.shutdown()
+        app.bot_data["retail_sender"] = bot
         app.bot_data["retail_stage_task"]=asyncio.create_task(run())
     except BaseException:
         await bot.shutdown()
@@ -388,6 +389,7 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
 
 
 async def stop_stage(app):
+    app.bot_data.pop("retail_sender", None)
     task=app.bot_data.pop("retail_stage_task",None)
     if task:
         task.cancel()

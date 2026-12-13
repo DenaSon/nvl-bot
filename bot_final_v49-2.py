@@ -5817,7 +5817,7 @@ def _db_distribute_commission(aid, retail_amount):
             if updated != 1:
                 raise ValueError("REFERRAL_PARENT_NOT_FOUND")
             nvl_daily_business.record_event(
-                conn, kind="REFERRAL_COMMISSION", agent_id=p1, amount=share2,
+                conn, kind="REFERRAL_COMMISSION", agent_id=p1, amount=share2, source_agent_id=aid,
             )
         if p2:
             ag3 = conn.execute("SELECT l3_pct FROM agents WHERE id=?", (p2,)).fetchone()
@@ -5831,7 +5831,7 @@ def _db_distribute_commission(aid, retail_amount):
                     if updated != 1:
                         raise ValueError("REFERRAL_GRANDPARENT_NOT_FOUND")
                     nvl_daily_business.record_event(
-                        conn, kind="REFERRAL_COMMISSION", agent_id=p2, amount=share3,
+                        conn, kind="REFERRAL_COMMISSION", agent_id=p2, amount=share3, source_agent_id=aid,
                     )
 
 # ==========================================
@@ -23263,7 +23263,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             
             if role == 'agent':
                 if mode == 'extend':
-                    with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost)
+                    with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost, service_type="v2ray", operation="renew")
                     await asyncio.to_thread(_db_distribute_commission, ag_id, retail_dec)
                     await _apply_agent_cashback_if_eligible(ag_id, retail_dec)
                     emergency_shortfall = max(0.0, cost - ainf[2])
@@ -23410,7 +23410,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 
             if role == 'agent':
                 try:
-                    with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost)
+                    with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost, service_type="v2ray_vol", operation="add_volume")
                     await asyncio.to_thread(_db_distribute_commission, ag_id, retail_dec)
                     await _apply_agent_cashback_if_eligible(ag_id, retail_dec)
                     emergency_shortfall = max(0.0, cost - ainf[2])
@@ -25040,31 +25040,60 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # 🆕 لیست زیرمجموعه‌های مستقیم یک نماینده (فرزندانی که parent_id آن‌ها این نماینده است)
     elif d.startswith("mysubs_") and role == 'agent':
-        page = int(d.split("_")[1]) if d.split("_")[1].isdigit() else 1
-        subs = await asyncio.to_thread(_db_get_sub_agents, ag_id)
-        kb_back = [
-            [InlineKeyboardButton("➕ دعوت نماینده", callback_data="join:invite")],
-            [InlineKeyboardButton("🔙 بازگشت", callback_data="info_general")],
-        ]
+        if not ag_id:
+            return
+        parts = d.split("_")
+        period = parts[1] if len(parts) == 3 else "all"
+        raw_page = parts[-1]
+        if period not in ("today", "7d", "30d", "all") or not raw_page.isdigit():
+            return
+        page = int(raw_page)
+        def read_team():
+            with db_conn() as conn:
+                conn.execute("BEGIN")
+                return nvl_daily_business.summarize_direct_team(conn, ag_id, period)
+        report = await asyncio.to_thread(read_team)
+        subs = report["rows"]
+        labels = {"today":"امروز", "7d":"۷ روز", "30d":"۳۰ روز", "all":"کل سوابق"}
+        def money(value):
+            return f"{int(value):,}"
+        lines = [f"👥 <b>زیرمجموعه‌های من</b> | {labels[period]}",
+                 f"نمایندگان مستقیم: <b>{len(subs)}</b>",
+                 f"خالص خرید ثبت‌شده: <b>{money(sum(r['net'] for r in subs))}</b> تومان",
+                 f"فروش اولیه ثبت‌شده: {sum(r['created'] for r in subs)} | تمدید: {sum(r['renewed'] for r in subs)}",
+                 f"پورسانت منتسب به زیرمجموعه مستقیم: {money(sum(r['commission'] for r in subs))} تومان"]
+        if period == "all":
+            lines.append(f"شمارنده تاریخی فروش: {sum(r['lifetime'] for r in subs)}")
+        if report["unattributed_commission"]:
+            lines.append(f"پورسانت قدیمی بدون منشأ مشخص: {money(report['unattributed_commission'])} تومان")
         if not subs:
-            await query.edit_message_text(
-                "👥 <b>زیرمجموعه‌های من</b>\n\nهنوز هیچ نماینده‌ای با کد رفرال شما ثبت‌نام نکرده است.",
-                parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb_back)); return
-        PER_PAGE = 10
-        total_pages = (len(subs) + PER_PAGE - 1) // PER_PAGE
+            lines.append("هنوز زیرمجموعه مستقیمی ثبت نشده است.")
+        total_pages = max(1, (len(subs) + 4) // 5)
         page = max(1, min(page, total_pages))
-        chunk = subs[(page - 1) * PER_PAGE: page * PER_PAGE]
-        lines = [f"👥 <b>زیرمجموعه‌های من</b> ({len(subs)} نفر)\n"]
-        for sub_id, name, username, balance, ref_income, lifetime_sold in chunk:
-            lines.append(
-                f"• <b>{esc(name)}</b> (@{esc(username) if username else '—'})\n"
-                f"   💰 موجودی: {int(balance or 0):,} تومان | 📦 کل فروش: {lifetime_sold or 0} | "
-                f"💹 پورسانتی که از او گرفته‌اید: {int(ref_income or 0):,} تومان")
+        for sub in subs[(page-1)*5:page*5]:
+            lines.extend(["", f"<b>{esc(str(sub['name'] or '—')[:80])}</b>",
+                          f"خالص خرید: {money(sub['net'])} تومان | بازگشت: {money(sub['refunds'])}",
+                          f"فروش اولیه: {sub['created']} (SSH: {sub['ssh']} | V2Ray: {sub['v2ray']})",
+                          f"تمدید: {sub['renewed']} | افزایش حجم/کاربر: {sub['extras']}",
+                          f"پورسانت منتسب: {money(sub['commission'])} تومان"])
+            if period == "all":
+                lines.append(f"شمارنده تاریخی فروش: {sub['lifetime']}")
+            if sub["unclassified"]:
+                lines.append(f"عملیات خرید بدون تفکیک قدیمی: {sub['unclassified']}")
+        lines.extend(["", "ℹ️ مبلغ خرید از کیف پول NVL است، نه درآمد خرده‌فروشی.",
+                      "سوابق پیش از آغاز دفتر مالی یا ثبت جزئیات ممکن است ناقص باشند؛ اعداد تفکیکی فقط ثبت‌های دارای نوع مشخص‌اند."])
+        kb = [[InlineKeyboardButton(("• " if key == period else "") + label, callback_data=f"mysubs_{key}_1")
+               for key,label in (("today","امروز"),("7d","۷ روز"),("30d","۳۰ روز"),("all","کل"))]]
         nav = []
-        if page > 1: nav.append(InlineKeyboardButton("◀️ قبلی", callback_data=f"mysubs_{page-1}"))
-        if page < total_pages: nav.append(InlineKeyboardButton("بعدی ▶️", callback_data=f"mysubs_{page+1}"))
-        kb = ([nav] if nav else []) + kb_back
-        await query.edit_message_text("\n\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        if page > 1:
+            nav.append(InlineKeyboardButton("◀️ قبلی", callback_data=f"mysubs_{period}_{page-1}"))
+        if page < total_pages:
+            nav.append(InlineKeyboardButton("بعدی ▶️", callback_data=f"mysubs_{period}_{page+1}"))
+        if nav:
+            kb.append(nav)
+        kb.extend([[InlineKeyboardButton("➕ دعوت نماینده", callback_data="join:invite")],
+                   [InlineKeyboardButton("🔙 بازگشت", callback_data="info_general")]])
+        await query.edit_message_text("\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
     # 🆕 «تنظیمات مالی» ادمین: دو زیرگزینه — کارت مدیر (سیستم) / کارت هرکدام از نمایندگان
     elif d == "fin_menu" and role == 'admin':
@@ -25426,7 +25455,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if role == 'agent':
                     with contextlib.suppress(Exception): await asyncio.to_thread(_db_increment_lifetime_sold, ag_id)
                     try:
-                        with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost)
+                        with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost, service_type="v2ray_vol", operation="create")
                         await asyncio.to_thread(_db_distribute_commission, ag_id, retail_dec)
                         await _apply_agent_cashback_if_eligible(ag_id, retail_dec)
                         emergency_shortfall = max(0.0, cost - ainf[2])
@@ -25620,7 +25649,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if role == 'agent':
                     with contextlib.suppress(Exception): await asyncio.to_thread(_db_increment_lifetime_sold, ag_id)
                     try:
-                        with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost)
+                        with db_conn() as conn: nvl_daily_business.charge_purchase(conn, ag_id, cost, service_type="v2ray", operation="create")
                         await asyncio.to_thread(_db_distribute_commission, ag_id, retail_dec)
                         await _apply_agent_cashback_if_eligible(ag_id, retail_dec)
                         emergency_shortfall = max(0.0, cost - ainf[2])

@@ -49,6 +49,12 @@ def install_schema(conn: sqlite3.Connection, *, now=None):
           occurred_at_utc TEXT NOT NULL
         )
     """)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(nvl_business_events)")}
+    for name, spec in (("service_type", "TEXT"), ("operation", "TEXT"), ("source_agent_id", "INTEGER")):
+        if name not in columns:
+            conn.execute(f"ALTER TABLE nvl_business_events ADD COLUMN {name} {spec}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_business_agent_time ON nvl_business_events(agent_id, occurred_at_utc)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_business_commission_source ON nvl_business_events(agent_id, source_agent_id, occurred_at_utc)")
     conn.execute("""
         CREATE INDEX IF NOT EXISTS idx_nvl_business_events_time
         ON nvl_business_events (occurred_at_utc, kind)
@@ -73,25 +79,29 @@ def install_schema(conn: sqlite3.Connection, *, now=None):
         "INSERT OR IGNORE INTO nvl_business_metadata(key,value) "
         "VALUES('started_at_utc',?)", (_ts(now),)
     )
+    conn.execute("INSERT OR IGNORE INTO nvl_business_metadata(key,value) VALUES('team_detail_started_at_utc',?)", (_ts(now),))
 
 
 def record_event(conn, *, kind, agent_id=None, amount=0,
-                 source_key=None, card_owner_agent_id=None, now=None):
+                 source_key=None, card_owner_agent_id=None, now=None,
+                 service_type=None, operation=None, source_agent_id=None):
     if kind not in TYPES:
         raise ValueError("unknown business event")
     value = Decimal(str(amount))
     if not value.is_finite() or value < 0:
         raise ValueError("invalid business amount")
+    if service_type not in (None, "ssh", "v2ray", "v2ray_vol") or operation not in (None, "create", "renew", "add_seat", "add_volume"):
+        raise ValueError("invalid purchase classification")
     key = source_key or f"{kind}:{uuid.uuid4().hex}"
     return conn.execute(
         "INSERT OR IGNORE INTO nvl_business_events"
-        "(event_key,kind,agent_id,amount_toman,card_owner_agent_id,occurred_at_utc)"
-        " VALUES(?,?,?,?,?,?)",
-        (key, kind, agent_id, float(value), card_owner_agent_id, _ts(now)),
+        "(event_key,kind,agent_id,amount_toman,card_owner_agent_id,occurred_at_utc,service_type,operation,source_agent_id)"
+        " VALUES(?,?,?,?,?,?,?,?,?)",
+        (key, kind, agent_id, float(value), card_owner_agent_id, _ts(now), service_type, operation, source_agent_id),
     ).rowcount
 
 
-def charge_purchase(conn, agent_id, amount):
+def charge_purchase(conn, agent_id, amount, *, service_type=None, operation=None):
     """Use at existing wallet debit sites; debit and ledger are atomic."""
     if conn.execute(
         "UPDATE agents SET balance = balance - ? WHERE id=?",
@@ -99,7 +109,8 @@ def charge_purchase(conn, agent_id, amount):
     ).rowcount != 1:
         raise ValueError("agent not found for purchase")
     if Decimal(str(amount)) > 0:
-        record_event(conn, kind="PURCHASE", agent_id=agent_id, amount=amount)
+        record_event(conn, kind="PURCHASE", agent_id=agent_id, amount=amount,
+                     service_type=service_type, operation=operation)
 
 
 def refund_purchase(conn, agent_id, amount):
@@ -111,6 +122,67 @@ def refund_purchase(conn, agent_id, amount):
         raise ValueError("agent not found for refund")
     if Decimal(str(amount)) > 0:
         record_event(conn, kind="PURCHASE_REFUND", agent_id=agent_id, amount=amount)
+
+
+def summarize_direct_team(conn, parent_id, period="all", *, now=None):
+    """Read only, current direct children; historical unknown details stay unknown."""
+    if type(parent_id) is not int or parent_id <= 0 or period not in ("today", "7d", "30d", "all"):
+        raise ValueError("invalid team report scope")
+    instant = _utc(now)
+    day = instant.astimezone(TEHRAN).date()
+    start = None if period == "all" else _bounds(day - timedelta(days={"today":0,"7d":6,"30d":29}[period]))[0]
+    stop = _ts(instant)
+    lower = _ts(start) if start else ""
+    children = conn.execute(
+        "SELECT id,name,username,COALESCE(lifetime_accounts_sold,0) FROM agents "
+        "WHERE parent_id=? AND id<>? ORDER BY id", (parent_id,parent_id)).fetchall()
+    rows = {aid: dict(id=aid, name=name, username=username, lifetime=lifetime, created=0,
+                      renewed=0, extras=0, ssh=0, v2ray=0, gross=0, refunds=0,
+                      commission=0, unclassified=0) for aid,name,username,lifetime in children}
+    for aid,kind,service,op,amount,count in conn.execute(
+        "SELECT e.agent_id,e.kind,e.service_type,e.operation,SUM(e.amount_toman),COUNT(*) "
+        "FROM nvl_business_events e JOIN agents a ON a.id=e.agent_id "
+        "WHERE a.parent_id=? AND a.id<>? AND e.kind IN ('PURCHASE','PURCHASE_REFUND') "
+        "AND e.occurred_at_utc>=? AND e.occurred_at_utc<? "
+        "GROUP BY e.agent_id,e.kind,e.service_type,e.operation",
+        (parent_id,parent_id,lower,stop)):
+        row = rows.get(aid)
+        if row is None:
+            continue
+        if kind == "PURCHASE_REFUND":
+            row["refunds"] += amount
+            continue
+        row["gross"] += amount
+        if op == "create":
+            row["created"] += count
+            if service == "ssh":
+                row["ssh"] += count
+            elif service in ("v2ray","v2ray_vol"):
+                row["v2ray"] += count
+        elif op == "renew":
+            row["renewed"] += count
+        elif op in ("add_seat","add_volume"):
+            row["extras"] += count
+        else:
+            row["unclassified"] += count
+    for aid,amount in conn.execute(
+        "SELECT e.source_agent_id,SUM(e.amount_toman) FROM nvl_business_events e "
+        "JOIN agents a ON a.id=e.source_agent_id "
+        "WHERE e.kind='REFERRAL_COMMISSION' AND e.agent_id=? AND a.parent_id=? "
+        "AND a.id<>? AND e.occurred_at_utc>=? AND e.occurred_at_utc<? GROUP BY e.source_agent_id",
+        (parent_id,parent_id,parent_id,lower,stop)):
+        if aid in rows:
+            rows[aid]["commission"] = amount
+    meta = dict(conn.execute("SELECT key,value FROM nvl_business_metadata WHERE key IN "
+                             "('started_at_utc','team_detail_started_at_utc')"))
+    unattributed = conn.execute(
+        "SELECT COALESCE(SUM(amount_toman),0) FROM nvl_business_events WHERE kind='REFERRAL_COMMISSION' "
+        "AND agent_id=? AND source_agent_id IS NULL AND occurred_at_utc>=? AND occurred_at_utc<?",
+        (parent_id,lower,stop)).fetchone()[0]
+    for row in rows.values():
+        row["net"] = row["gross"] - row["refunds"]
+    return dict(rows=list(rows.values()), period=period, ledger_since=meta.get("started_at_utc"),
+                detail_since=meta.get("team_detail_started_at_utc"), unattributed_commission=unattributed)
 
 
 def _bounds(day):

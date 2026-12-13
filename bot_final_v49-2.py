@@ -5299,57 +5299,64 @@ def _db_get_sub_agents(aid):
             "SELECT id, name, username, balance, referral_income, lifetime_accounts_sold "
             "FROM agents WHERE parent_id=? ORDER BY id", (aid,)).fetchall()
 
-def _db_set_agent_card(aid, card_number, card_name):
-    """ثبت/به‌روزرسانی شمارهٔ کارت اختصاصی یک نماینده (برای نمایش به زیرمجموعه‌اش هنگام شارژ کیف‌پول)."""
+def _db_set_agent_card(aid, card_number, card_name, *, require_permission=False):
+    """Update an agent card; self-service writes enforce permission atomically."""
     with db_conn() as conn:
-        conn.execute("UPDATE agents SET custom_card_number=?, custom_card_name=? WHERE id=?", (card_number, card_name, aid))
+        return bool(conn.execute(
+            "UPDATE agents SET custom_card_number=?, custom_card_name=? WHERE id=?"
+            + (" AND card_permission=1" if require_permission else ""),
+            (card_number, card_name, aid)).rowcount)
 
-def _db_clear_agent_card(aid):
+
+def _db_clear_agent_card(aid, *, require_permission=False):
     with db_conn() as conn:
-        conn.execute("UPDATE agents SET custom_card_number=NULL, custom_card_name=NULL WHERE id=?", (aid,))
+        return bool(conn.execute(
+            "UPDATE agents SET custom_card_number=NULL, custom_card_name=NULL WHERE id=?"
+            + (" AND card_permission=1" if require_permission else ""), (aid,)).rowcount)
+
 
 def _db_get_agent_card(aid):
-    """فقط کارت اختصاصیِ خودِ همین نماینده (بدون بالارفتن از زنجیرهٔ والدین) — برای نمایش در فرم تنظیمات."""
     with db_conn() as conn:
         return conn.execute("SELECT custom_card_number, custom_card_name FROM agents WHERE id=?", (aid,)).fetchone()
 
-def _db_get_agent_card_permission(aid):
-    """🆕 آیا این نماینده مجوز ثبت/ویرایش خودگردانِ کارت اختصاصیِ خودش را دارد؟ (۰/۱)"""
-    with db_conn() as conn:
-        row = conn.execute("SELECT card_permission FROM agents WHERE id=?", (aid,)).fetchone()
-        return bool(row[0]) if row and row[0] is not None else False
 
-def _db_toggle_agent_card_permission(aid):
-    """🆕 صدور/لغو مجوز کارت اختصاصیِ خودگردان برای یک نماینده — فقط از پنل ادمین (گزارش مالی
-    نمایندگان) صدا زده می‌شود. مقدار جدید را برمی‌گرداند تا پیام تأیید دقیق نمایش داده شود."""
+def _db_get_agent_card_permission(aid):
     with db_conn() as conn:
         row = conn.execute("SELECT card_permission FROM agents WHERE id=?", (aid,)).fetchone()
-        new_val = 0 if (row and row[0]) else 1
-        conn.execute("UPDATE agents SET card_permission=? WHERE id=?", (new_val, aid))
-        return bool(new_val)
+        return bool(row and row[0] == 1)
+
+
+def _db_set_agent_card_permission(aid, enabled):
+    """Explicit, idempotent permission change; retain stored card on revocation."""
+    with db_conn() as conn:
+        return bool(conn.execute("UPDATE agents SET card_permission=? WHERE id=?",
+                                 (int(bool(enabled)), aid)).rowcount)
+
+
+def _db_get_agent_card_status(aid):
+    with db_conn() as conn:
+        return conn.execute(
+            "SELECT custom_card_number, custom_card_name, card_permission FROM agents WHERE id=?",
+            (aid,)).fetchone()
+
+
+def _agent_card_valid(number, name):
+    # Preserve the accepted legacy format while rejecting incomplete placeholders.
+    return bool(isinstance(number, str) and re.fullmatch(r"[0-9]{12,19}", number)
+                and isinstance(name, str) and len(name.strip()) >= 3)
+
 
 def _db_get_effective_card_for_agent(aid):
-    """
-    🆕 کارتی که باید هنگام شارژ کیف‌پول به این نماینده نشان داده شود را برمی‌گرداند:
-    از خودِ نماینده شروع می‌کند، اگر کارت اختصاصی ثبت نکرده باشد یک سطح بالاتر (والد) را چک
-    می‌کند و همین‌طور بالا می‌رود؛ اگر تا ریشهٔ زنجیره هیچ‌کس کارت ثبت نکرده باشد، کارت سراسریِ
-    سیستم (تنظیمات ادمین) برگردانده می‌شود.
-    خروجی: (card_number, card_name_or_None, owner_agent_id_or_None)
-    owner_agent_id فقط وقتی None نیست که کارت واقعاً متعلق به یک نمایندهٔ بالادستی باشد (نه سیستم).
-    """
+    """Only an eligible direct sponsor can receive a new payment; never the payer."""
     with db_conn() as conn:
-        current = aid
-        seen = set()  # 🛡️ محافظت در برابر حلقهٔ احتمالی نامعتبر در زنجیرهٔ parent_id
-        while current and current not in seen:
-            seen.add(current)
-            row = conn.execute("SELECT custom_card_number, custom_card_name, parent_id FROM agents WHERE id=?", (current,)).fetchone()
-            if not row: break
-            card_num, card_name, parent_id = row
-            if card_num:
-                return (card_num, card_name, current)
-            current = parent_id if parent_id else None
-    sys_card = _db_get_setting('bank_card', 'تنظیم نشده')
-    return (sys_card, None, None)
+        row = conn.execute(
+            "SELECT p.custom_card_number, p.custom_card_name, p.id, p.card_permission "
+            "FROM agents a JOIN agents p ON p.id=a.parent_id "
+            "WHERE a.id=? AND p.id<>a.id AND COALESCE(p.parent_id,0)<>a.id", (aid,)).fetchone()
+        if row and row[3] == 1 and _agent_card_valid(row[0], row[1]):
+            return (row[0], row[1], row[2])
+    return (_db_get_setting('bank_card', 'تنظیم نشده'), None, None)
+
 
 def _db_admin_topup_agent(aid, amount):
     """شارژ دستی مستقیم کیف‌پول یک نماینده توسط ادمین (مستقل از جریان تایید رسید کارت‌به‌کارت).
@@ -8920,19 +8927,48 @@ async def _show_nav_agent_brand(target, context):
 
 async def _show_nav_agent_card(target, context):
     aid = context.user_data.get('agent_id', 0)
-    if (context.user_data.get('role') != 'agent' or not aid
-            or not await asyncio.to_thread(_db_get_agent_card_permission, aid)):
-        await _nav_render(target, "❌ شما مجوز استفاده از این بخش را ندارید.",
+    if not is_auth(context) or context.user_data.get('role') != 'agent' or not aid:
+        return
+    card = await asyncio.to_thread(_db_get_agent_card_status, aid)
+    if not card or card[2] != 1:
+        await _nav_render(target, "❌ مجوز کارت اختصاصی فعال نیست.",
                           [[("🔙 بازگشت", "nav:settings")]])
         return
-    card_row = await asyncio.to_thread(_db_get_agent_card, aid)
-    if card_row and card_row[0]:
-        status = f"💳 کارت فعلی شما:\n<code>{esc(card_row[0])}</code>\n👤 {esc(card_row[1] or '')}"
-        rows = [[("✏️ ویرایش کارت", "agself_card_set")], [("🗑 حذف کارت", "agself_card_clear")]]
-    else:
-        status = "💳 هنوز کارت اختصاصی ثبت نکرده‌اید."
-        rows = [[("✏️ ثبت کارت", "agself_card_set")]]
-    await _nav_render(target, status, rows + [[("🔙 بازگشت", "nav:settings")]])
+    number, name, _ = card
+    valid = _agent_card_valid(number, name)
+    status = ("فعال" if valid else "در انتظار ثبت کارت")
+    txt = f"💳 <b>کارت اختصاصی</b>\n\nوضعیت: <b>{status}</b>\nمجوز: فعال"
+    if number:
+        txt += f"\n\nشماره کارت: <code>{esc(number)}</code>\nصاحب کارت: {esc(name or '—')}"
+    txt += "\n\nاین کارت فقط برای پرداخت زیرمجموعه‌های مستقیم شما نمایش داده می‌شود."
+    rows = [[("✏️ ویرایش کارت" if number else "➕ ثبت کارت", "agself_card_set")]]
+    if number:
+        rows.append([("🗑 حذف کارت", "agself_card_clear")])
+    await _nav_render(target, txt, rows + [[("🔙 بازگشت", "nav:settings")]])
+
+
+async def _show_admin_agent_card(target, aid):
+    info = await asyncio.to_thread(_db_get_agent_info, aid)
+    card = await asyncio.to_thread(_db_get_agent_card_status, aid)
+    if not info or not card:
+        await _nav_render(target, "نماینده یافت نشد.", [[("🔙 بازگشت", "fin_agents_1")]])
+        return
+    number, name, permission = card
+    active = permission == 1 and _agent_card_valid(number, name)
+    status = "فعال" if active else ("در انتظار ثبت کارت" if permission == 1 else "غیرفعال")
+    txt = (f"💳 <b>کارت اختصاصی نماینده</b>\n\n"
+           f"نماینده: <b>{esc(info[0])}</b>\nوضعیت پرداخت: <b>{status}</b>\n"
+           f"مجوز: {'فعال' if permission == 1 else 'غیرفعال'}")
+    if number:
+        txt += f"\n\nشماره کارت: <code>{esc(number)}</code>\nصاحب کارت: {esc(name or '—')}"
+    txt += ("\n\nزیرمجموعه‌های مستقیم از این کارت استفاده می‌کنند." if active
+            else "\n\nتا فعال شدن مجوز و ثبت کارت معتبر، کارت مدیریت نمایش داده می‌شود.")
+    rows = [[("🔒 لغو مجوز" if permission == 1 else "🔓 فعال‌سازی مجوز",
+              f"fin_agent_card_perm_{aid}_{0 if permission == 1 else 1}")],
+            [("✏️ ویرایش کارت" if number else "➕ ثبت کارت", f"fin_agent_card_set_{aid}")]]
+    if number:
+        rows.append([("🗑 حذف کارت", f"fin_agent_card_clear_{aid}")])
+    await _nav_render(target, txt, rows + [[("🔙 بازگشت", "fin_agents_1")]])
 
 
 async def _nav_send_backup(message):
@@ -15558,7 +15594,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await asyncio.to_thread(_db_set_agent_card, target_aid, card, full_name)
         await update.message.reply_text(
             f"✅ کارت نمایندهٔ «{esc(ainf[0] if ainf else target_aid)}» ثبت شد.\n\n💳 <code>{esc(card)}</code>\n👤 {esc(full_name)}\n\n"
-            f"از این پس زیرمجموعه‌های این نماینده هنگام شارژ کیف‌پول، همین کارت را می‌بینند.",
+            f"کارت در صورت فعال بودن مجوز، برای زیرمجموعه‌های مستقیم نمایش داده می‌شود.",
             parse_mode="HTML")
         await show_main_menu(update, context)
         return
@@ -15586,10 +15622,11 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         safe_clear_context(context)
         if not card:
             await update.message.reply_text("❌ خطا: اطلاعات ناقص شد؛ لطفاً از اول تلاش کنید."); return
-        await asyncio.to_thread(_db_set_agent_card, ag_id, card, full_name)
+        if not await asyncio.to_thread(_db_set_agent_card, ag_id, card, full_name, require_permission=True):
+            await update.message.reply_text("❌ مجوز کارت فعال نیست."); return
         await update.message.reply_text(
             f"✅ کارت اختصاصی شما ثبت شد.\n\n💳 <code>{esc(card)}</code>\n👤 {esc(full_name)}\n\n"
-            f"از این پس زیرمجموعه‌های شما هنگام شارژ کیف‌پول، همین کارت را می‌بینند.", parse_mode="HTML")
+            f"این کارت برای پرداخت زیرمجموعه‌های مستقیم شما نمایش داده می‌شود.", parse_mode="HTML")
         await show_main_menu(update, context)
         return
 
@@ -22850,9 +22887,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if d.startswith("c2c_acc_") or d.startswith("c2c_rej_"):
         _receipt_id_check = int(d.split("_")[2])
         with db_conn() as _conn:
-            _row = _conn.execute("SELECT card_owner_agent_id FROM receipts WHERE id=?", (_receipt_id_check,)).fetchone()
+            _row = _conn.execute("SELECT card_owner_agent_id, agent_id FROM receipts WHERE id=?", (_receipt_id_check,)).fetchone()
         _owner_aid_check = _row[0] if _row else None
-        _is_owner = (role == 'agent' and _owner_aid_check is not None and context.user_data.get('agent_id') == _owner_aid_check)
+        _is_owner = (role == 'agent' and _owner_aid_check is not None and context.user_data.get('agent_id') == _owner_aid_check and _owner_aid_check != _row[1])
         if role != 'admin' and not _is_owner:
             await query.message.reply_text("⛔️ شما اجازهٔ تایید/رد این رسید را ندارید."); return
 
@@ -24390,39 +24427,17 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # در دسترس ادمینه. با صدور مجوز، دکمهٔ «کارت اختصاصی من» توی پنل خودِ این نماینده ظاهر
         # می‌شود (و فقط برای همین نماینده؛ بقیهٔ نمایندگان همچنان چیزی نمی‌بینند).
         has_perm = await asyncio.to_thread(_db_get_agent_card_permission, a_id)
-        perm_btn_txt = "🔒 لغو مجوز کارت اختصاصی" if has_perm else "🔓 صدور مجوز کارت اختصاصی"
+        perm_btn_txt = "💳 مدیریت کارت اختصاصی"
         kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton(perm_btn_txt, callback_data=f"agm_cardperm_{a_id}")],
+            [InlineKeyboardButton(perm_btn_txt, callback_data=f"fin_agent_{a_id}")],
             [InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="agm_finlist")]])
         await query.edit_message_text(txt, reply_markup=kb, parse_mode="HTML")
     # 🆕 صدور/لغو مجوز کارت اختصاصی خودگردان یک نماینده (toggle) — پیام را با وضعیت جدید بازسازی می‌کند.
     elif d.startswith("agm_cardperm_") and role == 'admin':
+        # Old keyboards now open the explicit permission screen instead of toggling.
         a_id = int(d.split("_", 2)[2])
-        info = await asyncio.to_thread(_db_get_agent_info, a_id)
-        if not info:
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="agm_finlist")]])
-            await query.edit_message_text("❌ این نماینده دیگر وجود ندارد.", reply_markup=kb); return
-        new_state = await asyncio.to_thread(_db_toggle_agent_card_permission, a_id)
-        await query.message.reply_text("✅ مجوز صادر شد." if new_state else "🔒 مجوز لغو شد.")
-        # 🔁 همون صفحهٔ گزارش مالی همین نماینده را با وضعیت تازهٔ دکمه دوباره نمایش می‌دهیم
-        rows = await asyncio.to_thread(_db_get_agent_receipts, a_id)
-        if not rows:
-            txt = f"📊 <b>گزارش مالی «{esc(info[0])}»</b>\n\nهنوز هیچ واریزی تاییدشده‌ای از این نماینده ثبت نشده."
-        else:
-            shown = rows[:50]
-            lines = []
-            for amt, dt, sub_aid, sub_name in shown:
-                tag = f" (زیرمجموعه: {esc(sub_name)})" if sub_aid != a_id else ""
-                lines.append(f"💰 {int(amt):,} تومان — {format_db_datetime_to_jalali(dt)}{tag}")
-            more_note = f"\n\n… و {len(rows) - 50} واریزی قدیمی‌تر (نمایش داده نشد)" if len(rows) > 50 else ""
-            total = sum(r[0] for r in rows)
-            txt = (f"📊 <b>گزارش مالی «{esc(info[0])}»</b>\n\n" + "\n".join(lines) + more_note +
-                   f"\n\n💵 جمع کل: {int(total):,} تومان ({len(rows)} واریزی)")
-        perm_btn_txt = "🔒 لغو مجوز کارت اختصاصی" if new_state else "🔓 صدور مجوز کارت اختصاصی"
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton(perm_btn_txt, callback_data=f"agm_cardperm_{a_id}")],
-            [InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="agm_finlist")]])
-        await query.edit_message_text(txt, reply_markup=kb, parse_mode="HTML")
+        safe_clear_context(context)
+        await _show_admin_agent_card(query, a_id)
     elif d.startswith("agm_det_") and role == 'admin':
         a_id = int(d.split("_")[2])
         safe_clear_context(context)
@@ -24634,9 +24649,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ag_id = context.user_data.get('agent_id', 0)
         if not ag_id or not await asyncio.to_thread(_db_get_agent_card_permission, ag_id):
             await query.message.reply_text("❌ شما مجوز این بخش را ندارید."); return
-        await asyncio.to_thread(_db_clear_agent_card, ag_id)
+        if not await asyncio.to_thread(_db_clear_agent_card, ag_id, require_permission=True):
+            await query.message.reply_text("❌ مجوز کارت فعال نیست."); return
         await query.edit_message_text(
-            "✅ کارت اختصاصی شما حذف شد.\n\nاز این پس زیرمجموعه‌های شما دوباره کارت سیستم (یا کارت یکی از نمایندگان بالادستی‌تان، در صورت وجود) را می‌بینند.",
+            "✅ کارت اختصاصی شما حذف شد.\n\nاز این پس زیرمجموعه‌های شما دوباره کارت مدیریت را می‌بینند.",
             reply_markup=_nav_markup([[("🔙 بازگشت", "nav:agent_card")]]))
     elif d == "info_online_dashboard" and role == 'admin':
         snapshot = context.user_data.get("info_online_snapshot")
@@ -25005,8 +25021,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kb = []
         for r in chunk:
             aid_r, name_r = r[0], r[1]
-            card_row = await asyncio.to_thread(_db_get_agent_card, aid_r)
-            has_card = "💳" if (card_row and card_row[0]) else "▫️"
+            card_row = await asyncio.to_thread(_db_get_agent_card_status, aid_r)
+            has_card = ("🟢" if card_row and card_row[2] == 1 and _agent_card_valid(*card_row[:2])
+                        else "🟡" if card_row and card_row[2] == 1 else "⚪")
             kb.append([InlineKeyboardButton(f"{has_card} {name_r}", callback_data=f"fin_agent_{aid_r}")])
         nav = []
         if page > 1: nav.append(InlineKeyboardButton("◀️ قبلی", callback_data=f"fin_agents_{page-1}"))
@@ -25014,28 +25031,22 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if nav: kb.append(nav)
         kb.extend(kb_back)
         await query.edit_message_text(
-            f"💳 <b>شماره کارت نمایندگان</b> ({len(rows)} نفر)\n\nیک نماینده را انتخاب کنید (💳 یعنی از قبل کارت ثبت شده):",
+            f"💳 <b>شماره کارت نمایندگان</b> ({len(rows)} نفر)\n\n🟢 فعال | 🟡 بدون کارت معتبر | ⚪ بدون مجوز\n\nنماینده را انتخاب کنید:",
             parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
     elif d.startswith("fin_agent_") and not d.startswith("fin_agent_card") and role == 'admin':
         target_aid = int(d.split("_")[2])
-        ainf = await asyncio.to_thread(_db_get_agent_info, target_aid)
-        if not ainf:
-            await query.message.reply_text("❌ این نماینده دیگر وجود ندارد."); return
-        card_row = await asyncio.to_thread(_db_get_agent_card, target_aid)
-        card_num, card_name = (card_row if card_row else (None, None))
-        kb = [[InlineKeyboardButton("✏️ ثبت/ویرایش کارت", callback_data=f"fin_agent_card_set_{target_aid}")]]
-        if card_num:
-            kb.append([InlineKeyboardButton("🗑 حذف کارت این نماینده", callback_data=f"fin_agent_card_clear_{target_aid}")])
-        kb.append([InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="fin_agents_1")])
-        if card_num:
-            txt = (f"💳 <b>کارت نماینده «{esc(ainf[0])}»</b>\n\n"
-                   f"شمارهٔ کارت: <code>{esc(card_num)}</code>\n👤 به‌نام: {esc(card_name or '—')}\n\n"
-                   f"از این پس، زیرمجموعه‌های این نماینده هنگام شارژ کیف‌پول همین کارت را می‌بینند، نه کارت مدیر.")
-        else:
-            txt = (f"💳 <b>کارت نماینده «{esc(ainf[0])}»</b>\n\n"
-                   f"هنوز برای این نماینده کارتی ثبت نشده — زیرمجموعه‌های او فعلاً کارت مدیر را می‌بینند.")
-        await query.edit_message_text(txt, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        safe_clear_context(context)
+        await _show_admin_agent_card(query, target_aid)
+
+    elif d.startswith("fin_agent_card_perm_") and role == 'admin':
+        parts = d.split("_")
+        if len(parts) != 6 or not parts[4].isdigit() or parts[5] not in ("0", "1"):
+            return
+        target_aid = int(parts[4])
+        safe_clear_context(context)
+        await asyncio.to_thread(_db_set_agent_card_permission, target_aid, parts[5] == "1")
+        await _show_admin_agent_card(query, target_aid)
 
     elif d.startswith("fin_agent_card_set_") and role == 'admin':
         target_aid = int(d.rsplit("_", 1)[1])
@@ -25044,9 +25055,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("💳 لطفاً شمارهٔ کارت این نماینده را بفرستید (فقط عدد، ۱۲ تا ۱۹ رقم):")
     elif d.startswith("fin_agent_card_clear_") and role == 'admin':
         target_aid = int(d.rsplit("_", 1)[1])
+        safe_clear_context(context)
         await asyncio.to_thread(_db_clear_agent_card, target_aid)
-        await query.edit_message_text("✅ کارت این نماینده حذف شد؛ زیرمجموعه‌هایش دوباره کارت مدیر را می‌بینند.",
-                                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="fin_agents_1")]]))
+        await _show_admin_agent_card(query, target_aid)
 
     elif d == "wdconf_no" and role == 'agent':
         a_id_local = context.user_data.get('agent_id', ag_id); amount = context.user_data.get('pending_wd_amount', 0)

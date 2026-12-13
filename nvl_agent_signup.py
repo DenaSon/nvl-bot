@@ -75,6 +75,12 @@ def status_card(row):
     if row["status"] == "approved" and not row["activated_at"]:
         return text + "\nحساب شما آماده است.", markup(
             [("🔑 تعیین رمز و ورود", f"join:activate:{row['id']}")])
+    if row["status"] == "approved":
+        if row["login_username"]:
+            text += f"\nنام کاربری برای ورود — {row['login_username']}"
+        else:
+            text += "\nبرای بررسی حساب با مدیر تماس بگیرید."
+        return text, markup([LOGIN])
     if row["status"] == "rejected":
         text += "\n" + row["reason"] + "\n۷ روز پس از رد درخواست می‌توانید دوباره اقدام کنید."
         return text, markup([APPLY], [LOGIN])

@@ -98,8 +98,12 @@ class Applications:
     def latest(self, uid):
         with self.connect() as db:
             db.row_factory = sqlite3.Row
-            return db.execute("""SELECT * FROM agent_applications WHERE telegram_id=?
-                                 ORDER BY id DESC LIMIT 1""", (uid,)).fetchone()
+            return db.execute("""
+                SELECT r.*, a.username AS login_username
+                FROM agent_applications AS r
+                LEFT JOIN agents AS a ON a.id=r.agent_id AND a.telegram_id=r.telegram_id
+                WHERE r.telegram_id=? ORDER BY r.id DESC LIMIT 1
+            """, (uid,)).fetchone()
 
     def inviter(self, uid, code):
         with self.connect() as db:

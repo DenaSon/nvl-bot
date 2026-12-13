@@ -195,6 +195,22 @@ class TelegramTests(Database, unittest.IsolatedAsyncioTestCase):
         kb = status.message.reply_text.await_args.kwargs["reply_markup"]
         self.assertEqual(kb.inline_keyboard[0][0].callback_data, "join:activate:1")
 
+    async def test_status_recovers_username_after_interrupted_first_login(self):
+        rid = self.submit()
+        self.store.review(11, rid, "approve")
+        # Simulate a restart between the activation commit and the first reply.
+        aid, username = self.store.activate(42, rid, "digest")
+        status = await self.event("status")
+        reply = status.message.reply_text.await_args
+        self.assertIn(username, reply.args[0])
+        self.assertEqual(reply.kwargs["reply_markup"].inline_keyboard[0][0].callback_data, "join:login")
+        other = await self.event("status", uid=43)
+        self.assertNotIn(username, other.message.reply_text.await_args.args[0])
+        with self.connect() as db:
+            db.execute("UPDATE agents SET telegram_id=43 WHERE id=?", (aid,))
+        stale = await self.event("status")
+        self.assertNotIn(username, stale.message.reply_text.await_args.args[0])
+
     async def test_no_group_or_shared_admin_access(self):
         self.submit()
         await self.event("approve:1", 11, self.admin, group=True)

@@ -1564,6 +1564,11 @@ def init_db():
         try: c.execute("ALTER TABLE receipts ADD COLUMN card_owner_agent_id INTEGER DEFAULT NULL")
         except sqlite3.OperationalError: pass
 
+        # Receipt reviewer identity is auditable for both approval and rejection.
+        for column, sql_type in (("reviewer_role", "TEXT"), ("reviewer_id", "INTEGER")):
+            if column not in {row[1] for row in c.execute("PRAGMA table_info(receipts)")}:
+                c.execute(f"ALTER TABLE receipts ADD COLUMN {column} {sql_type}")
+
         # 🆕 درخواست‌های برداشت نقدی نماینده از استخر «قابل‌برداشت» (پورسانت شبکه + کش‌بک).
         # نماینده مبلغ + شماره کارت + نام و نام‌خانوادگی می‌فرستد؛ مبلغ همان لحظه از
         # withdrawable_balance کسر می‌شود (رزرو می‌شود) تا دوبار خرج نشود؛ وضعیت تا وقتی ادمین
@@ -5408,6 +5413,68 @@ def _apply_emergency_repayment(conn, aid, topup_amount):
     used = (row[0] or 0.0) if row else 0.0
     deduct = min(used, topup_amount) if used > 0 else 0.0
     conn.execute("UPDATE agents SET emergency_used = emergency_used - ?, emergency_request_count = 0 WHERE id=?", (deduct, aid))
+def _db_review_agent_receipt(receipt_id, aid, quoted_amount, *, approve, role, actor_aid, actor_uid):
+    """Review once, under a write lock. Partner receipts never create wallet credit."""
+    if role not in ('admin', 'agent') or not actor_uid:
+        return ("denied", None)
+    with db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT agent_id, amount, status, card_owner_agent_id FROM receipts WHERE id=?",
+            (receipt_id,)).fetchone()
+        if not row or row[0] != aid:
+            return ("invalid", None)
+        recipient, amount, status, owner = row
+        if role == 'agent':
+            eligible = conn.execute(
+                "SELECT 1 FROM agents WHERE id=? AND telegram_id=? AND card_permission=1",
+                (actor_aid, actor_uid)).fetchone()
+            parent = conn.execute("SELECT parent_id FROM agents WHERE id=?", (recipient,)).fetchone()
+            if (not owner or owner != actor_aid or owner == recipient or not eligible
+                    or not parent or parent[0] != owner):
+                return ("denied", None)
+        if status != 'pending':
+            return ("reviewed", None)
+        target = conn.execute("SELECT name,telegram_id FROM agents WHERE id=?", (recipient,)).fetchone()
+        if not target:
+            return ("invalid", None)
+        if approve:
+            if (not isinstance(amount, (int, float)) or not 0 < amount < float("inf")
+                    or quoted_amount != amount):
+                return ("invalid", None)
+            if owner is not None:
+                # Old self-card or orphaned receipts require manual reconciliation.
+                if owner == recipient or not conn.execute(
+                        "SELECT 1 FROM agents WHERE id=?", (owner,)).fetchone():
+                    return ("reconcile", None)
+                if conn.execute(
+                    "UPDATE agents SET balance=balance-? WHERE id=? AND balance>=? AND balance<?",
+                    (amount, owner, amount, float("inf"))).rowcount != 1:
+                    return ("insufficient", None)
+            if conn.execute("UPDATE agents SET balance=balance+? WHERE id=?",
+                            (amount, recipient)).rowcount != 1:
+                raise RuntimeError("RECEIPT_RECIPIENT_MISSING")
+            _apply_emergency_repayment(conn, recipient, amount)
+            nvl_agent_applications.mark_funded(conn, recipient)
+            if nvl_daily_business.record_event(
+                conn, kind="PARTNER_TRANSFER" if owner is not None else "BANK_TOPUP",
+                agent_id=recipient, amount=amount, card_owner_agent_id=owner,
+                source_key=f"receipt:{receipt_id}",
+            ) != 1:
+                raise sqlite3.IntegrityError("DUPLICATE_RECEIPT_EVENT")
+        if conn.execute(
+            "UPDATE receipts SET status=?, reviewer_role=?, reviewer_id=? WHERE id=? AND status='pending'",
+            ("approved" if approve else "rejected", role, actor_uid, receipt_id),
+        ).rowcount != 1:
+            raise RuntimeError("RECEIPT_REVIEW_CONFLICT")
+        owner_tid = None
+        if owner is not None:
+            owner_row = conn.execute("SELECT telegram_id FROM agents WHERE id=?", (owner,)).fetchone()
+            owner_tid = owner_row[0] if owner_row else None
+        return ("approved" if approve else "rejected",
+                (recipient, amount, owner, target[0], target[1], owner_tid))
+
+
 def _db_agent_register_emergency_use(aid, amount):
     """مصرف یک بار «شارژ اضطراری» را ثبت می‌کند: مبلغ به emergency_used اضافه (تا سقف
     EMERGENCY_CREDIT_LIMIT) و emergency_request_count یکی افزایش می‌یابد."""
@@ -15715,7 +15782,7 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     cap_owner = (f"🧾 <b>واریزی زیرمجموعهٔ شما به کارت اختصاصی‌تان</b>\n\n"
                                  f"👤 زیرمجموعه: {esc(sub_name)} (کد: {agent_id})\n"
                                  f"💰 مبلغ: {int(amount):,} تومان\n📅 تاریخ: {date_str}\n\n"
-                                 f"لطفاً پس از بررسی واریز به کارتتان، تایید یا رد کنید:")
+                                 f"پس از بررسی واریز، تأیید کنید. مبلغ رسید از کیف پول شما به زیرمجموعه منتقل می‌شود.")
                     await context.bot.send_photo(chat_id=owner_chat_id, photo=photo_id, caption=cap_owner,
                                                   reply_markup=InlineKeyboardMarkup(kb_owner), parse_mode="HTML")
             except Exception as e:
@@ -22884,75 +22951,77 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # از جمله رسید خودش را «تایید» و کیف پول را شارژ کند. الان این عملیات یا برای ادمین مجاز
     # است، یا برای همان نماینده‌ای که کارت اختصاصی‌اش برای این واریزی استفاده شده (card_owner_agent_id) —
     # که همیشه از خودِ دیتابیس (نه از callback_data قابل‌جعل) خوانده می‌شود.
-    if d.startswith("c2c_acc_") or d.startswith("c2c_rej_"):
-        _receipt_id_check = int(d.split("_")[2])
-        with db_conn() as _conn:
-            _row = _conn.execute("SELECT card_owner_agent_id, agent_id FROM receipts WHERE id=?", (_receipt_id_check,)).fetchone()
-        _owner_aid_check = _row[0] if _row else None
-        _is_owner = (role == 'agent' and _owner_aid_check is not None and context.user_data.get('agent_id') == _owner_aid_check and _owner_aid_check != _row[1])
-        if role != 'admin' and not _is_owner:
-            await query.message.reply_text("⛔️ شما اجازهٔ تایید/رد این رسید را ندارید."); return
-
-    if d.startswith("c2c_acc_"):
-        parts = d.split("_"); receipt_id, aid, amt = int(parts[2]), int(parts[3]), float(parts[4])
-        with db_conn() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            receipt = conn.execute(
-                "SELECT agent_id, amount, status, card_owner_agent_id FROM receipts WHERE id=?",
-                (receipt_id,),
-            ).fetchone()
-            if (receipt and receipt[2] == 'pending'
-                    and receipt[0] == aid and abs(float(receipt[1]) - amt) < 0.01):
-                amt = float(receipt[1])
-                conn.execute("UPDATE agents SET balance = balance + ? WHERE id=?", (amt, aid))
-                _apply_emergency_repayment(conn, aid, amt)
-                nvl_agent_applications.mark_funded(conn, aid)
-                conn.execute("UPDATE receipts SET status='approved' WHERE id=?", (receipt_id,))
-                nvl_daily_business.record_event(
-                    conn, kind="BANK_TOPUP", agent_id=aid, amount=amt,
-                    card_owner_agent_id=receipt[3],
-                    source_key=f"receipt:{receipt_id}",
-                )
-                
-                # ثبت در دیتابیس حسابداری
-                ag_name_row = conn.execute("SELECT name FROM agents WHERE id=?", (aid,)).fetchone()
-                ag_name = ag_name_row[0] if ag_name_row else str(aid)
-                try:
-                    with sqlite3.connect(ACCOUNTING_DB_PATH) as acc_conn:
-                        acc_conn.execute("INSERT INTO finance_logs (date, agent_name, action_type, service, amount, details) VALUES (?, ?, ?, ?, ?, ?)",
-                                         (datetime.now(IRAN_TZ).strftime("%Y-%m-%d %H:%M:%S"), ag_name, "واریز بانکی (تایید شده)", "-", amt, f"شناسه رسید: {receipt_id}"))
-                        acc_conn.commit()
-                except: pass
-
-                conn.commit()
-                await _notify_signup_credit(context.bot, aid)
-                log.info(f"رسید {receipt_id} تایید و حساب نماینده {aid} مبلغ {amt} شارژ شد.")
-                await query.edit_message_caption(caption=query.message.caption + f"\n\n✅ <b>تایید شد و حساب نماینده شارژ گردید.</b>", parse_mode="HTML")
-                # اطلاع به نماینده
-                ag_tid = conn.execute("SELECT telegram_id FROM agents WHERE id=?", (aid,)).fetchone()
-                if ag_tid and ag_tid[0]:
-                    try: await context.bot.send_message(chat_id=ag_tid[0], text=f"🎉 <b>تاییدیه واریز</b>\nرسید شما تایید شد و مبلغ {int(amt):,} تومان به کیف پول شما اضافه گردید.", parse_mode="HTML")
-                    except: pass
-                
-                await _notify_super_admin(context.application, f"💰 <b>تایید رسید بانکی</b>\nحساب نماینده (کد {aid}) مبلغ {int(amt):,} تومان توسط ادمین شارژ شد.", tg_user=update.effective_user)
-            else: await query.message.reply_text("❌ این رسید قبلاً بررسی شده است.")
-        return
-        
-    elif d.startswith("c2c_rej_"):
-        parts = d.split("_"); receipt_id, aid = int(parts[2]), int(parts[3])
-        with db_conn() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            status = conn.execute("SELECT status FROM receipts WHERE id=? AND agent_id=?", (receipt_id, aid)).fetchone()
-            if status and status[0] == 'pending':
-                conn.execute("UPDATE receipts SET status='rejected' WHERE id=?", (receipt_id,))
-                conn.commit()
-                await query.edit_message_caption(caption=query.message.caption + "\n\n❌ <b>رسید رد شد.</b>", parse_mode="HTML")
-                ag_tid = conn.execute("SELECT telegram_id FROM agents WHERE id=?", (aid,)).fetchone()
-                if ag_tid and ag_tid[0]:
-                    try: await context.bot.send_message(chat_id=ag_tid[0], text="❌ <b>رد رسید</b>\nرسید پرداختی شما توسط مدیریت تایید نشد. لطفا با پشتیبانی تماس بگیرید.", parse_mode="HTML")
-                    except: pass
-                await _notify_signup_credit(context.bot, aid)
-            else: await query.message.reply_text("❌ این رسید قبلاً بررسی شده است.")
+    if d.startswith(("c2c_acc_", "c2c_rej_")):
+        approve = d.startswith("c2c_acc_")
+        try:
+            parts = d.split("_")
+            if len(parts) != (5 if approve else 4):
+                raise ValueError("invalid receipt callback")
+            receipt_id, aid = int(parts[2]), int(parts[3])
+            quoted = float(parts[4]) if approve else None
+        except (ValueError, IndexError):
+            await query.message.reply_text("❌ اطلاعات رسید نامعتبر است.")
+            return
+        try:
+            result, details = await asyncio.to_thread(
+                _db_review_agent_receipt, receipt_id, aid, quoted, approve=approve,
+                role=role, actor_aid=ag_id, actor_uid=update.effective_user.id,
+            )
+        except Exception:
+            log.exception("Receipt review failed: %s", receipt_id)
+            await query.message.reply_text("⚠️ بررسی رسید ناموفق بود؛ هیچ تغییری ثبت نشد.")
+            return
+        if not details:
+            messages = {
+                "denied": "⛔️ دسترسی بررسی این رسید را ندارید.",
+                "invalid": "❌ اطلاعات رسید نامعتبر است.",
+                "reviewed": "ℹ️ این رسید قبلاً بررسی شده است.",
+                "insufficient": "⏳ موجودی کیف پول صاحب کارت کافی نیست. رسید در انتظار بررسی باقی ماند؛ با مدیریت هماهنگ کنید.",
+                "reconcile": "⚠️ این رسید نیازمند تطبیق مالی توسط مدیریت است؛ هیچ اعتباری منتقل نشد.",
+            }
+            await query.message.reply_text(messages[result])
+            return
+        recipient, amt, owner, agent_name, ag_tid, owner_tid = details
+        # Financial commit completed before any external notification or legacy log.
+        if result == "approved":
+            action = "انتقال اعتبار نماینده" if owner is not None else "واریز بانکی (تایید شده)"
+            try:
+                with sqlite3.connect(ACCOUNTING_DB_PATH) as acc_conn:
+                    acc_conn.execute(
+                        "INSERT INTO finance_logs (date, agent_name, action_type, service, amount, details) VALUES (?, ?, ?, ?, ?, ?)",
+                        (datetime.now(IRAN_TZ).strftime("%Y-%m-%d %H:%M:%S"), agent_name, action,
+                         "-", amt, f"شناسه رسید: {receipt_id} | صاحب کارت: {owner or 'مرکزی'}"))
+            except Exception:
+                log.exception("Legacy accounting mirror failed for committed receipt %s", receipt_id)
+            caption = ("✅ <b>تأیید شد؛ اعتبار از کیف پول صاحب کارت منتقل شد.</b>"
+                       if owner is not None else "✅ <b>تأیید شد؛ کیف پول شارژ شد.</b>")
+            notice = f"✅ رسید شما تأیید شد. مبلغ {int(amt):,} تومان به کیف پول شما اضافه شد."
+        else:
+            caption = "❌ <b>رسید رد شد.</b>"
+            notice = "❌ رسید پرداختی شما رد شد. لطفاً با پشتیبانی تماس بگیرید."
+        log.info("Receipt %s %s by %s/%s; recipient=%s owner=%s",
+                 receipt_id, result, role, update.effective_user.id, recipient, owner)
+        with contextlib.suppress(Exception):
+            await query.edit_message_caption(
+                caption=(query.message.caption or "") + "\n\n" + caption,
+                parse_mode="HTML", reply_markup=None)
+        if ag_tid:
+            with contextlib.suppress(Exception):
+                await context.bot.send_message(chat_id=ag_tid, text=notice)
+        if owner_tid and owner != recipient and result == "approved":
+            with contextlib.suppress(Exception):
+                await context.bot.send_message(chat_id=owner_tid,
+                    text=f"💳 انتقال اعتبار زیرمجموعه\nمبلغ: {int(amt):,} تومان\nشناسه رسید: {receipt_id}\nاین مبلغ از کیف پول شما کسر شد.")
+        with contextlib.suppress(Exception):
+            await _notify_signup_credit(context.bot, recipient)
+        with contextlib.suppress(Exception):
+            await _notify_super_admin(
+                context.application,
+                f"🧾 <b>نتیجه بررسی رسید</b>\nشناسه: {receipt_id}\n"
+                f"وضعیت: {'تأیید' if result == 'approved' else 'رد'}\n"
+                f"نماینده: {recipient} | صاحب کارت: {owner or 'مرکزی'}\n"
+                f"مبلغ: {int(amt or 0):,} تومان\nبررسی‌کننده: {'مدیر' if role == 'admin' else 'نماینده'}",
+                tg_user=update.effective_user)
         return
 
     # جستجو و منو

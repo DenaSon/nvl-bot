@@ -8769,6 +8769,12 @@ def _nav_home_rows(role, *, brand_ready=True):
 
 
 def _nav_button(label, callback):
+    # Only the internal team renderer supplies these restricted URL actions.
+    if callback.startswith(("https://t.me/", "tg://user?id=")):
+        if not (re.fullmatch(r"https://t\.me/[A-Za-z0-9_]{1,32}", callback)
+                or re.fullmatch(r"tg://user\?id=[1-9][0-9]{0,15}", callback)):
+            raise ValueError("invalid Telegram contact URL")
+        return InlineKeyboardButton(label, url=callback)
     # Native Telegram styles only for explicitly classified actions.
     # Default (client theme) for navigation and unclassified operations.
     styles = {
@@ -9017,19 +9023,86 @@ async def _show_nav_agent_brand(target, context):
         [[("🔙 انصراف", "nav:settings")]] if prefix else [])
 
 
+async def _resolve_team_telegram_contact(context, snapshot):
+    """Resolve the actual private chat by numeric ID, never by a cached handle."""
+    from telegram.error import TelegramError
+
+    if not snapshot:
+        return {"status": "missing"}, None
+    tid = snapshot["telegram_id"]
+    observed_at_ms = time.time_ns() // 1_000_000
+    try:
+        chat = await asyncio.wait_for(context.bot.get_chat(tid), timeout=6)
+    except (TelegramError, TimeoutError, OSError):
+        return {"status": "unavailable"}, None
+    if (getattr(chat, "id", None) != tid or getattr(chat, "type", None) != "private"
+            or not hasattr(chat, "username")):
+        return {"status": "unavailable"}, None
+    handle = chat.username
+    if handle is not None and (not isinstance(handle,str)
+                               or not re.fullmatch(r"[A-Za-z0-9_]{1,32}",handle)):
+        return {"status": "unavailable"}, None
+    # Prefer the stable account ID when Telegram allows it. A public handle
+    # can be renamed/reassigned after a message was rendered.
+    if not getattr(chat, "has_private_forwards", False):
+        url = f"tg://user?id={tid}"
+    elif handle:
+        url = "https://t.me/" + handle
+    else:
+        url = None
+    return {"status": "verified" if url else "privacy", "username": handle, "url": url}, (tid,handle,observed_at_ms)
+
+
 async def _show_nav_agent_team(target, context, *, view="home", period="all", page=1, child_id=None):
     aid = context.user_data.get("agent_id", 0)
     if not is_auth(context) or context.user_data.get("role") != "agent" or not aid:
         return
-    def read_team():
+    actor = getattr(target, "from_user", None)
+    chat = getattr(getattr(target, "message", None) or target, "chat", None)
+    if (not actor or not chat or chat.type != "private" or chat.id != actor.id
+            or getattr(actor, "is_bot", False)):
+        return
+    uid = actor.id
+
+    def read_team(observation=None):
         with db_conn() as conn:
-            conn.execute("BEGIN")
+            conn.execute("BEGIN IMMEDIATE" if observation is not None else "BEGIN")
+            if not nvl_agent_applications.team_viewer_allowed(conn,aid,uid):
+                return None
             report = nvl_daily_business.summarize_direct_team(conn, aid, period)
             allowed = conn.execute("SELECT card_permission FROM agents WHERE id=?", (aid,)).fetchone()
-            return report, bool(allowed and allowed[0] == 1)
-    report, allowed = await asyncio.to_thread(read_team)
+            snapshot = None
+            verified = False
+            if view == "detail":
+                snapshot = nvl_agent_applications.team_contact_snapshot(conn,aid,uid,child_id)
+                if observation is not None:
+                    verified = nvl_agent_applications.confirm_team_contact(
+                        conn,aid,uid,child_id,*observation)
+            return report, bool(allowed and allowed[0] == 1), snapshot, verified
+
+    result = await asyncio.to_thread(read_team)
+    if result is None:
+        await _nav_render(target,"⛔️ دسترسی به شبکه نمایندگان مجاز نیست.",
+                          [[("🏠 منوی اصلی","uact_back_to_menu")]])
+        return
+    report, allowed, snapshot, _ = result
+    contact = None
+    if view == "detail":
+        contact, observation = await _resolve_team_telegram_contact(context,snapshot)
+        # Re-read both viewer ownership and direct-child membership after
+        # the network request; an old callback cannot authorize a new link.
+        result = await asyncio.to_thread(read_team,observation)
+        if result is None:
+            await _nav_render(target,"⛔️ دسترسی به شبکه نمایندگان مجاز نیست.",
+                              [[("🏠 منوی اصلی","uact_back_to_menu")]])
+            return
+        report, allowed, current, verified = result
+        if not current:
+            contact = {"status": "missing"}
+        elif observation is not None and not verified:
+            contact = {"status": "unavailable"}
     text, rows = nvl_daily_business.render_direct_team(
-        report, view=view, page=page, child_id=child_id, card_allowed=allowed)
+        report, view=view, page=page, child_id=child_id, card_allowed=allowed, contact=contact)
     await _nav_render(target, text, rows)
 
 

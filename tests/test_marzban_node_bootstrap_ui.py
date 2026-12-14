@@ -153,15 +153,20 @@ class MarzbanNodeBootstrapUITests(unittest.TestCase):
             "if state == 'MZA_NODE_INSTALL_PASSWORD_INPUT':",
             "# Password is intentionally copied only into the in-memory bootstrap",
         )
-        self.assertIn("await service.reconnect_node(session.node_id)", region)
+        self.assertIn("verify_connection=verify_connection", region)
         self.assertIn("_mza_wait_node_connected", region)
-        self.assertIn("timeout=45", region)
+        self.assertIn("timeout=120", region)
+        self.assertIn("expected=expected", region)
         helper = self._region(
             "async def _mza_wait_node_connected",
             "def _mza_node_install_result_text",
         )
-        self.assertIn('== "connected"', helper)
-        self.assertIn("await asyncio.sleep(2)", helper)
+        self.assertIn("marzban_node_install.verify_node_connection(", helper)
+        self.assertIn("expected=expected", helper)
+        installer = BOT_PATH.with_name("marzban_node_install.py").read_text(encoding="utf-8")
+        self.assertIn("await call(service.get_node)", installer)
+        self.assertIn("await call(service.reconnect_node)", installer)
+        self.assertIn('last_status == "connected"', installer)
 
     def test_phase7_flow_is_kept_inside_bootstrap_session_cleanup_domain(self):
         region = self._region(

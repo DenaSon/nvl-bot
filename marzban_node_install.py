@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from dataclasses import asdict, dataclass
@@ -47,10 +48,156 @@ class NodeInstallReport:
     managed_retry: bool = False
     observed_at: str = ""
     error: str = ""
+    connection: NodeConnectionReport | None = None
+    diagnostic_codes: tuple[str, ...] = ()
+    listeners_rechecked: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         # Certificate and SSH password are intentionally absent.
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class NodeConnectionReport:
+    status: str = "unknown"
+    xray: str = ""
+    reason: str = "PENDING"
+    reconnect_attempts: int = 0
+
+    @property
+    def connected(self) -> bool:
+        return self.status == "connected" and self.reason == "CONNECTED"
+
+
+_CONNECTING = set()
+
+
+def _matches_destination(node, expected):
+    if expected is None:
+        return True
+    try:
+        return (str(node.get("address") or "").rstrip(".").casefold()
+                == str(expected[0]).rstrip(".").casefold()
+                and int(node.get("port")) == int(expected[1])
+                and int(node.get("api_port")) == int(expected[2]))
+    except (TypeError, ValueError):
+        return False
+
+
+def _panel_reason(node):
+    # Classify only; never persist or publish arbitrary backend error bodies.
+    message = str(node.get("message") or "").lower()
+    if any(s in message for s in ("certificate", "ssl", "tls", "handshake")):
+        return "TLS_ERROR"
+    if any(s in message for s in ("connection refused", "timed out", "timeout", "no route", "unreachable")):
+        return "NETWORK_ERROR"
+    if any(s in message for s in ("xray", "config", "failed to start")):
+        return "XRAY_ERROR"
+    return "PANEL_ERROR"
+
+
+async def verify_node_connection(service, node_id, *, expected=None, timeout=120, interval=2, force_reconnect=False):
+    """Bounded panel verification; no install, enable, address or firewall writes."""
+    if node_id in _CONNECTING:
+        return NodeConnectionReport(reason="BUSY")
+    _CONNECTING.add(node_id)
+    deadline = time.monotonic() + max(0.01, float(timeout))
+    attempts = 0
+    last_status = "unknown"
+    last_xray = ""
+    last_reason = "PANEL_UNAVAILABLE"
+    accepted = False
+    retry_at = None
+
+    async def call(fn):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, None
+        try:
+            return await asyncio.wait_for(fn(node_id), timeout=min(15, remaining))
+        except Exception:
+            return False, None
+
+    try:
+        while time.monotonic() < deadline:
+            ok, node = await call(service.get_node)
+            if ok and isinstance(node, dict):
+                if not _matches_destination(node, expected):
+                    return NodeConnectionReport(reason="DESTINATION_CHANGED", reconnect_attempts=attempts)
+                last_status = str(node.get("status") or "unknown").lower()
+                last_xray = str(node.get("xray_version") or "")[:80]
+                if last_status == "disabled":
+                    return NodeConnectionReport(last_status, last_xray, "DISABLED", attempts)
+                if last_status == "connected" and not (force_reconnect and attempts == 0):
+                    reason = "RECONNECT_FAILED" if force_reconnect and attempts and not accepted else "CONNECTED"
+                    return NodeConnectionReport(last_status, last_xray, reason, attempts)
+                if last_status == "error":
+                    last_reason = _panel_reason(node)
+                else:
+                    last_reason = "PENDING"
+                # An accepted reconnect is not replayed while connecting.
+                # Retry once only after the panel explicitly reports error.
+                if attempts == 0 or (attempts == 1 and last_status == "error"
+                        and retry_at is not None and time.monotonic() >= retry_at):
+                    attempts += 1
+                    accepted, _ = await call(service.reconnect_node)
+                    retry_at = time.monotonic() + (30 if accepted else 5)
+                    if not accepted:
+                        last_reason = "RECONNECT_FAILED"
+            else:
+                last_reason = "PANEL_UNAVAILABLE"
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                await asyncio.sleep(min(max(0.01, float(interval)), remaining))
+        if attempts and not accepted and last_reason == "PENDING":
+            last_reason = "RECONNECT_FAILED"
+        return NodeConnectionReport(last_status, last_xray, last_reason, attempts)
+    finally:
+        _CONNECTING.discard(node_id)
+
+
+def _remote_diagnostics(executor, session, connection):
+    """Read-only post-connect probe; no raw logs or credentials in result."""
+    codes = []
+    ports = None
+    running = None
+    try:
+        ports = _listener_ports(executor)
+        if session.service_port not in ports:
+            codes.append("SERVICE_NOT_LISTENING")
+        if session.api_port not in ports:
+            codes.append("XRAY_API_NOT_LISTENING" if connection.connected else "XRAY_API_PENDING")
+    except Exception:
+        codes.append("LISTENER_CHECK_FAILED")
+    try:
+        state = executor.run("docker inspect -f '{{.State.Running}} {{.RestartCount}}' marzban-node", timeout=20)
+        values = state.stdout.strip().split()
+        if state.exit_code != 0 or len(values) != 2 or values[0] not in {"true", "false"}:
+            codes.append("CONTAINER_CHECK_FAILED")
+        else:
+            running = values[0] == "true"
+            if not running:
+                codes.append("CONTAINER_STOPPED")
+            if int(values[1]) > 0:
+                codes.append("CONTAINER_RESTARTED")
+    except Exception:
+        codes.append("CONTAINER_CHECK_FAILED")
+    if not connection.connected or codes:
+        try:
+            logs = executor.run("docker logs --since 5m --tail 80 marzban-node", timeout=20)
+            if logs.exit_code != 0:
+                codes.append("LOG_CHECK_FAILED")
+            else:
+                content = (logs.stdout + "\n" + logs.stderr).lower()
+                if any(s in content for s in ("certificate verify failed", "bad certificate", "tls handshake", "ssl error")):
+                    codes.append("TLS_LOG_ERROR")
+                if any(s in content for s in ("failed to start xray", "failed to load config", "failed to parse", "invalid config")):
+                    codes.append("XRAY_LOG_ERROR")
+                if any(s in content for s in ("address already in use", "bind: address")):
+                    codes.append("PORT_CONFLICT")
+        except Exception:
+            codes.append("LOG_CHECK_FAILED")
+    return ports, running, tuple(dict.fromkeys(codes))
 
 
 def _now_text() -> str:
@@ -151,6 +298,7 @@ def run_install(
     *,
     certificate: str,
     executor_factory=ParamikoRemoteExecutor,
+    verify_connection=None,
 ) -> NodeInstallReport:
     """Install/reconcile Marzban-node using the current official Docker contract.
 
@@ -438,6 +586,25 @@ def run_install(
         if image_result.exit_code == 0:
             image_id = image_result.stdout.strip()
 
+        connection = None
+        diagnostic_codes = ()
+        listeners_rechecked = False
+        if verify_connection is not None:
+            # The established SSH transport can be used without retaining the session password.
+            session.scrub_secret()
+            try:
+                connection = verify_connection()
+                if not isinstance(connection, NodeConnectionReport):
+                    raise TypeError("invalid connection result")
+            except Exception:
+                connection = NodeConnectionReport(reason="PANEL_UNAVAILABLE")
+            updated_ports, updated_running, diagnostic_codes = _remote_diagnostics(executor, session, connection)
+            if updated_ports is not None:
+                ports = updated_ports
+                listeners_rechecked = True
+            if updated_running is not None:
+                running = str(updated_running).lower()
+
         report = NodeInstallReport(
             node_id=session.node_id,
             host=session.host,
@@ -449,7 +616,7 @@ def run_install(
             docker_installed_now=docker_installed_now,
             docker_version=docker_version,
             compose_version=compose_version,
-            container_running=True,
+            container_running=running == "true",
             service_port_listening=session.service_port in ports,
             api_port_listening=session.api_port in ports,
             image_id=image_id,
@@ -457,6 +624,9 @@ def run_install(
             xray_core_executable=executable_path(xray_version),
             managed_retry=managed_retry,
             observed_at=_now_text(),
+            connection=connection,
+            diagnostic_codes=diagnostic_codes,
+            listeners_rechecked=listeners_rechecked,
         )
         session.stage = "REMOTE_INSTALL_COMPLETE"
         session.started_at = time.time()

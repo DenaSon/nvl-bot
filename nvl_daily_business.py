@@ -301,7 +301,8 @@ def render_direct_team(report, *, view="overview", page=1, child_id=None, card_a
     total_pages = max(1, (len(members) + 4) // 5)
     page = max(1, min(page, total_pages))
     lines = [f"👥 <b>زیرمجموعه‌های مستقیم | {TEAM_LABELS[period]}</b>",
-             f"{len(members):,} نفر · صفحه {page} از {total_pages}"]
+             f"{len(members):,} نفر · صفحه {page} از {total_pages}",
+             "برای ارتباط مستقیم، جزئیات نماینده را باز کنید."]
     keys = []
     for row in members[(page-1)*5:page*5]:
         lines.extend(["", f"<b>{escape(name(row))}</b>"])

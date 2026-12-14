@@ -10096,25 +10096,51 @@ def _mza_node_bootstrap_report_kb(context, node_id, *, ready=False):
     return kb
 
 
-async def _mza_wait_node_connected(service, node_id, *, timeout=45):
-    deadline = time.monotonic() + max(1, int(timeout))
-    last_node = None
-    while time.monotonic() < deadline:
-        ok_node, node = await service.get_node(node_id)
-        if ok_node and isinstance(node, dict):
-            last_node = node
-            if str(node.get("status") or "").lower() == "connected":
-                return True, node
-        await asyncio.sleep(2)
-    return False, last_node
+_MZA_CONNECTION_REASONS = {
+    "CONNECTED": "اتصال مرزبان تأیید شد.",
+    "PENDING": "اتصال هنوز در انتظار تکمیل است.",
+    "PANEL_UNAVAILABLE": "دریافت وضعیت از سرور اصلی مرزبان ناموفق بود.",
+    "PANEL_ERROR": "مرزبان وضعیت خطا گزارش کرده است.",
+    "RECONNECT_FAILED": "درخواست اتصال مجدد تأیید نشد.",
+    "DISABLED": "نود غیرفعال است؛ فعال‌سازی خودکار انجام نشد.",
+    "DESTINATION_CHANGED": "آدرس یا پورت نود تغییر کرده است؛ عملیات متوقف شد.",
+    "BUSY": "بررسی اتصال همین نود در حال اجراست.",
+    "TLS_ERROR": "مرزبان خطای TLS یا گواهی گزارش کرده است.",
+    "NETWORK_ERROR": "مرزبان خطای دسترسی شبکه گزارش کرده است.",
+    "XRAY_ERROR": "مرزبان خطای راه‌اندازی یا پیکربندی Xray گزارش کرده است.",
+}
+_MZA_REMOTE_DIAGNOSTICS = {
+    "SERVICE_NOT_LISTENING": "پورت سرویس پس از نصب در دسترس نیست.",
+    "XRAY_API_NOT_LISTENING": "پورت Xray بعد از اتصال شناسایی نشد.",
+    "XRAY_API_PENDING": "پورت Xray هنوز راه‌اندازی نشده است.",
+    "LISTENER_CHECK_FAILED": "بازبینی پورت‌های مقصد ناموفق بود.",
+    "CONTAINER_CHECK_FAILED": "بازبینی وضعیت کانتینر ناموفق بود.",
+    "CONTAINER_STOPPED": "کانتینر پس از نصب متوقف شده است.",
+    "CONTAINER_RESTARTED": "کانتینر حداقل یک‌بار راه‌اندازی مجدد شده است.",
+    "LOG_CHECK_FAILED": "دریافت گزارش کانتینر ناموفق بود.",
+    "TLS_LOG_ERROR": "در گزارش کانتینر خطای TLS مشاهده شد.",
+    "XRAY_LOG_ERROR": "در گزارش کانتینر خطای Xray مشاهده شد.",
+    "PORT_CONFLICT": "در گزارش کانتینر تداخل پورت مشاهده شد.",
+}
+
+
+async def _mza_wait_node_connected(service, node_id, *, timeout=120, expected=None):
+    return await marzban_node_install.verify_node_connection(
+        service, node_id, timeout=timeout, expected=expected)
+
+
+def _mza_connection_result_text(result):
+    return "\n".join([
+        "🩺 <b>Marzban verification</b>",
+        f"Status  <b>{'🟢 connected' if result.connected else esc(result.status)}</b>",
+        f"Xray  <code>{esc(result.xray or '—')}</code>",
+        f"Reconnect attempts  <code>{result.reconnect_attempts}</code>",
+        "",
+        esc(_MZA_CONNECTION_REASONS.get(result.reason, "نیازمند بررسی مجدد")),
+    ])
 
 
 def _mza_node_install_result_text(report, node=None):
-    connected = isinstance(node, dict) and str(node.get("status") or "").lower() == "connected"
-    status = str(node.get("status") or "unknown") if isinstance(node, dict) else "unknown"
-    xray = str(node.get("xray_version") or "—") if isinstance(node, dict) else "—"
-    message = str(node.get("message") or "").strip() if isinstance(node, dict) else ""
-
     if not report.success:
         return (
             "❌ <b>Phase 7 کامل نشد</b>\n"
@@ -10123,7 +10149,7 @@ def _mza_node_install_result_text(report, node=None):
             f"خطا  <code>{esc(report.error)}</code>\n\n"
             "رمز SSH از حافظه NVL پاک شد. نصب مجدد فقط روی فایل‌های NVL-managed اجازه داده می‌شود."
         )
-
+    result = report.connection
     lines = [
         "✅ <b>نصب Remote Marzban-node انجام شد</b>",
         "━━━━━━━━━━━━━━",
@@ -10131,24 +10157,21 @@ def _mza_node_install_result_text(report, node=None):
         f"Docker  <b>✅</b> <code>{esc(report.docker_version or 'installed')}</code>",
         f"Compose  <b>✅</b> <code>{esc(report.compose_version or 'available')}</code>",
         "Certificate  <b>✅ installed</b>",
-        "Container  <b>✅ running</b>",
+        f"Container  <b>{'✅ running' if report.container_running else '⚠️ stopped'}</b>",
         f"Service {esc(report.service_port)}  <b>{'✅ listening' if report.service_port_listening else '⚠️ not detected'}</b>",
-        f"Xray API {esc(report.api_port)}  <b>{'✅ listening' if report.api_port_listening else '⏳ waiting for Xray'}</b>",
-        "",
-        "🩺 <b>Marzban verification</b>",
-        f"Status  <b>{'🟢 connected' if connected else esc(status)}</b>",
-        f"Xray  <code>{esc(xray)}</code>",
+        f"Xray API {esc(report.api_port)}  <b>{'✅ listening' if report.api_port_listening else '⏳ not detected'}</b>",
+        f"Local listeners  <b>{'پس از اتصال بررسی شد' if report.listeners_rechecked else 'آخرین بررسی پیش از اتصال'}</b>",
     ]
-    if message:
-        lines.append(f"Message  <code>{esc(message[:500])}</code>")
-    if connected:
-        lines.extend(["", "🎉 <b>Node آماده و به Marzban متصل است.</b>"])
-    else:
-        lines.extend([
-            "",
-            "⚠️ Remote install سالم است، اما Marzban هنوز connected نشده. "
-            "Firewall/Security Group یا دسترسی Main Server به Service Port را بررسی کنید.",
-        ])
+    if result is not None:
+        lines.extend(["", _mza_connection_result_text(result)])
+        if result.connected and report.container_running and report.service_port_listening and report.api_port_listening and report.listeners_rechecked:
+            lines.extend(["", "🎉 <b>Node آماده و به Marzban متصل است.</b>"])
+        else:
+            lines.extend(["", "نصب پایان یافته است؛ برای بررسی دوباره اتصال نیازی به نصب مجدد نیست."])
+    if report.diagnostic_codes:
+        lines.extend(["", "📋 <b>عیب‌یابی مقصد</b>"])
+        lines.extend("• " + esc(_MZA_REMOTE_DIAGNOSTICS[code])
+            for code in report.diagnostic_codes if code in _MZA_REMOTE_DIAGNOSTICS)
     return "\n".join(lines)
 
 
@@ -13699,10 +13722,25 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 session.stage = "INSTALL_FAILED"
                 raise
 
+            loop = asyncio.get_running_loop()
+            expected = (session.host, session.service_port, session.api_port)
+
+            def verify_connection():
+                future = asyncio.run_coroutine_threadsafe(
+                    _mza_wait_node_connected(service, session.node_id, timeout=120, expected=expected),
+                    loop,
+                )
+                try:
+                    return future.result(timeout=125)
+                finally:
+                    if not future.done():
+                        future.cancel()
+
             report = await asyncio.to_thread(
                 marzban_node_install.run_install,
                 session,
                 certificate=certificate,
+                verify_connection=verify_connection,
             )
 
             if not report.success:
@@ -13717,21 +13755,12 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 return
 
-            # The panel can remain in Error after the previous connection-refused
-            # state until it retries. Trigger one authoritative reconnect, then poll.
-            with contextlib.suppress(Exception):
-                await service.reconnect_node(session.node_id)
-
-            connected, verified_node = await _mza_wait_node_connected(
-                service,
-                session.node_id,
-                timeout=45,
-            )
             await status_message.edit_text(
-                _mza_node_install_result_text(report, verified_node),
+                _mza_node_install_result_text(report),
                 parse_mode='HTML',
                 reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("🔄 Diagnostics", callback_data=f"mza_nsetup_{session.node_id}")],
+                    [InlineKeyboardButton("🔄 تلاش مجدد اتصال", callback_data=f"mza_nreconnect_{session.node_id}")],
+                    [InlineKeyboardButton("🩺 عیب‌یابی مرزبان", callback_data=f"mza_nsetup_{session.node_id}")],
                     [InlineKeyboardButton("🖥 جزئیات Node", callback_data=f"mza_node_{session.node_id}")],
                     [InlineKeyboardButton("🔙 نودها", callback_data=_mza_nodes_list_callback(context))],
                 ]),
@@ -20521,18 +20550,18 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ]),
             )
             return
-        ok_reconnect, payload = await service.reconnect_node(node_id)
-        if not ok_reconnect:
-            log.warning("Marzban node reconnect failed for %s: %r", node_id, payload)
-            await query.edit_message_text(
-                f"❌ درخواست Reconnect ناموفق بود.\n<code>{esc(payload)}</code>",
-                parse_mode='HTML',
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("↩️ بازگشت", callback_data=f"mza_node_{node_id}")]
-                ]),
-            )
-            return
-        await _show_marzban_node_detail(query, context, node_id)
+        expected = (node.get("address"), node.get("port"), node.get("api_port"))
+        await query.edit_message_text("⏳ در حال بررسی و اتصال مجدد نود به مرزبان...")
+        result = await _mza_wait_node_connected(service, node_id, expected=expected)
+        await query.edit_message_text(
+            _mza_connection_result_text(result),
+            parse_mode='HTML',
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔄 تلاش مجدد اتصال", callback_data=f"mza_nreconnect_{node_id}")],
+                [InlineKeyboardButton("🩺 عیب‌یابی مرزبان", callback_data=f"mza_nsetup_{node_id}")],
+                [InlineKeyboardButton("↩️ جزئیات نود", callback_data=f"mza_node_{node_id}")],
+            ]),
+        )
         return
 
     elif d.startswith('mza_nrepair_confirm_'):

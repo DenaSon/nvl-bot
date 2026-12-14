@@ -148,6 +148,15 @@ class TeamContactTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Wrong_Handle",self.text())
         self.assertTrue(all(not a.startswith(("tg://","https://")) for a in self.actions()))
 
+    async def test_rejected_link_delivery_preserves_financial_detail(self):
+        self.render.side_effect = [False,True]
+        await self.show(self.query,self.ctx,view="detail",child_id=2)
+        self.assertEqual(self.render.await_count,2)
+        self.assertIn("tg://user?id=102",[a for row in self.render.await_args_list[0].args[2] for _,a in row])
+        self.assertTrue(all(not a.startswith(("tg://","https://")) for a in self.actions()))
+        self.assertIn("خالص خرید",self.text())
+        self.assertIn("team_detail_all_1_2",self.actions())
+
     async def test_reparent_or_rebind_during_network_lookup(self):
         async def changed(tid):
             with self.connect() as db:

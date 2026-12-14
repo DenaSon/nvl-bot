@@ -246,6 +246,8 @@ def mark_uncertain(conn, operation_id, customer_id, reason_code):
     # Only structured codes, never raw exception text or backend response.
     if type(reason_code) is not str or reason_code not in {
         "BACKEND_UNCERTAIN", "WORKER_INTERRUPTED", "VERIFY_FAILED",
+        "USERNAME_EXISTS", "INBOUND_UNAVAILABLE", "INBOUND_MISMATCH",
+        "CREATE_REJECTED", "PROTOCOL_MISMATCH",
     }:
         raise ValueError("invalid reason_code")
     changed = conn.execute(

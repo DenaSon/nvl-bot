@@ -72,8 +72,29 @@ def menu():
         [InlineKeyboardButton("📦 پلن‌های فعال", style="primary", callback_data=_PREFIX+"plans:0")],
         [InlineKeyboardButton("📊 گزارش سفارش‌ها", style="primary", callback_data=_PREFIX+"report")],
         [InlineKeyboardButton("🧾 رسیدهای در انتظار", style="primary", callback_data=_PREFIX+"receipts")],
+        [InlineKeyboardButton("🌐 پروتکل‌ها و ورودی‌ها", style="primary", callback_data=_PREFIX+"inbounds:0")],
+        [InlineKeyboardButton("⚠️ سفارش‌های نیازمند بررسی", callback_data=_PREFIX+"holds")],
         [InlineKeyboardButton("⚙️ تنظیمات فروشگاه", style="primary", callback_data=_PREFIX+"help")],
     ])
+
+
+_REASONS={
+    "BACKEND_UNCERTAIN":"پاسخ نامطمئن مرزبان؛ نیازمند بررسی",
+    "VERIFY_FAILED":"مغایرت اطلاعات اشتراک",
+    "WORKER_INTERRUPTED":"پردازش متوقف شده",
+    "USERNAME_EXISTS":"نام کاربری در مرزبان وجود دارد",
+    "INBOUND_UNAVAILABLE":"دریافت ورودی‌های مرزبان ناموفق بود",
+    "INBOUND_MISMATCH":"ورودی انتخاب‌شده حذف شده یا نامعتبر است",
+    "CREATE_REJECTED":"درخواست ساخت توسط مرزبان رد شد",
+    "PROTOCOL_MISMATCH":"پروتکل‌ها یا ورودی‌های اشتراک مغایرت دارند",
+    "PREPARATION_FAILED":"رزرو یا آماده‌سازی سفارش ناموفق بود",
+}
+
+def held_orders(conn):
+    store._check(conn)
+    return conn.execute("""SELECT id,operation_id,customer_id,service_type FROM orders
+        WHERE fulfillment_state='HOLD' AND checkout_mode='LIVE' AND payment_state='PAID'
+        AND service_type IN ('v2ray','v2ray_vol') ORDER BY created_at DESC,id DESC LIMIT 20""").fetchall()
 
 
 def back():
@@ -226,6 +247,61 @@ class RetailAdmin:
             log.warning("RETAIL_ADMIN_DB_UNAVAILABLE")
             await msg.reply_text("فروشگاه در دسترس نیست. عملیات انجام نشد.")
 
+    async def inbound_screen(self, q, manager, page):
+        if not 0<=page<=100000:
+            raise ValueError("invalid page")
+        catalog,selected=await manager.snapshot()
+        choices=dict(catalog)
+        for tag in selected:
+            choices.setdefault(tag,"missing")
+        entries=sorted(choices.items(),key=lambda item:(item[1],item[0]))
+        start=page*8
+        if start>=len(entries) and page:
+            raise ValueError("invalid page")
+        buttons=[]
+        for tag,protocol in entries[start:start+8]:
+            on=tag in selected
+            label=("✅ " if on else "◻️ ")+protocol.upper()+" | "+tag
+            token=manager.token(tag,protocol)
+            buttons.append([InlineKeyboardButton(label[:90],
+                callback_data=_PREFIX+f"it:{0 if on else 1}:{token}:{page}")])
+        nav=[]
+        if page:
+            nav.append(InlineKeyboardButton("قبلی",callback_data=_PREFIX+f"inbounds:{page-1}"))
+        if start+8<len(entries):
+            nav.append(InlineKeyboardButton("بعدی",callback_data=_PREFIX+f"inbounds:{page+1}"))
+        if nav:
+            buttons.append(nav)
+        buttons.append([InlineKeyboardButton("🔄 همگام‌سازی با مرزبان",callback_data=_PREFIX+f"inbounds:{page}")])
+        buttons.append([InlineKeyboardButton("↩️ بازگشت",callback_data=_PREFIX+"home")])
+        await q.edit_message_text(
+            "مدیریت پروتکل‌ها و ورودی‌های فروشگاه\n\n"
+            f"ورودی‌های انتخاب‌شده: {len(selected)}\n"
+            "تغییرات فقط برای ساخت اشتراک جدید اعمال می‌شوند. "
+            "حداقل یک ورودی باید فعال بماند. MISSING یعنی ورودی در مرزبان یافت نشد.",
+            reply_markup=InlineKeyboardMarkup(buttons))
+
+    async def hold_screen(self,q):
+        rows=await self.call(held_orders)
+        lines=["سفارش‌های V2Ray نیازمند بررسی (۲۰ مورد اخیر)"]
+        def reasons():
+            db=sqlite3.connect(Path(self.master_path).resolve().as_uri()+"?mode=ro",uri=True)
+            try:
+                result=[]
+                for oid,operation,customer,kind in rows:
+                    row=db.execute("SELECT state,reason_code FROM retail_core_operations WHERE operation_id=? AND customer_id=?",
+                        (operation,customer)).fetchone()
+                    reason=(row[1] or "WORKER_INTERRUPTED") if row else "PREPARATION_FAILED"
+                    result.append(f"{oid[:12]} | {kind} | {_REASONS.get(reason,'نیازمند بررسی دستی')}")
+                return result
+            finally:
+                db.close()
+        if rows:
+            lines.extend(await asyncio.to_thread(reasons))
+        else:
+            lines.append("سفارشی وجود ندارد.")
+        await q.edit_message_text("\n\n".join(lines),reply_markup=back())
+
     async def callback(self, update, context):
         q = update.callback_query
         if not await self.allowed(update):
@@ -242,6 +318,27 @@ class RetailAdmin:
                     raise ValueError("unknown help section")
                 text, markup = help_screen(section)
                 await q.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+            elif data.startswith("inbounds:") or data.startswith("it:"):
+                manager=getattr(context,"bot_data",{}).get("retail_inbound_manager")
+                if manager is None:
+                    await q.edit_message_text("اتصال فروشگاه به مرزبان فعال نیست.",reply_markup=back())
+                    return
+                if data.startswith("it:"):
+                    _,enabled,token,page=data.split(":")
+                    if enabled not in ("0","1"):
+                        raise ValueError("invalid inbound action")
+                    try:
+                        await manager.set_tag(token,enabled=="1",lambda:self.allowed(update))
+                    except ValueError:
+                        await q.edit_message_text("انتخاب معتبر نیست یا آخرین ورودی فعال است. دوباره همگام‌سازی کنید.",
+                            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔄 همگام‌سازی",callback_data=_PREFIX+"inbounds:0")],
+                                [InlineKeyboardButton("↩️ بازگشت",callback_data=_PREFIX+"home")]]))
+                        return
+                else:
+                    page=data.split(":")[1]
+                await self.inbound_screen(q,manager,int(page))
+            elif data=="holds":
+                await self.hold_screen(q)
             elif data == "report":
                 customers, states = await self.call(report)
                 await q.edit_message_text(

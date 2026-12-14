@@ -126,11 +126,14 @@ class HttpxMarzbanTransport:
 class MarzbanRetailPort:
     """Concrete execution port. Use only under a trusted Core shared fence."""
 
+    strict_create_verification=True
+
     def __init__(self, backend_id, transport):
         if type(backend_id) is not str or _BACKEND.fullmatch(backend_id) is None:
             raise ValueError("invalid backend identifier")
         self._backend_id = backend_id
         self._transport = transport
+        self.last_create_reason=None
 
     @property
     def backend_id(self):
@@ -155,8 +158,21 @@ class MarzbanRetailPort:
             return Observation("ABSENT")
         return Observation("UNKNOWN")
 
+    async def list_inbounds(self):
+        found=await self._request("GET","/api/inbounds")
+        if found.status!=200 or type(found.payload) is not dict:
+            raise RuntimeError("inbound catalog unavailable")
+        from marzban_admin import flatten_marzban_inbounds
+        grouped={}
+        for row in flatten_marzban_inbounds(found.payload):
+            grouped.setdefault(row["tag"],set()).add(row["protocol"])
+        return {tag:next(iter(protocols)) for tag,protocols in grouped.items()
+                if len(protocols)==1 and tag.strip()==tag and 0<len(tag)<=256
+                and not any(ord(c)<32 or ord(c)==127 for c in tag)}
+
     async def create(self, username, *, data_limit_bytes, expire, selected_inbound_tags,
                      reset_strategy, status, note):
+        self.last_create_reason=None
         _user_path(username)
         if not _valid_int(data_limit_bytes, _MAX_QUOTA) or not _valid_int(expire):
             raise ValueError("invalid create limits")
@@ -175,23 +191,36 @@ class MarzbanRetailPort:
             raise ValueError("explicit inbound selection required")
         found = await self._request("GET", "/api/inbounds")
         if found.status != 200 or type(found.payload) is not dict:
+            self.last_create_reason="INBOUND_UNAVAILABLE"
             return False
         # Reject ambiguous tags advertised for different protocols.
         from marzban_admin import flatten_marzban_inbounds
         rows = flatten_marzban_inbounds(found.payload)
         for tag in selected_inbound_tags:
             if len({r["protocol"] for r in rows if r["tag"] == tag}) != 1:
+                self.last_create_reason="INBOUND_MISMATCH"
                 return False
         try:
             inbounds = build_user_inbounds(found.payload, selected_inbound_tags)
         except ValueError:
+            self.last_create_reason="INBOUND_MISMATCH"
             return False
         payload = dict(username=username, proxies={p: {} for p in inbounds},
                        inbounds=inbounds, data_limit=data_limit_bytes, expire=expire,
                        status=status, data_limit_reset_strategy=reset_strategy, note=note)
         result = await self._request("POST", "/api/user", json_data=payload)
-        return (result.status in {200, 201} and type(result.payload) is dict
-                and result.payload.get("username") == username)
+        accepted=(result.status in {200,201} and type(result.payload) is dict
+                  and result.payload.get("username")==username)
+        if not accepted:
+            self.last_create_reason=("CREATE_REJECTED" if result.status in {400,401,403,409,422}
+                                     else "BACKEND_UNCERTAIN")
+            return False
+        # Exact protocol mapping is verified against the actual POST intent.
+        from nvl_retail_marzban_verification import protocols_match
+        if not protocols_match(result.payload,inbounds):
+            self.last_create_reason="PROTOCOL_MISMATCH"
+            return False
+        return True
 
     async def modify(self, username, **changes):
         path = _user_path(username)

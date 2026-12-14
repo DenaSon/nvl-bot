@@ -4,6 +4,7 @@ The public shop never receives Core credentials. Order ownership and durable
 claims are enforced by the existing workers. No account allowlist.
 """
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -289,6 +290,87 @@ async def loop(runtime):
         await asyncio.sleep(15)
 
 
+_INBOUND_KEY = "retail_v2ray_inbounds_v1"
+
+def _tag_list(value):
+    if (type(value) not in (list, tuple) or not value
+            or any(type(t) is not str or not t or t.strip()!=t or len(t)>256
+                   or any(ord(c)<32 or ord(c)==127 for c in t) for t in value)
+            or len(set(value))!=len(value)):
+        raise ValueError("explicit inbound tags required")
+    return tuple(value)
+
+
+class InboundManager:
+    """Backend-bound policy, stored using the existing Core settings table."""
+    def __init__(self, *, port, fallback, master_connection, ready, guard):
+        self.port=port
+        self.fallback=_tag_list(fallback)
+        self.master_connection=master_connection
+        self.ready=ready
+        self.guard=guard
+
+    def selected(self, conn):
+        row=conn.execute("SELECT value FROM settings WHERE key=?", (_INBOUND_KEY,)).fetchone()
+        if row is None:
+            return self.fallback
+        value=json.loads(row[0])
+        if type(value) is not dict or value.get("backend_id")!=self.port.backend_id:
+            raise ValueError("inbound policy backend mismatch")
+        return _tag_list(value.get("tags"))
+
+    @staticmethod
+    def token(tag, protocol):
+        return hashlib.sha256(json.dumps([tag,protocol],ensure_ascii=True).encode()).hexdigest()[:24]
+
+    async def snapshot(self):
+        if self.ready() is not True:
+            raise RuntimeError("retail backend unavailable")
+        catalog=await self.port.list_inbounds()
+        if self.ready() is not True:
+            raise RuntimeError("retail backend changed")
+        with self.master_connection() as conn:
+            selected=self.selected(conn)
+        return catalog, selected
+
+    async def set_tag(self, token, enabled, authorize):
+        if type(enabled) is not bool or self.ready() is not True:
+            raise ValueError("invalid inbound action")
+        catalog=await self.port.list_inbounds()
+        if await authorize() is not True or self.ready() is not True:
+            raise RuntimeError("retail administration unavailable")
+        with self.master_connection() as conn:
+            if conn.in_transaction:
+                raise RuntimeError("inbound settings require idle connection")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self.guard(conn)
+                selected=list(self.selected(conn))
+                candidates=dict(catalog)
+                for tag in selected:
+                    candidates.setdefault(tag, "missing")
+                matches=[tag for tag,protocol in candidates.items() if self.token(tag,protocol)==token]
+                if len(matches)!=1:
+                    raise ValueError("stale inbound selection")
+                tag=matches[0]
+                if enabled:
+                    if tag not in catalog:
+                        raise ValueError("inbound unavailable")
+                    if tag not in selected:
+                        selected.append(tag)
+                elif tag in selected:
+                    selected.remove(tag)
+                selected=_tag_list(selected)
+                if self.ready() is not True:
+                    raise RuntimeError("retail backend changed")
+                conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)",
+                    (_INBOUND_KEY,json.dumps(dict(backend_id=self.port.backend_id,tags=list(selected)))))
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+
+
 def config(env,legacy_token):
     """All values are explicit operator configuration; no fallback to main bot."""
     if env.get("NVL_RETAIL_ENABLED")!="1":
@@ -296,10 +378,7 @@ def config(env,legacy_token):
     token=env.get("NVL_RETAIL_TOKEN","")
     if not token or token==legacy_token:
         raise ValueError("independent Retail bot token required")
-    tags=json.loads(env["NVL_RETAIL_INBOUND_TAGS"])
-    if (type(tags) is not list or not tags or any(type(t) is not str or not t.strip() for t in tags)
-            or len(set(tags))!=len(tags)):
-        raise ValueError("explicit inbound tags required")
+    tags=list(_tag_list(json.loads(env["NVL_RETAIL_INBOUND_TAGS"])))
     return dict(token=token,tags=tags,
         backend_id=env["NVL_RETAIL_BACKEND_ID"],base=env["NVL_RETAIL_SUBSCRIPTION_BASE"],
         retail_path=env["NVL_RETAIL_DB"])
@@ -341,10 +420,12 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
     sw=ssh.SSHFulfillment(ready=ready,assert_write_allowed=guard,route=route,
         schedule=schedule,run_cmd=run_cmd,sync_limit=sync_limit,build_invoice=invoice,
         build_delivery=build_delivery if rich_delivery else None)
+    inbound_manager=InboundManager(port=port,fallback=cfg["tags"],
+        master_connection=master_connection,ready=ready,guard=guard)
     vw=orders.MarzbanFulfillment(adapter_options=dict(backend_id=cfg["backend_id"],
         calendar_zone="Asia/Tehran",subscription_base=cfg["base"],
         approved_subscription_origins=[cfg["base"]],authorize=authorize),
-        inbound_tags=cfg["tags"],ready=ready)
+        inbound_tags=cfg["tags"],ready=ready,tag_provider=inbound_manager.selected)
     bot=Bot(cfg["token"])
     try:
         await bot.initialize()
@@ -381,6 +462,7 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
                 await loop(runtime)
             finally:
                 await bot.shutdown()
+        app.bot_data["retail_inbound_manager"] = inbound_manager
         app.bot_data["retail_sender"] = bot
         app.bot_data["retail_stage_task"]=asyncio.create_task(run())
     except BaseException:
@@ -389,6 +471,7 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
 
 
 async def stop_stage(app):
+    app.bot_data.pop("retail_inbound_manager", None)
     app.bot_data.pop("retail_sender", None)
     task=app.bot_data.pop("retail_stage_task",None)
     if task:

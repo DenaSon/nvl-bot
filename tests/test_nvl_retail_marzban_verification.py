@@ -120,3 +120,13 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             f=Fake(result)
             self.assertEqual(await m.inspect_backend(f,x),expected)
             self.assertEqual(f.calls,[x.username])
+
+
+class ProtocolVerificationTests(unittest.TestCase):
+    def test_exact_proxy_and_inbound_group_match(self):
+        from nvl_retail_marzban_verification import protocols_match
+        payload={"inbounds":{"vless":["a"],"vmess":["b"]},"proxies":{"vless":{},"vmess":{}}}
+        self.assertTrue(protocols_match(payload,{"vless":["a"],"vmess":["b"]}))
+        self.assertFalse(protocols_match(payload,{"vmess":["a"],"vless":["b"]}))
+        self.assertFalse(protocols_match(dict(payload,proxies={"vless":{}})))
+        self.assertFalse(protocols_match(dict(payload,proxies={"vless":{},"vmess":{},"trojan":{}})))

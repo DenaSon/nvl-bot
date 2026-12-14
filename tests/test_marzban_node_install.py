@@ -1,7 +1,9 @@
+import asyncio
 import hashlib
 import json
 import pathlib
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
 import unittest
 
 import marzban_node_bootstrap as bootstrap
@@ -459,6 +461,24 @@ class NodeInstallTests(unittest.TestCase):
                 self.assertFalse(any(" compose " in c and ("pull" in c or " up " in c) for c in captured[0].commands))
                 self.assertEqual("docker start marzban-node" in captured[0].commands,stopped)
 
+    def test_resumed_node_runs_shared_connection_verification(self):
+        session=install_ready_session()
+        seen=[]
+        def factory(credentials,**kw):
+            return InstallFakeExecutor(credentials,ownership="nvl",existing_running=True,
+                existing_verified=True,existing_stopped=True,**kw)
+        def verify():
+            self.assertIsNone(session.password)
+            seen.append(True)
+            return installer.NodeConnectionReport("connected","26.6.1","CONNECTED",1)
+        report=installer.run_install(session,certificate=VALID_CERT,executor_factory=factory,
+            verify_connection=verify)
+        self.assertTrue(report.success,report.error)
+        self.assertTrue(report.connection.connected)
+        self.assertTrue(report.listeners_rechecked)
+        self.assertTrue(report.service_port_listening)
+        self.assertEqual(seen,[True])
+
     def test_explicit_image_pin_is_validated(self):
         digest="gozargah/marzban-node@sha256:"+"a"*64
         with patch.dict("os.environ",{installer.IMAGE_ENV:digest}):
@@ -467,6 +487,78 @@ class NodeInstallTests(unittest.TestCase):
         with patch.dict("os.environ",{installer.IMAGE_ENV:"other/image:latest"}):
             with self.assertRaises(ValueError):
                 installer.target_image()
+
+class NodeConnectionTests(unittest.IsolatedAsyncioTestCase):
+    def node(self, status, **changes):
+        return dict(address="172.86.117.246",port=62050,api_port=62051,
+                    status=status, xray_version="26.6.1" if status=="connected" else "", **changes)
+
+    async def test_waits_for_connected_after_one_reconnect(self):
+        service=SimpleNamespace(get_node=AsyncMock(side_effect=[
+            (True,self.node("connecting")),(True,self.node("connecting")),(True,self.node("connected"))]),
+            reconnect_node=AsyncMock(return_value=(True,{})))
+        report=await installer.verify_node_connection(service,1,timeout=1,interval=.01,
+                    expected=("172.86.117.246",62050,62051))
+        self.assertTrue(report.connected)
+        self.assertEqual(report.reconnect_attempts,1)
+        service.reconnect_node.assert_awaited_once_with(1)
+
+    async def test_disabled_changed_and_already_connected_do_not_reconnect(self):
+        for node, reason in [(self.node("disabled"),"DISABLED"),
+            (dict(self.node("connecting"),port=62052),"DESTINATION_CHANGED"),
+            (self.node("connected"),"CONNECTED")]:
+            service=SimpleNamespace(get_node=AsyncMock(return_value=(True,node)),
+                reconnect_node=AsyncMock())
+            report=await installer.verify_node_connection(service,1,timeout=.1,
+                expected=("172.86.117.246",62050,62051))
+            self.assertEqual(report.reason,reason)
+            service.reconnect_node.assert_not_awaited()
+
+    async def test_explicit_manual_reconnect_still_runs_for_connected_node(self):
+        service=SimpleNamespace(get_node=AsyncMock(return_value=(True,self.node("connected"))),
+            reconnect_node=AsyncMock(return_value=(True,{})))
+        report=await installer.verify_node_connection(service,1,timeout=.1,interval=.01,force_reconnect=True)
+        self.assertTrue(report.connected)
+        service.reconnect_node.assert_awaited_once_with(1)
+
+    async def test_rejected_reconnect_not_reported_as_firewall(self):
+        service=SimpleNamespace(get_node=AsyncMock(return_value=(True,self.node("connecting"))),
+            reconnect_node=AsyncMock(return_value=(False,"secret backend response")))
+        report=await installer.verify_node_connection(service,1,timeout=.04,interval=.01)
+        self.assertEqual(report.reason,"RECONNECT_FAILED")
+        self.assertNotIn("secret",repr(report))
+
+    async def test_panel_error_classified_without_raw_message(self):
+        service=SimpleNamespace(get_node=AsyncMock(return_value=(True,self.node("error",message="TLS handshake secret"))),
+            reconnect_node=AsyncMock(return_value=(True,{})))
+        report=await installer.verify_node_connection(service,1,timeout=.04,interval=.01)
+        self.assertEqual(report.reason,"TLS_ERROR")
+        self.assertNotIn("secret",repr(report))
+
+    async def test_panel_unavailable_does_not_reconnect(self):
+        service=SimpleNamespace(get_node=AsyncMock(return_value=(False,None)),reconnect_node=AsyncMock())
+        report=await installer.verify_node_connection(service,1,timeout=.03,interval=.01)
+        self.assertEqual(report.reason,"PANEL_UNAVAILABLE")
+        service.reconnect_node.assert_not_awaited()
+
+
+class PostInstallDiagnosticsTests(unittest.TestCase):
+    def test_post_connection_rechecks_ports_without_retaining_password(self):
+        session=install_ready_session()
+        instances=[]
+        def factory(credentials, **kwargs):
+            remote=InstallFakeExecutor(credentials, **kwargs)
+            instances.append(remote)
+            return remote
+        report=installer.run_install(session, certificate=VALID_CERT,executor_factory=factory,
+            verify_connection=lambda:installer.NodeConnectionReport("connected","26.6.1","CONNECTED",1))
+        self.assertTrue(report.success)
+        self.assertTrue(report.connection.connected)
+        self.assertTrue(report.listeners_rechecked)
+        self.assertTrue(report.api_port_listening)
+        self.assertIsNone(session.password)
+        self.assertTrue(instances[0].closed)
+        self.assertGreaterEqual(instances[0].commands.count("ss -H -ltn"),3)
 
 if __name__ == "__main__":
     unittest.main()

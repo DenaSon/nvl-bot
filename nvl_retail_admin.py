@@ -292,7 +292,7 @@ class RetailAdmin:
                     row=db.execute("SELECT state,reason_code FROM retail_core_operations WHERE operation_id=? AND customer_id=?",
                         (operation,customer)).fetchone()
                     reason=(row[1] or "WORKER_INTERRUPTED") if row else "PREPARATION_FAILED"
-                    result.append(f"{oid[:12]} | {kind} | {_REASONS.get(reason,'نیازمند بررسی دستی')}")
+                    result.append(f"{oid} | {kind} | {_REASONS.get(reason,'نیازمند بررسی دستی')}")
                 return result
             finally:
                 db.close()

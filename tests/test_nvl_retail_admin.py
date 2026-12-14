@@ -166,9 +166,6 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.add_handler.call_count,2)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
     async def test_inbound_access_and_opaque_callbacks(self):
         from nvl_retail_runtime import InboundManager
         manager=SimpleNamespace(snapshot=AsyncMock(return_value=({"a"*150:"vless","b":"vmess"},("b",))),
@@ -183,3 +180,7 @@ if __name__ == "__main__":
         callbacks=[b.callback_data for row in markup.inline_keyboard for b in row]
         self.assertTrue(all(len(s.encode())<=64 for s in callbacks))
         self.assertTrue(any(s.startswith("nvlretailadmin:it:") for s in callbacks))
+
+
+if __name__ == "__main__":
+    unittest.main()

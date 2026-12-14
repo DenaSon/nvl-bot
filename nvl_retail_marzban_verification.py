@@ -145,7 +145,7 @@ def protocols_match(payload, expected=None):
         frozenset(groups[key])==frozenset(expected[key]) for key in groups))
 
 
-def inspect_create(intent: CreateIntent, payload, *, require_proxies=False):
+def inspect_create(intent: CreateIntent, payload, *, require_proxies=False, expected_inbounds=None):
     """FIELD_MATCH is deliberately not SUCCEEDED or ownership evidence."""
     if type(payload) is not dict:
         return "UNKNOWN"
@@ -160,7 +160,7 @@ def inspect_create(intent: CreateIntent, payload, *, require_proxies=False):
             or payload.get("data_limit_reset_strategy") != "no_reset"
             or payload.get("note") != intent.note):
         return "MISMATCH"
-    if require_proxies and not protocols_match(payload):
+    if require_proxies and not protocols_match(payload,expected_inbounds):
         return "PROTOCOL_MISMATCH"
     if not isinstance(payload.get("subscription_url"), str) or not payload["subscription_url"].strip():
         return "UNKNOWN"

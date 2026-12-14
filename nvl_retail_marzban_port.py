@@ -134,6 +134,7 @@ class MarzbanRetailPort:
         self._backend_id = backend_id
         self._transport = transport
         self.last_create_reason=None
+        self.last_create_inbounds=None
 
     @property
     def backend_id(self):
@@ -173,6 +174,7 @@ class MarzbanRetailPort:
     async def create(self, username, *, data_limit_bytes, expire, selected_inbound_tags,
                      reset_strategy, status, note):
         self.last_create_reason=None
+        self.last_create_inbounds=None
         _user_path(username)
         if not _valid_int(data_limit_bytes, _MAX_QUOTA) or not _valid_int(expire):
             raise ValueError("invalid create limits")
@@ -215,6 +217,7 @@ class MarzbanRetailPort:
             self.last_create_reason=("CREATE_REJECTED" if result.status in {400,401,403,409,422}
                                      else "BACKEND_UNCERTAIN")
             return False
+        self.last_create_inbounds=inbounds
         # Exact protocol mapping is verified against the actual POST intent.
         from nvl_retail_marzban_verification import protocols_match
         if not protocols_match(result.payload,inbounds):

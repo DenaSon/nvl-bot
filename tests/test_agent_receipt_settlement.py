@@ -116,6 +116,33 @@ class ReceiptSettlementTests(unittest.TestCase):
         with self.connect() as db:
             self.assertEqual(db.execute("SELECT status FROM receipts WHERE id=1").fetchone()[0], "pending")
 
+    def test_real_receipt_flow_unlocks_prepaid_application_only_after_settlement(self):
+        with self.connect() as db:
+            db.executescript("""
+                ALTER TABLE agents ADD COLUMN username TEXT;
+                ALTER TABLE agents ADD COLUMN password TEXT;
+                ALTER TABLE agents ADD COLUMN username_prefix TEXT;
+                ALTER TABLE agents ADD COLUMN referral_code TEXT;
+                UPDATE agents SET username='parent',username_prefix='demo',password='hash' WHERE id=1;
+                UPDATE agents SET username='draft',balance=0,emergency_used=0,emergency_request_count=0 WHERE id=2;
+                CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);
+                CREATE TABLE bot_access(telegram_id INTEGER,role TEXT,active INTEGER);
+                INSERT INTO bot_access VALUES(900,'super_admin',1);
+                INSERT INTO agent_applications(telegram_id,name,phone,parent_id,parent_name,status,created_at,minimum,agent_id,prepaid)
+                  VALUES(102,'Child','12345678',1,'Parent','pending',1,300,2,1);
+                DELETE FROM receipts WHERE id<>1;
+            """)
+        store = nvl_agent_applications.Applications(self.connect,"master")
+        with self.assertRaises(nvl_agent_applications.Unavailable):
+            store.submit(102,1)
+        self.assertEqual(self.approve(),"approved")
+        self.assertEqual(self.balances(),(700,300,500))
+        row = store.submit(102,1)
+        self.assertIsNotNone(row["submitted_at"])
+        self.assertEqual(store.review(900,1,"approve")["agent_id"],2)
+        self.assertEqual(store.activate(102,1,"hash"),(2,"draft"))
+        self.assertEqual(self.balances(),(700,300,500))
+
     def test_rejection_does_not_move_credit(self):
         status, _ = self.review(1,2,None,approve=False,role="agent",actor_aid=1,actor_uid=101)
         self.assertEqual(status,"rejected")

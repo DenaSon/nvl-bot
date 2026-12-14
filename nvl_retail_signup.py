@@ -148,6 +148,9 @@ class RetailSignup:
             return await message.reply_text("از دکمه‌های مرحله قبل استفاده کنید. برای لغو /cancel را بزنید.")
 
         payload = {"uid": user.id, "op": action}
+        # Telegram supplies this field; never accept an editable username from the form.
+        if hasattr(user, "username"):
+            payload["telegram_username"] = user.username
         if action in ("begin", "status", "cancel"):
             await dismiss(message, data)
             if action == "cancel":

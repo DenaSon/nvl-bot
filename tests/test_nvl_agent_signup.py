@@ -240,6 +240,70 @@ class StoreTests(Database, unittest.TestCase):
         with self.assertRaises(Unavailable):
             self.store.review(11, rid, "approve")
 
+    def test_partial_and_unverified_balance_cannot_submit(self):
+        rid = self.prepare(parent=1)
+        self.assertEqual(self.store.drafts(11,0)[0]["id"],rid)
+        self.credit(200000)
+        with self.assertRaises(Unavailable):
+            self.store.submit(42,rid)
+        self.credit(-200000)
+        self.settle(199999)
+        self.assertEqual(self.store.due(42,rid),(2,1))
+        with self.assertRaises(Unavailable):
+            self.store.submit(42,rid)
+        self.settle(1)
+        with self.connect() as db:
+            db.execute("INSERT INTO receipts(agent_id,status) VALUES(2,'pending')")
+        with self.assertRaises(Unavailable):
+            self.store.submit(42,rid)
+        with self.connect() as db:
+            db.execute("DELETE FROM receipts WHERE status='pending'")
+        with self.assertRaises(Unavailable):
+            self.store.submit(43,rid)
+        with ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(self.store.submit,42,rid) for _ in range(2)]
+        self.assertCountEqual([type(job.exception()) for job in jobs], [type(None),Unavailable])
+        self.assertEqual(self.store.queue(11,False,0)[0]["id"],rid)
+        self.assertFalse(self.store.drafts(11,0))
+
+    def test_refund_reverses_partner_credit_exactly_once(self):
+        with self.connect() as db:
+            db.execute("UPDATE agents SET balance=500000 WHERE id=1")
+        rid = self.prepare(parent=1)
+        self.settle(120000,owner=1)
+        self.settle(80000)
+        self.store.submit(42,rid)
+        rejected = self.store.review(11,rid,"info")
+        self.assertEqual(rejected["balance"],200000)
+        row, receipts = self.store.refund_details(12,rid)
+        self.assertEqual(len(receipts),2)
+        with self.connect() as db:
+            self.assertEqual(db.execute("SELECT balance FROM agents WHERE id=1").fetchone()[0],380000)
+        self.store.review(12,rid,"refund")
+        with self.assertRaises(Unavailable):
+            self.store.review(12,rid,"refund")
+        with self.connect() as db:
+            self.assertEqual(db.execute("SELECT balance FROM agents WHERE id=1").fetchone()[0],500000)
+            self.assertEqual(db.execute("SELECT balance,telegram_id,parent_id,password FROM agents WHERE id=2").fetchone(),(0,0,0,None))
+            self.assertEqual(db.execute("SELECT amount_toman,card_owner_agent_id FROM nvl_business_events WHERE kind='SIGNUP_REFUND' ORDER BY id").fetchall(),
+                             [(120000,1),(80000,None)])
+            report = nvl_daily_business.summarize(db,nvl_daily_business.datetime.now(nvl_daily_business.TEHRAN).date())
+            self.assertEqual(report["signup_central_refunds"],80000)
+            self.assertEqual(report["signup_partner_refunds"],120000)
+
+    def test_draft_rejection_waits_for_receipt_and_refund(self):
+        rid = self.prepare()
+        with self.connect() as db:
+            db.execute("INSERT INTO receipts(agent_id,status) VALUES(2,'pending')")
+        with self.assertRaises(Unavailable):
+            self.store.review(11,rid,"info")
+        with self.connect() as db:
+            db.execute("DELETE FROM receipts WHERE status='pending'")
+        row = self.store.review(11,rid,"info")
+        self.assertTrue(row["refund_at"])
+        with self.connect() as db:
+            self.assertEqual(db.execute("SELECT balance,telegram_id FROM agents WHERE id=2").fetchone(),(0,0))
+
     def test_ledger_failure_rolls_back_approval(self):
         rid = self.funded_request()
         with patch.object(nvl_daily_business, "record_event", side_effect=sqlite3.IntegrityError):

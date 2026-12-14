@@ -129,7 +129,23 @@ def _tags(payload):
     return frozenset(result) if len(result) == len(set(result)) else None
 
 
-def inspect_create(intent: CreateIntent, payload):
+def protocols_match(payload, expected=None):
+    """Require a valid protocol-to-inbound mapping and enabled proxy entries."""
+    if type(payload) is not dict:
+        return False
+    groups=payload.get("inbounds")
+    proxies=payload.get("proxies")
+    if type(groups) is not dict or not groups or type(proxies) is not dict:
+        return False
+    if set(groups)!=set(proxies) or not set(groups)<={"vless","vmess","trojan","shadowsocks"}:
+        return False
+    if any(type(v) is not dict for v in proxies.values()) or _tags(payload) is None:
+        return False
+    return expected is None or (set(groups)==set(expected) and all(
+        frozenset(groups[key])==frozenset(expected[key]) for key in groups))
+
+
+def inspect_create(intent: CreateIntent, payload, *, require_proxies=False, expected_inbounds=None):
     """FIELD_MATCH is deliberately not SUCCEEDED or ownership evidence."""
     if type(payload) is not dict:
         return "UNKNOWN"
@@ -144,6 +160,8 @@ def inspect_create(intent: CreateIntent, payload):
             or payload.get("data_limit_reset_strategy") != "no_reset"
             or payload.get("note") != intent.note):
         return "MISMATCH"
+    if require_proxies and not protocols_match(payload,expected_inbounds):
+        return "PROTOCOL_MISMATCH"
     if not isinstance(payload.get("subscription_url"), str) or not payload["subscription_url"].strip():
         return "UNKNOWN"
     return "FIELD_MATCH"

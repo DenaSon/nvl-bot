@@ -38,7 +38,7 @@ class PortTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_create_selected_inbounds_and_single_write(self):
         t = FakeTransport(HttpResult(200, {"vless":[{"tag":"a"},{"tag":"b"}]}),
-                          HttpResult(201, {"username":"retail_test"}))
+                          HttpResult(201, {"username":"retail_test","inbounds":{"vless":["a"]},"proxies":{"vless":{}}}))
         p = MarzbanRetailPort("mb:test", t)
         self.assertTrue(await p.create("retail_test", data_limit_bytes=0, expire=1800000000,
             selected_inbound_tags=["a"], reset_strategy="no_reset",status="active",note="IP_LIMIT:2"))
@@ -48,6 +48,25 @@ class PortTests(unittest.IsolatedAsyncioTestCase):
                 inbounds={"vless":["a"]},data_limit=0,expire=1800000000,status="active",
                 data_limit_reset_strategy="no_reset",note="IP_LIMIT:2"))
         ])
+
+    async def test_catalog_and_multiple_protocols(self):
+        catalog={"vless":[{"tag":"a"}],"vmess":[{"tag":"b"}],"trojan":[{"tag":"c"}],"shadowsocks":[{"tag":"d"}]}
+        groups={k:[v[0]["tag"]] for k,v in catalog.items()}
+        t=FakeTransport(HttpResult(200,catalog),HttpResult(200,catalog),
+            HttpResult(201,dict(username="retail_test",inbounds=groups,proxies={k:{} for k in groups})))
+        p=MarzbanRetailPort("mb:test",t)
+        self.assertEqual(await p.list_inbounds(),{"a":"vless","b":"vmess","c":"trojan","d":"shadowsocks"})
+        self.assertTrue(await p.create("retail_test",data_limit_bytes=1024,expire=0,
+            selected_inbound_tags=["a","b","c","d"],reset_strategy="no_reset",status="active",note=""))
+        self.assertEqual(t.calls[-1][2]["inbounds"],groups)
+
+    async def test_create_rejects_mismatched_protocols_and_records_safe_code(self):
+        t=FakeTransport(HttpResult(200,{"vless":[{"tag":"a"}],"vmess":[{"tag":"b"}]}),
+            HttpResult(201,dict(username="retail_test",inbounds={"vless":["a"],"vmess":["b"]},proxies={"vless":{}})))
+        p=MarzbanRetailPort("mb:test",t)
+        self.assertFalse(await p.create("retail_test",data_limit_bytes=1024,expire=0,
+            selected_inbound_tags=["a","b"],reset_strategy="no_reset",status="active",note=""))
+        self.assertEqual(p.last_create_reason,"PROTOCOL_MISMATCH")
 
     async def test_ambiguous_missing_or_unavailable_inbounds_no_post(self):
         for result in (HttpResult(200, {"vless":[{"tag":"a"}],"vmess":[{"tag":"a"}]}),

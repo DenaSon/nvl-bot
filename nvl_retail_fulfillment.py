@@ -5,6 +5,7 @@ runs outside the public bot and reuses the fenced Marzban adapter. SSH
 has a separate adapter; Stars is not admitted by either worker yet.
 """
 import base64
+import logging
 import re
 import time
 import uuid
@@ -20,6 +21,8 @@ _ELIGIBLE = """o.action='create' AND o.checkout_mode='LIVE' AND o.payment_method
     AND o.price_toman>0 AND EXISTS (SELECT 1 FROM bank_receipts r
         WHERE r.order_id=o.id AND r.state='APPROVED' AND r.reviewer_id>0)"""
 
+
+log=logging.getLogger(__name__)
 
 _V2RAY = ("v2ray","v2ray_vol")
 _SSH = ("ssh",)
@@ -100,13 +103,14 @@ def _finish(conn, req, state, service_ref=None):
 
 
 class MarzbanFulfillment:
-    def __init__(self, *, adapter_options, inbound_tags, ready):
+    def __init__(self, *, adapter_options, inbound_tags, ready, tag_provider=None):
         # The operator must supply real shared infrastructure admission policy.
         # Neither the paid flag alone nor a client-supplied value is sufficient.
         if not callable(ready) or not callable(adapter_options.get("authorize")):
             raise TypeError("explicit Core readiness and admission required")
         self.options=dict(adapter_options)
         self.tags=tuple(inbound_tags)
+        self.tag_provider=tag_provider
         self.ready=ready
         self.reader=master.MasterAdapter(**self.options,assert_fence=lambda *a:False)
 
@@ -130,8 +134,9 @@ class MarzbanFulfillment:
                 and original(conn,actual,backend,name,service_ref) is True)
         options=dict(self.options,authorize=authorize)
         try:
+            tags=self.tag_provider(master_db) if self.tag_provider is not None else self.tags
             adapter=fenced.prepare_new(master_db,req,username=None,service_ref=ref,
-                adapter_options=options,anchor_epoch=int(time.time()),inbound_tags=self.tags)
+                adapter_options=options,anchor_epoch=int(time.time()),inbound_tags=tags)
             phase=await adapter.execute(master_db,req.operation_id,req.customer_id,port)
             if phase=="VERIFIED_PENDING_FINALIZE":
                 record=await adapter.finalize(master_db,req.operation_id,req.customer_id,port)
@@ -139,8 +144,14 @@ class MarzbanFulfillment:
                     _finish(retail_db,req,"READY",ref)
                     return "READY"
         except Exception:
-            # No exception bodies or connection credentials are logged.
-            pass
+            # Never log raw backend responses, credentials or links.
+            log.warning("RETAIL_V2RAY_CREATE_REQUIRES_REVIEW order=%s",order_id)
+        record=core.get_operation(master_db,req.operation_id,req.customer_id)
+        if record and record.state=="SUCCEEDED" and self._verified_link(master_db,req,ref) is not None:
+            _finish(retail_db,req,"READY",ref)
+            return "READY"
+        log.warning("RETAIL_V2RAY_CREATE_HOLD order=%s reason=%s",order_id,
+            record.reason_code if record and record.reason_code else "PREPARATION_FAILED")
         _finish(retail_db,req,"HOLD")
         return "HOLD"
 

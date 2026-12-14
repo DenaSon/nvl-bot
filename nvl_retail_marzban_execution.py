@@ -227,21 +227,22 @@ async def execute(conn, operation_id, customer_id, port, *, before_dispatch=None
             return "BACKEND_UNCERTAIN"
         if type(intent) is verify.CreateIntent:
             if pre.kind != "ABSENT":
-                return "VERIFY_FAILED"
+                return "USERNAME_EXISTS" if pre.kind=="PRESENT" else "BACKEND_UNCERTAIN"
             accepted = await port.create(intent.username, **intent.kwargs())
         else:
             if pre.kind != "PRESENT" or verify.inspect_change(intent, pre.payload) != "EXPECTED_MATCH":
                 return "VERIFY_FAILED"
             accepted = await port.modify(intent.username, **intent.kwargs())
         if accepted is not True:
-            return "BACKEND_UNCERTAIN"
+            reason=getattr(port,"last_create_reason",None) if type(intent) is verify.CreateIntent else None
+            return reason if reason in {"INBOUND_UNAVAILABLE","INBOUND_MISMATCH","CREATE_REJECTED","PROTOCOL_MISMATCH"} else "BACKEND_UNCERTAIN"
         post = await port.read(intent.username)
         if type(post) is not Observation or post.kind != "PRESENT":
             return "VERIFY_FAILED"
-        match = (verify.inspect_create(intent, post.payload) if type(intent) is verify.CreateIntent
+        match = (verify.inspect_create(intent, post.payload,require_proxies=getattr(port,"strict_create_verification",False) is True,expected_inbounds=getattr(port,"last_create_inbounds",None)) if type(intent) is verify.CreateIntent
                  else verify.inspect_change(intent, post.payload))
         expected = "FIELD_MATCH" if type(intent) is verify.CreateIntent else "TARGET_MATCH"
-        return None if match == expected else "VERIFY_FAILED"
+        return None if match == expected else "PROTOCOL_MISMATCH" if match=="PROTOCOL_MISMATCH" else "VERIFY_FAILED"
 
     try:
         reason = await perform()
@@ -297,7 +298,7 @@ async def finalize_verified(conn, operation_id, customer_id, port, persist_verif
         verified = (
             type(observation) is Observation and observation.kind == "PRESENT"
             and observation.payload.get("status") == "active"
-            and (verify.inspect_create(intent, observation.payload) == "FIELD_MATCH"
+            and (verify.inspect_create(intent, observation.payload,require_proxies=getattr(port,"strict_create_verification",False) is True,expected_inbounds=getattr(port,"last_create_inbounds",None)) == "FIELD_MATCH"
                  if req.action == "create"
                  else verify.inspect_change(intent, observation.payload) == "TARGET_MATCH")
         )

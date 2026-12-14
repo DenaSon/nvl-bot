@@ -199,3 +199,25 @@ class FulfillmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.worker.recover_completed(self.db,self.master,row["id"]))
         self.assertTrue(await self.worker.deliver(self.db,self.master,row["id"],self.send))
         self.assertTrue(await self.worker.redeliver(self.db,self.master,row["id"],self.send))
+
+
+    async def test_dynamic_inbounds_apply_only_to_new_orders(self):
+        selected=["a"]
+        self.worker.tag_provider=lambda conn:tuple(selected)
+        first=self.order()
+        self.assertEqual(await self.process(first),"READY")
+        self.assertEqual(self.port.payload["inbounds"],{"vless":["a"]})
+        selected.append("b")
+        self.port=Port()
+        second=self.order()
+        self.assertEqual(await self.process(second),"READY")
+        self.assertEqual(self.port.payload["inbounds"],{"vless":["a","b"]})
+        self.assertTrue(await self.worker.deliver(self.db,self.master,first["id"],self.send))
+
+    async def test_remote_username_collision_is_recorded_without_write(self):
+        row=self.order()
+        self.port.payload={"username":"nvl_1_01"}
+        self.assertEqual(await self.process(row),"HOLD")
+        record=fulfillment.core.get_operation(self.master,row["operation_id"],row["customer_id"])
+        self.assertEqual(record.reason_code,"USERNAME_EXISTS")
+        self.assertNotIn("create",self.port.calls)

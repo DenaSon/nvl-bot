@@ -402,3 +402,35 @@ class ConnectionSenderTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(kw["disable_web_page_preview"])
             self.assertEqual(kw["reply_markup"].inline_keyboard[0][0].callback_data,
                              "retail:link:"+self.oid)
+
+
+class InboundPolicyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_persisted_selection_and_no_restart(self):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        db=sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)")
+        db.commit()
+        @contextmanager
+        def connection():
+            yield db
+        port=SimpleNamespace(backend_id="mb:test",list_inbounds=AsyncMock(return_value={"a":"vless","b":"vmess"}))
+        manager=runtime.InboundManager(port=port,fallback=["a"],master_connection=connection,
+            ready=lambda:True,guard=lambda conn:None)
+        self.assertEqual(manager.selected(db),("a",))
+        self.assertEqual(await manager.snapshot(),({"a":"vless","b":"vmess"},("a",)))
+        allow=AsyncMock(return_value=True)
+        await manager.set_tag(manager.token("b","vmess"),True,allow)
+        self.assertEqual(manager.selected(db),("a","b"))
+        await manager.set_tag(manager.token("a","vless"),False,allow)
+        self.assertEqual(manager.selected(db),("b",))
+        with self.assertRaises(ValueError):
+            await manager.set_tag(manager.token("b","vmess"),False,allow)
+        with self.assertRaises(RuntimeError):
+            await manager.set_tag(manager.token("a","vless"),True,AsyncMock(return_value=False))
+        self.assertEqual(manager.selected(db),("b",))
+        port.backend_id="mb:other"
+        with self.assertRaises(ValueError):
+            manager.selected(db)

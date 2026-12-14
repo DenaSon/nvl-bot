@@ -194,7 +194,7 @@ def _parent(db, uid, parent_id):
     if not parent_id:
         return "بدون معرف"
     row = db.execute("SELECT name,telegram_id FROM agents WHERE id=? AND COALESCE(username_prefix,'') != ''", (parent_id,)).fetchone()
-    if not row or row[1] == uid:
+    if not row or row[1] == uid or frozen_account(db, parent_id):
         raise Unavailable("معرف معتبر نیست. لینک دعوت جدید بگیرید.")
     return row[0]
 
@@ -249,7 +249,7 @@ class Applications:
             _check_channel(db, "invite")
             row = db.execute("""SELECT referral_code FROM agents WHERE id=? AND telegram_id=?
                                 AND COALESCE(username_prefix,'') != ''""", (aid, uid)).fetchone()
-            if not row or not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", row[0] or ""):
+            if not row or frozen_account(db, aid) or not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", row[0] or ""):
                 raise Unavailable("لینک دعوت در دسترس نیست.")
             return row[0]
 
@@ -314,7 +314,8 @@ class Applications:
             row = _one(db, rid)
             if row["telegram_id"] != uid or not is_draft(row):
                 raise Unavailable("این مرحله معتبر نیست. وضعیت درخواست را بررسی کنید.")
-            _check_channel(db, "invite" if row["parent_id"] else "public")
+            # The channel was checked at draft creation. Do not trap money
+            # if management later stops admitting new applicants.
             _parent(db, uid, row["parent_id"])
             check_pending_receipt(db, row["agent_id"])
             if not _qualified(db, row):
@@ -346,8 +347,9 @@ class Applications:
             raise Unavailable("موجودی با رسیدهای تأییدشده تطبیق ندارد؛ تسویه دستی بررسی شود.")
         for receipt_id, amount, owner in receipts:
             if owner is not None:
-                if db.execute("UPDATE agents SET balance=balance+? WHERE id=? AND id<>?",
-                              (amount, owner, aid)).rowcount != 1:
+                if db.execute("UPDATE agents SET balance=balance+? WHERE id=? AND id<>? "
+                              "AND balance IS NOT NULL AND balance+? < ?",
+                              (amount, owner, aid, amount, float("inf"))).rowcount != 1:
                     raise Unavailable("صاحب کارت یافت نشد؛ تسویه نیازمند بررسی مالی است.")
             if nvl_daily_business.record_event(
                     db, kind="SIGNUP_REFUND", agent_id=aid, amount=amount,

@@ -133,7 +133,8 @@ def validate_payment_owner(db, uid, rid, aid):
     # wallet changes. Keep the original amount and require receipt review.
     row = _one(db, rid)
     if (row["telegram_id"] != uid or row["agent_id"] != aid or row["balance"] is None
-            or not (row["status"] == "approved" or is_draft(row)) or row["activated_at"] or not row["minimum"]):
+            or not (is_draft(row) or (not is_prepaid(row) and row["status"] == "approved"))
+            or row["activated_at"] or not row["minimum"]):
         raise Unavailable("وضعیت حساب تغییر کرد. اگر پرداخت کرده‌اید با مدیر تماس بگیرید.")
     check_pending_receipt(db, aid)
 
@@ -321,6 +322,19 @@ class Applications:
             db.execute("UPDATE agent_applications SET submitted_at=?,funded_at=COALESCE(funded_at,?) WHERE id=?",
                        (int(time.time()), int(time.time()), rid))
             return _one(db, rid)
+
+    def refund_details(self, actor, rid):
+        with self.connect() as db:
+            db.row_factory = sqlite3.Row
+            _check_admin(db, actor)
+            row = _one(db, rid)
+            if not is_prepaid(row) or row["status"] != "rejected" or row["refund_at"]:
+                raise Unavailable("این پرونده در انتظار تسویه نیست.")
+            check_pending_receipt(db, row["agent_id"])
+            receipts, confirmed = _confirmed_payments(db, row)
+            if row["balance"] is None or Decimal(str(row["balance"])) != confirmed:
+                raise Unavailable("موجودی با رسیدهای تأییدشده تطبیق ندارد.")
+            return row, receipts
 
     def _refund(self, db, row, actor):
         if not is_prepaid(row) or row["status"] != "rejected" or row["refund_at"]:

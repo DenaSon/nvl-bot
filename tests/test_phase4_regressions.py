@@ -42,7 +42,10 @@ class Phase4NodeManagementRegressionTests(unittest.TestCase):
 
     def test_mutations_use_service_layer(self):
         self.assertIn("service.set_node_enabled(node_id, enabling)", self.source)
-        self.assertIn("service.reconnect_node(node_id)", self.source)
+        self.assertIn("marzban_node_install.verify_node_connection(", self.source)
+        installer = BOT_PATH.with_name("marzban_node_install.py").read_text(encoding="utf-8")
+        self.assertIn("await call(service.reconnect_node)", installer)
+        self.assertIn("force_reconnect=True", self.source)
         self.assertIn("service.update_node_settings(node_id, **pending)", self.source)
         self.assertNotIn('api_request("PUT", f"/api/node/', self.source)
 

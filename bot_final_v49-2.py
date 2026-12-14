@@ -1479,6 +1479,7 @@ def init_db():
                         referral_code TEXT UNIQUE, balance REAL DEFAULT 0.0, commission_pct REAL DEFAULT 8.0,
                         base_price TEXT DEFAULT '125000', telegram_id INTEGER DEFAULT 0,
                         parent_id INTEGER DEFAULT 0, l2_pct REAL DEFAULT 3.0, l3_pct REAL DEFAULT 1.0)''')
+        c.execute("CREATE INDEX IF NOT EXISTS idx_agents_telegram_identity ON agents(telegram_id)")
         # 🆕 درآمد انباشته از پورسانت شبکه (زیرمجموعه‌گیری) — جدا از موجودی کیف‌پول نگه‌داری می‌شود
         # تا نماینده بتواند دقیقاً ببیند از فروش زیرمجموعه‌هایش چقدر واریزی گرفته (نه کل موجودی
         # که شامل شارژهای دستی/کارت‌به‌کارت هم می‌شود).
@@ -9124,6 +9125,20 @@ async def show_main_menu(update_or_query, context):
         await update_or_query.message.reply_text(text, reply_markup=reply_markup)
     else:
         await update_or_query.effective_message.reply_text(text, reply_markup=reply_markup)
+
+
+async def _sync_agent_telegram_profile(update, context):
+    """Observe private Telegram updates only, after authentication/binding handlers."""
+    user = update.effective_user
+    chat = update.effective_chat
+    if (not user or not chat or chat.type != "private" or chat.id != user.id
+            or getattr(user, "is_bot", False) or not hasattr(user, "username")):
+        return
+    try:
+        # Restrict the write to existing agent identities at the storage layer.
+        await asyncio.to_thread(_signup.store.observe_profile, user.id, user.username)
+    except sqlite3.Error:
+        log.warning("Agent Telegram profile sync unavailable")
 
 
 async def _signup_login(update, context, aid, username):
@@ -33115,6 +33130,8 @@ if __name__ == '__main__':
 
     app.add_handler(CallbackQueryHandler(_signup.handle, pattern=r"^join:"))
     app.add_handler(CallbackQueryHandler(callback_handler))
+    # After the normal routing, so a first login has already bound telegram_id.
+    app.add_handler(TypeHandler(Update, _sync_agent_telegram_profile), group=1)
     app.add_error_handler(error_handler)
     print(f"🏷️ نسخهٔ در حال اجرا: {BOT_VERSION_TAG}")
     print("🚀 سیستم تجاری NeVeL (V24 Enterprise) با سیستم کیف پول و رسید فعال شد.")

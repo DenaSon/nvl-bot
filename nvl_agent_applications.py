@@ -47,6 +47,68 @@ def install_schema(db):
         if name not in columns:
             db.execute(f"ALTER TABLE agent_applications ADD COLUMN {name} {spec}")
 
+    # Separate Telegram identity from NVL credentials; installation is additive
+    # and does not infer a Telegram handle from the login username.
+    db.execute("""CREATE TABLE IF NOT EXISTS agent_telegram_profiles (
+        telegram_id INTEGER PRIMARY KEY,
+        telegram_username TEXT,
+        observed_at_ms INTEGER NOT NULL
+    )""")
+    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS agent_telegram_username_unique
+        ON agent_telegram_profiles(telegram_username COLLATE NOCASE)
+        WHERE telegram_username IS NOT NULL""")
+
+
+_UNKNOWN_USERNAME = object()
+
+
+def observe_telegram_profile(db, uid, username, *, observed_at_ms=None):
+    """Persist only a known agent's own Telegram identity, not user-entered text.
+
+    The caller owns the transaction. Missing input and an explicit Telegram
+    username=None have different meanings. Handle ownership can change.
+    """
+    if type(uid) is not int or not 0 < uid < 2**53 or username is _UNKNOWN_USERNAME:
+        return False
+    if username is not None and (not isinstance(username, str)
+                                 or not re.fullmatch(r"[A-Za-z0-9_]{1,32}", username)):
+        return False
+    stamp = time.time_ns() // 1_000_000 if observed_at_ms is None else observed_at_ms
+    if type(stamp) is not int or stamp <= 0:
+        return False
+    if not db.execute("SELECT 1 FROM agents WHERE telegram_id=? LIMIT 1", (uid,)).fetchone():
+        return False
+    old = db.execute("SELECT telegram_username,observed_at_ms FROM agent_telegram_profiles WHERE telegram_id=?",
+                     (uid,)).fetchone()
+    if old and stamp <= old[1]:
+        return False
+    if username is not None:
+        other = db.execute("SELECT telegram_id,observed_at_ms FROM agent_telegram_profiles "
+                           "WHERE telegram_username=? COLLATE NOCASE AND telegram_id<>?",
+                           (username,uid)).fetchone()
+        if other:
+            if other[1] >= stamp:
+                return False
+            # A newer genuine observation owns this handle; invalidate the
+            # older mapping rather than linking to the wrong Telegram account.
+            db.execute("UPDATE agent_telegram_profiles SET telegram_username=NULL,observed_at_ms=? WHERE telegram_id=?",
+                       (stamp,other[0]))
+    db.execute("""INSERT INTO agent_telegram_profiles(telegram_id,telegram_username,observed_at_ms)
+                  VALUES(?,?,?) ON CONFLICT(telegram_id) DO UPDATE SET
+                  telegram_username=excluded.telegram_username,observed_at_ms=excluded.observed_at_ms""",
+               (uid,username,stamp))
+    return True
+
+
+def telegram_profile_for_agent(db, aid):
+    """Internal identity lookup, not an authorization boundary for team UI."""
+    row = db.execute("""SELECT a.telegram_id,p.telegram_username,p.observed_at_ms
+        FROM agents a LEFT JOIN agent_telegram_profiles p ON p.telegram_id=a.telegram_id
+        WHERE a.id=? AND a.telegram_id>0""", (aid,)).fetchone()
+    if not row:
+        return None
+    return dict(telegram_id=row[0], telegram_username=row[1], observed_at_ms=row[2])
+
 
 DEFAULT_MINIMUM = 200_000
 CREDIT_FLAGS = {"required": "الزام شارژ اولیه", "direct": "شارژ ثبت‌نام مستقیم",
@@ -276,7 +338,7 @@ class Applications:
             db.row_factory = sqlite3.Row
             return payment_due(db, uid, rid)
 
-    def prepare(self, uid, name, phone, parent_id, quoted=None):
+    def prepare(self, uid, name, phone, parent_id, quoted=None, *, telegram_username=_UNKNOWN_USERNAME):
         if not (1 <= len(name) <= 80 and re.fullmatch(r"\+?[0-9]{7,15}", phone)):
             raise Unavailable("نام یا شماره تماس معتبر نیست.")
         with self.connect() as db:
@@ -304,7 +366,13 @@ class Applications:
                 (telegram_id,name,phone,parent_id,parent_name,status,created_at,minimum,agent_id,prepaid)
                 VALUES(?,?,?,?,?,'pending',?,?,?,1)""",
                 (uid, name, phone, parent_id, parent, now, minimum, aid)).lastrowid
+            observe_telegram_profile(db, uid, telegram_username)
             return _one(db, rid)
+
+    def observe_profile(self, uid, username, *, observed_at_ms=None):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            return observe_telegram_profile(db, uid, username, observed_at_ms=observed_at_ms)
 
     def submit(self, uid, rid):
         """Submit a funded draft exactly once; never submit an unpaid draft."""

@@ -1,4 +1,7 @@
+import hashlib
+import json
 import pathlib
+from unittest.mock import patch
 import unittest
 
 import marzban_node_bootstrap as bootstrap
@@ -25,6 +28,8 @@ class InstallFakeExecutor:
         fail_stage=None,
         existing_running=False,
         core_version="26.6.1",
+        existing_verified=False,
+        existing_stopped=False,
     ):
         self.credentials = credentials
         self.expected_host_key_sha256 = expected_host_key_sha256
@@ -35,7 +40,13 @@ class InstallFakeExecutor:
         self.fail_stage = fail_stage
         self.existing_running = existing_running
         self.core_version = core_version
-        self.started = False
+        self.existing_verified = existing_verified
+        self.existing_stopped = existing_stopped
+        if existing_running:
+            self.docker_present=True
+            self.started=not existing_stopped
+        if not existing_running:
+            self.started = False
         self.commands = []
         self.writes = {}
         self.closed = False
@@ -52,6 +63,25 @@ class InstallFakeExecutor:
         if self.fail_stage and self.fail_stage in command:
             return bad("forced failure")
 
+        if command == bootstrap.MANAGED_MARKER_CHECK:
+            return ok() if self.existing_verified else bad()
+        if command == bootstrap.MANAGED_INSPECT:
+            if not self.existing_verified:
+                return bad()
+            labels={"com.docker.compose.project":"marzban-node","com.docker.compose.service":"marzban-node"}
+            env=["SERVICE_PORT=62050","XRAY_API_PORT=62051","SSL_CLIENT_CERT_FILE=/var/lib/marzban-node/cert.pem","SERVICE_PROTOCOL=rest"]
+            return ok("|".join(json.dumps(x) for x in (labels,env,"host",self.started)))
+        if command == bootstrap.MANAGED_TOP:
+            return ok("PID\n123\n")
+        if command == bootstrap.MANAGED_LISTENERS:
+            return ok("\n".join(f'LISTEN 0 4096 0.0.0.0:{p} 0.0.0.0:* users:(("node",pid=123,fd=3))' for p in (62050,62051)))
+        if command == "sha256sum /var/lib/marzban-node/cert.pem":
+            return ok(hashlib.sha256(VALID_CERT.encode()).hexdigest()+"  cert.pem")
+        if command == "docker start marzban-node":
+            self.started=True
+            return ok()
+        if command.startswith("docker exec marzban-node sh -c"):
+            return ok(f"Xray {self.core_version}\n")
         if command == "docker ps -a --format '{{.Names}}'":
             return ok("marzban-node\n" if self.existing_running else "")
 
@@ -411,6 +441,32 @@ class NodeInstallTests(unittest.TestCase):
         self.assertIsNone(session.password)
 
 
+
+    def test_verified_existing_container_reused_without_writes_or_pull(self):
+        for stopped in (False,True):
+            with self.subTest(stopped=stopped):
+                session=install_ready_session()
+                captured=[]
+                def factory(credentials,**kw):
+                    ex=InstallFakeExecutor(credentials,ownership="nvl",existing_running=True,
+                        existing_verified=True,existing_stopped=stopped,**kw)
+                    captured.append(ex)
+                    return ex
+                report=installer.run_install(session,certificate=VALID_CERT,executor_factory=factory)
+                self.assertTrue(report.success,report.error)
+                self.assertTrue(report.managed_retry)
+                self.assertFalse(captured[0].writes)
+                self.assertFalse(any(" compose " in c and ("pull" in c or " up " in c) for c in captured[0].commands))
+                self.assertEqual("docker start marzban-node" in captured[0].commands,stopped)
+
+    def test_explicit_image_pin_is_validated(self):
+        digest="gozargah/marzban-node@sha256:"+"a"*64
+        with patch.dict("os.environ",{installer.IMAGE_ENV:digest}):
+            self.assertEqual(installer.target_image(),digest)
+            self.assertIn(digest,installer._compose_text(62050,62051,xray_version="26.6.1",image=installer.target_image()))
+        with patch.dict("os.environ",{installer.IMAGE_ENV:"other/image:latest"}):
+            with self.assertRaises(ValueError):
+                installer.target_image()
 
 if __name__ == "__main__":
     unittest.main()

@@ -6498,27 +6498,19 @@ async def _safe_edit_or_send(query, text, reply_markup=None, parse_mode=None):
             reply_markup=reply_markup,
             parse_mode=parse_mode
         )
+        return True
     except BadRequest as e:
-        # کلیک تکراری روی صفحه‌ای که متن و کیبوردش تغییر نکرده،
-        # خطای واقعی نیست و نباید پیام تکراری یا Traceback تولید کند.
+        # A repeated click is already displaying the requested content.
         if "message is not modified" in str(e).lower():
-            return
-
-        # سایر BadRequestها ممکن است مثلاً ناشی از غیرقابل‌ویرایش بودن
-        # پیام باشند؛ رفتار fallback قبلی حفظ می‌شود.
-        with contextlib.suppress(Exception):
-            await query.message.reply_text(
-                text,
-                reply_markup=reply_markup,
-                parse_mode=parse_mode
-            )
+            return True
     except Exception:
-        with contextlib.suppress(Exception):
-            await query.message.reply_text(
-                text,
-                reply_markup=reply_markup,
-                parse_mode=parse_mode
-            )
+        pass
+    try:
+        await query.message.reply_text(
+            text, reply_markup=reply_markup, parse_mode=parse_mode)
+        return True
+    except Exception:
+        return False
 
 async def _get_connection_history(username: str, n: int = 8):
     """Read retained SSH events from rotated auth.log files when available.
@@ -8804,9 +8796,10 @@ def _nav_markup(rows):
 async def _nav_render(target, title, rows):
     markup = _nav_markup(rows)
     if hasattr(target, 'edit_message_text'):
-        await _safe_edit_or_send(target, title, reply_markup=markup, parse_mode="HTML")
+        return await _safe_edit_or_send(target, title, reply_markup=markup, parse_mode="HTML")
     else:
         await target.reply_text(title, reply_markup=markup, parse_mode="HTML")
+        return True
 
 
 def _nav_settings_rows(role, *, superadmin=False, card_allowed=False):
@@ -9103,7 +9096,18 @@ async def _show_nav_agent_team(target, context, *, view="home", period="all", pa
             contact = {"status": "unavailable"}
     text, rows = nvl_daily_business.render_direct_team(
         report, view=view, page=page, child_id=child_id, card_allowed=allowed, contact=contact)
-    await _nav_render(target, text, rows)
+    delivered = await _nav_render(target, text, rows)
+    # Telegram may reject a profile link because its privacy policy changed
+    # after getChat. Keep the financial detail screen usable without that link.
+    if delivered is False and contact and contact.get("url"):
+        result = await asyncio.to_thread(read_team)
+        if result is None:
+            return
+        report, allowed, _, _ = result
+        text, rows = nvl_daily_business.render_direct_team(
+            report, view=view, page=page, child_id=child_id, card_allowed=allowed,
+            contact={"status":"unavailable"})
+        await _nav_render(target, text, rows)
 
 
 async def _show_nav_agent_card(target, context):

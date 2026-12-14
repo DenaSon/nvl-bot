@@ -24,7 +24,7 @@ class Database:
         self.path = str(Path(tmp.name) / "test.db")
         with self.connect() as db:
             db.executescript("""
-                CREATE TABLE receipts(agent_id INTEGER, status TEXT);
+                CREATE TABLE receipts(id INTEGER PRIMARY KEY, agent_id INTEGER, status TEXT, amount REAL, card_owner_agent_id INTEGER);
                 CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);
                 CREATE TABLE bot_access(telegram_id INTEGER,role TEXT,active INTEGER);
                 INSERT INTO bot_access VALUES(11,'super_admin',1),(12,'super_admin',1),
@@ -49,8 +49,34 @@ class Database:
             db.execute("UPDATE agents SET balance=balance+? WHERE id=?", (amount, aid))
             mark_funded(db, aid)
 
-    def submit(self, uid=42, parent=0):
-        return self.store.submit(uid, "name", "+12025550123", parent)["id"]
+    def prepare(self, uid=42, parent=0):
+        return self.store.prepare(uid, "name", "+12025550123", parent)["id"]
+
+    def legacy_request(self, uid=42, parent=0):
+        # A committed pre-phase-5 application must still be serviceable.
+        with self.connect() as db:
+            return db.execute("""INSERT INTO agent_applications
+                (telegram_id,name,phone,parent_id,parent_name,status,created_at,minimum)
+                VALUES(?,'name','+12025550123',?,'parent','pending',1,200000)""",
+                (uid,parent)).lastrowid
+
+    def settle(self, amount, aid=2, owner=None):
+        with self.connect() as db:
+            if owner is not None:
+                db.execute("UPDATE agents SET balance=balance-? WHERE id=?", (amount, owner))
+            receipt = db.execute("INSERT INTO receipts(agent_id,status,amount,card_owner_agent_id) VALUES(?,'approved',?,?)",
+                                 (aid,amount,owner)).lastrowid
+            db.execute("UPDATE agents SET balance=balance+? WHERE id=?", (amount,aid))
+            nvl_daily_business.record_event(db,kind="PARTNER_TRANSFER" if owner else "BANK_TOPUP",
+                agent_id=aid,amount=amount,card_owner_agent_id=owner,source_key=f"receipt:{receipt}")
+            mark_funded(db,aid)
+            return receipt
+
+    def funded_request(self, uid=42, parent=0):
+        rid = self.prepare(uid,parent)
+        aid = self.store.latest(uid)["agent_id"]
+        self.settle(self.store.quote(parent),aid)
+        return self.store.submit(uid,rid)["id"]
 
 
 class StoreTests(Database, unittest.TestCase):
@@ -64,31 +90,32 @@ class StoreTests(Database, unittest.TestCase):
             install_schema(db)
         self.assertEqual(self.store.latest(100)["minimum"], 0)
         self.assertEqual(self.store.quote(0), 200000)
-        self.submit()
+        self.prepare()
         self.store.policy(11, "minimum", 350000)
         self.assertEqual(self.store.latest(42)["minimum"], 200000)
         self.assertEqual(self.store.quote(0), 350000)
         with self.assertRaises(Unavailable):
-            self.store.submit(43, "name", "+12025550123", 0, quoted=200000)
+            self.store.prepare(43, "name", "+12025550123", 0, quoted=200000)
 
-    def test_settings_access_channels_and_exemptions(self):
+    def test_settings_access_channels_and_no_new_exemptions(self):
         for actor in (13, 14, 101):
             with self.assertRaises(Unavailable):
                 self.store.policy(actor, "minimum", 1)
-        self.store.policy(11, "referred", "0")
-        self.assertEqual(self.store.quote(1), 0)
-        self.assertEqual(self.store.quote(0), 200000)
-        rid = self.submit()
-        self.store.policy(11, "required", "0")
-        self.assertEqual(self.store.quote(0), 0)
-        self.assertTrue(needs_credit(self.store.review(11, rid, "approve")))
-        with self.assertRaises(Unavailable):
-            self.store.review(14, rid, "waive")
-        self.assertEqual(self.store.review(12, rid, "waive")["waived_by"], 12)
-        self.store.activate(42, rid, "hash")
+        for key in ("required","direct","referred"):
+            with self.assertRaises(Unavailable):
+                self.store.policy(11,key,"0")
+            with self.connect() as db:
+                db.execute("INSERT INTO settings VALUES(?, '0')", ("signup_"+key,))
+        self.assertEqual(self.store.quote(1),200000)
+        self.assertEqual(self.store.quote(0),200000)
+        rid = self.prepare()
+        for decision in ("approve","exempt","waive"):
+            with self.assertRaises(Unavailable):
+                self.store.review(11,rid,decision)
+        self.assertTrue(needs_credit(self.store.latest(42)))
 
     def test_receipt_keeps_original_payment_after_balance_change(self):
-        rid = self.submit()
+        rid = self.legacy_request()
         self.store.review(11, rid, "approve")
         aid, amount = self.store.due(42, rid)
         self.assertEqual(amount, 200000)
@@ -98,12 +125,12 @@ class StoreTests(Database, unittest.TestCase):
             validate_payment_owner(db, 42, rid, aid)
             with self.assertRaises(Unavailable):
                 validate_payment_owner(db, 43, rid, aid)
-            db.execute("INSERT INTO receipts VALUES(2,'pending')")
+            db.execute("INSERT INTO receipts(agent_id,status) VALUES(2,'pending')")
             with self.assertRaises(Unavailable):
                 validate_payment_owner(db, 42, rid, aid)
 
     def test_partial_credit_pending_receipt_and_one_time_gate(self):
-        rid = self.submit(parent=1)
+        rid = self.legacy_request(parent=1)
         self.store.review(11, rid, "approve")
         self.credit(199999)
         with self.assertRaises(Unavailable):
@@ -112,7 +139,7 @@ class StoreTests(Database, unittest.TestCase):
             self.store.due(43, rid)
         self.assertEqual(self.store.due(42, rid), (2, 1))
         with self.connect() as db:
-            db.execute("INSERT INTO receipts VALUES(2,'pending')")
+            db.execute("INSERT INTO receipts(agent_id,status) VALUES(2,'pending')")
         with self.assertRaises(Unavailable):
             self.store.due(42, rid)
         self.credit(1)
@@ -124,23 +151,28 @@ class StoreTests(Database, unittest.TestCase):
 
 
     def test_submit_once_then_concurrent_decisions_create_only_one_account(self):
-        rid = self.submit(parent=1)
+        rid = self.prepare(parent=1)
         with self.assertRaises(Unavailable):
-            self.submit()
+            self.prepare()
         with self.connect() as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM agents").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM agents").fetchone()[0], 2)
+        self.assertFalse(self.store.queue(11,False,0))
+        with self.assertRaises(Unavailable):
+            self.store.submit(42,rid)
+        self.settle(200000)
+        self.store.submit(42,rid)
         with ThreadPoolExecutor(2) as pool:
             jobs = [pool.submit(self.store.review, actor, rid, "approve") for actor in (11, 12)]
         self.assertCountEqual([type(job.exception()) for job in jobs], [type(None), Unavailable])
         with self.connect() as db:
             self.assertEqual(db.execute("SELECT parent_id,balance,password FROM agents WHERE telegram_id=42").fetchall(),
-                             [(1, 0, None)])
-            self.assertEqual(db.execute("SELECT kind FROM nvl_business_events").fetchall(), [("AGENT_CREATED",)])
+                             [(1, 200000, None)])
+            self.assertEqual(db.execute("SELECT kind FROM nvl_business_events").fetchall(), [("BANK_TOPUP",), ("AGENT_CREATED",)])
         self.assertFalse(self.store.queue(11, False, 0))
         self.assertEqual(self.store.queue(12, True, 0)[0]["id"], rid)
 
     def test_activation_bound_to_applicant_once(self):
-        rid = self.submit()
+        rid = self.legacy_request()
         with self.assertRaises(Unavailable):
             self.store.activate(42, rid, "hash")
         self.store.review(11, rid, "approve")
@@ -154,21 +186,20 @@ class StoreTests(Database, unittest.TestCase):
             self.assertEqual(db.execute("SELECT password FROM agents WHERE telegram_id=42").fetchone()[0], "hash")
 
     def test_brand_required_before_inviting(self):
-        rid = self.submit()
+        rid = self.funded_request()
         aid = self.store.review(11, rid, "approve")["agent_id"]
-        self.credit(200000)
         self.store.activate(42, rid, "digest")
         with self.assertRaises(Unavailable):
             self.store.invite_code(aid, 42)
         with self.assertRaises(Unavailable):
-            self.submit(uid=43, parent=aid)
+            self.prepare(uid=43, parent=aid)
         with self.connect() as db:
             db.execute("UPDATE agents SET username_prefix='demo' WHERE id=?", (aid,))
         code = self.store.invite_code(aid, 42)
         self.assertEqual(self.store.inviter(43, code)[0], aid)
 
     def test_deleted_inviter_never_becomes_public_signup(self):
-        rid = self.submit(parent=1)
+        rid = self.funded_request(parent=1)
         with self.connect() as db:
             db.execute("DELETE FROM agents WHERE id=1")
         with self.assertRaises(Unavailable):
@@ -181,35 +212,42 @@ class StoreTests(Database, unittest.TestCase):
         self.assertEqual(self.store.inviter(42, "REF-ABC123")[0], 1)
         self.store.channels(11, "invite", "0")
         with self.assertRaises(Unavailable):
-            self.submit(parent=1)
-        rid = self.submit()
+            self.prepare(parent=1)
+        rid = self.prepare()
         for actor in (13, 14, 101):
             with self.assertRaises(Unavailable):
                 self.store.review(actor, rid, "approve")
             with self.assertRaises(Unavailable):
                 self.store.channels(actor, "invite", "1")
         with self.assertRaises(Unavailable):
-            self.submit(uid=101, parent=1)
+            self.prepare(uid=101, parent=1)
 
     def test_rejection_and_resubmission_after_cooldown(self):
-        rid = self.submit()
+        rid = self.funded_request()
         row = self.store.review(12, rid, "info")
         self.assertEqual(row["reviewer"], 12)
         with self.assertRaises(Unavailable):
-            self.submit()
+            self.prepare()
+        self.assertFalse(row["refund_at"])
+        with self.assertRaises(Unavailable):
+            self.store.review(14,rid,"refund")
+        row = self.store.review(12,rid,"refund")
+        self.assertTrue(row["refund_at"])
+        with self.assertRaises(Unavailable):
+            self.store.review(12,rid,"refund")
         with patch("nvl_agent_applications.time.time", return_value=row["reviewed_at"] + 7*86400):
-            self.assertGreater(self.submit(), rid)
+            self.assertGreater(self.prepare(), rid)
         with self.assertRaises(Unavailable):
             self.store.review(11, rid, "approve")
 
     def test_ledger_failure_rolls_back_approval(self):
-        rid = self.submit()
+        rid = self.funded_request()
         with patch.object(nvl_daily_business, "record_event", side_effect=sqlite3.IntegrityError):
             with self.assertRaises(sqlite3.IntegrityError):
                 self.store.review(11, rid, "approve")
         self.assertEqual(self.store.latest(42)["status"], "pending")
         with self.connect() as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM agents").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM agents").fetchone()[0], 2)
 
 
 class TelegramTests(Database, unittest.IsolatedAsyncioTestCase):
@@ -255,7 +293,7 @@ class TelegramTests(Database, unittest.IsolatedAsyncioTestCase):
 
     async def test_payment_uses_shortfall_and_blocks_early_password(self):
         self.ui.payment = AsyncMock()
-        self.submit()
+        self.legacy_request()
         await self.event("approve:1", 11, self.admin)
         self.credit(50000)
         await self.event("activate:1")
@@ -316,22 +354,29 @@ class TelegramTests(Database, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sales.user_data["application"]["state"], "contact")
         await self.sale(contact=NS(user_id=42, phone_number="+12025550123"))
         token = self.sales.user_data["application"]["token"]
+        draft = await self.sale("send:" + token)
         await self.sale("send:" + token)
-        await self.sale("send:" + token)
-        self.assertEqual([x.kwargs["chat_id"] for x in self.bot.send_message.await_args_list], [11, 12])
-        self.assertIn("&lt;B&gt;", self.bot.send_message.await_args.kwargs["text"])
+        self.bot.send_message.assert_not_awaited()
+        self.assertFalse(self.store.queue(11,False,0))
         self.assertEqual(self.store.latest(42)["parent_id"], 1)
-        await self.event("approve:1", 11, self.admin)
-        sent = self.sales.bot.send_message.await_args.kwargs
-        self.assertEqual(sent["chat_id"], 42)
-        self.assertEqual(sent["reply_markup"].inline_keyboard[0][0].url,
+        self.assertEqual(draft.callback_query.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0].url,
                          "https://t.me/sample_bot?start=agent_status")
         self.user.args = ["agent_status"]
         panel = await self.event(text="/start agent_status")
         self.user.args = None
         self.assertEqual(panel.message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data,
                          "join:pay:1")
-        self.credit(200000)
+        await self.event("submit:1")
+        self.bot.send_message.assert_not_awaited()
+        self.settle(200000)
+        await self.event("submit:1")
+        self.assertEqual([x.kwargs["chat_id"] for x in self.bot.send_message.await_args_list], [11, 12])
+        self.assertIn("&lt;B&gt;", self.bot.send_message.await_args.kwargs["text"])
+        await self.event("approve:1", 11, self.admin)
+        sent = self.sales.bot.send_message.await_args.kwargs
+        self.assertEqual(sent["chat_id"], 42)
+        self.assertEqual(sent["reply_markup"].inline_keyboard[0][0].url,
+                         "https://t.me/sample_bot?start=agent_status")
         await self.event("activate:1")
         password = await self.event(text="test-long-password")
         password.message.delete.assert_awaited_once()
@@ -350,15 +395,16 @@ class TelegramTests(Database, unittest.IsolatedAsyncioTestCase):
         self.bot.send_message.side_effect = Forbidden("unavailable")
         await self.sale("send:" + self.sales.user_data["application"]["token"])
         self.assertEqual(self.store.latest(42)["name"], "نام جدید")
+        self.settle(200000)
+        await self.event("submit:1")
         await self.event("approve:1", 11, self.admin)
-        self.credit(200000)
         self.user.user_data.clear()
         status = await self.event("status")
         kb = status.message.reply_text.await_args.kwargs["reply_markup"]
         self.assertEqual(kb.inline_keyboard[0][0].callback_data, "join:activate:1")
 
     async def test_status_recovers_username_after_interrupted_first_login(self):
-        rid = self.submit()
+        rid = self.legacy_request()
         self.store.review(11, rid, "approve")
         # Simulate a restart between the activation commit and the first reply.
         self.credit(200000)
@@ -375,7 +421,7 @@ class TelegramTests(Database, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(username, stale.message.reply_text.await_args.args[0])
 
     async def test_no_group_or_shared_admin_access(self):
-        self.submit()
+        self.prepare()
         await self.event("approve:1", 11, self.admin, group=True)
         await self.event("approve:1", 14, self.admin)
         await self.event("approve:1")

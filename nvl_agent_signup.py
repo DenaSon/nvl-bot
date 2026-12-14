@@ -204,6 +204,8 @@ class Signup:
                     or uid in reserved or uid in await asyncio.to_thread(self.recipients)):
                 raise Unavailable("این حساب امکان ثبت درخواست ندارد.")
             row = await asyncio.to_thread(self.store.latest, uid)
+            if row and "telegram_username" in payload:
+                await asyncio.to_thread(self.store.observe_profile, uid, payload["telegram_username"])
             if op == "status" or (row and (row["status"] != "rejected"
                                           or row["reviewed_at"] + COOLDOWN > time.time()
                                           or (is_prepaid(row) and not row["refund_at"]))):
@@ -217,8 +219,9 @@ class Signup:
             if (op != "send" or pid != payload["parent_id"] or type(payload["minimum"]) is not int
                     or not isinstance(payload["name"], str) or not isinstance(payload["phone"], str)):
                 raise Unavailable(EXPIRED)
+            identity = {"telegram_username": payload["telegram_username"]} if "telegram_username" in payload else {}
             row = await asyncio.to_thread(self.store.prepare, uid, payload["name"], payload["phone"],
-                                          pid, payload["minimum"])
+                                          pid, payload["minimum"], **identity)
             return storefront_status(row, bot.username)
         except Unavailable as exc:
             return {"text": str(exc)}

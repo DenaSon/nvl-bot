@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import nvl_daily_business as business
+import nvl_agent_applications
 
 
 SOURCE = (Path(__file__).resolve().parents[1] / "bot_final_v49-2.py").read_text(
@@ -64,11 +65,13 @@ class AgentWalletAccountingTests(unittest.TestCase):
             );
         """)
         business.install_schema(self.conn)
+        nvl_agent_applications.install_schema(self.conn)
         self.conn.commit()
 
         globals_dict = {
             "db_conn": lambda: self.conn,
             "nvl_daily_business": business,
+            "nvl_agent_applications": nvl_agent_applications,
             "sqlite3": sqlite3,
             "datetime": datetime,
             "Decimal": Decimal,
@@ -114,6 +117,15 @@ class AgentWalletAccountingTests(unittest.TestCase):
             ).fetchone(),
             ("MANUAL_DEDUCT", 1, 125.0, key),
         )
+
+    def test_manual_deduction_cannot_spend_provisional_balance(self):
+        self.conn.execute("""INSERT INTO agent_applications
+            (telegram_id,name,phone,parent_name,status,created_at,agent_id,prepaid,minimum)
+            VALUES(42,'draft','12345678','parent','pending',1,1,1,200000)""")
+        self.conn.commit()
+        self.assertFalse(self.deduct(1,125,"manual-deduct:1001:503"))
+        self.assertEqual(self.scalar("SELECT balance FROM agents WHERE id=1"),1000)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM nvl_business_events"),0)
 
     def test_manual_deduction_rolls_back_when_journal_write_fails(self):
         with patch.object(business, "record_event", side_effect=RuntimeError("ledger down")):

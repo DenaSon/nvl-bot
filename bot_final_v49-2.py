@@ -1479,6 +1479,7 @@ def init_db():
                         referral_code TEXT UNIQUE, balance REAL DEFAULT 0.0, commission_pct REAL DEFAULT 8.0,
                         base_price TEXT DEFAULT '125000', telegram_id INTEGER DEFAULT 0,
                         parent_id INTEGER DEFAULT 0, l2_pct REAL DEFAULT 3.0, l3_pct REAL DEFAULT 1.0)''')
+        c.execute("CREATE INDEX IF NOT EXISTS idx_agents_telegram_identity ON agents(telegram_id)")
         # 🆕 درآمد انباشته از پورسانت شبکه (زیرمجموعه‌گیری) — جدا از موجودی کیف‌پول نگه‌داری می‌شود
         # تا نماینده بتواند دقیقاً ببیند از فروش زیرمجموعه‌هایش چقدر واریزی گرفته (نه کل موجودی
         # که شامل شارژهای دستی/کارت‌به‌کارت هم می‌شود).
@@ -5369,6 +5370,9 @@ def _db_admin_topup_agent(aid, amount):
     مقدار مصرف‌شدهٔ شارژ اضطراری به‌طور خودکار کسر می‌شود و شمارندهٔ درخواست‌های پیاپی صفر می‌شود
     (نماینده دوباره ۲ درخواست شارژ اضطراری در اختیار خواهد داشت)."""
     with db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if nvl_agent_applications.frozen_account(conn, aid):
+            return False
         conn.execute("UPDATE agents SET balance = balance + ? WHERE id=?", (amount, aid))
         _apply_emergency_repayment(conn, aid, amount)
         nvl_agent_applications.mark_funded(conn, aid)
@@ -5384,12 +5388,17 @@ def _db_admin_topup_agent(aid, amount):
                              (datetime.now(IRAN_TZ).strftime("%Y-%m-%d %H:%M:%S"), agent_name, "شارژ دستی", "-", amount, "توسط ادمین"))
             acc_conn.commit()
     except Exception: pass
+    return True
+
 def _db_admin_deduct_agent(aid, amount, source_key):
     """کاهش دستی کیف‌پول و ثبت اتمیک رویداد مالی؛ کلید منبع از پیام تایید می‌آید."""
     if amount <= 0 or not source_key:
         return False
     try:
         with db_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if nvl_agent_applications.frozen_account(conn, aid):
+                return False
             updated = conn.execute(
                 "UPDATE agents SET balance = balance - ? WHERE id=?", (amount, aid)
             ).rowcount
@@ -5519,7 +5528,10 @@ def _db_update_agent_password(aid, new_password):
             (SELECT 1 FROM agent_applications WHERE agent_id=? AND activated_at IS NULL
              AND minimum>0)""", (hash_password(new_password), aid, aid)).rowcount == 1
 def _db_get_all_agents():
-    with db_conn() as conn: return conn.execute("SELECT id, name, referral_code FROM agents").fetchall()
+    with db_conn() as conn:
+        return conn.execute("SELECT id,name,referral_code FROM agents WHERE NOT EXISTS "
+                            "(SELECT 1 FROM agent_applications r WHERE r.agent_id=agents.id "
+                            "AND r.prepaid=1 AND r.activated_at IS NULL)").fetchall()
 
 def _get_active_account_count_by_agent(agent_id: int) -> int:
     """تعداد اکانت‌های فعلاً فعال (وضعیت '🟢 فعال') یک نماینده را برمی‌گرداند."""
@@ -5752,9 +5764,21 @@ def _db_create_agent(u, p, n, pid):
         return False, None
 def _db_update_agent_field(aid, field, v):
     if field not in _ALLOWED_AGENT_FIELDS: raise ValueError("فیلد غیرمجاز")
-    with db_conn() as conn: conn.execute(f"UPDATE agents SET {field}=? WHERE id=?", (v, aid))
+    with db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if nvl_agent_applications.frozen_account(conn, aid):
+            raise nvl_agent_applications.Unavailable("حساب موقت فقط از بخش پرونده‌های ثبت‌نام قابل بررسی است.")
+        conn.execute(f"UPDATE agents SET {field}=? WHERE id=?", (v, aid))
+
 def _db_delete_agent(aid):
-    with db_conn() as conn: conn.execute("DELETE FROM agents WHERE id=?", (aid,))
+    with db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if nvl_agent_applications.frozen_account(conn, aid) or conn.execute(
+                "SELECT 1 FROM receipts r JOIN agent_applications a ON a.agent_id=r.agent_id "
+                "WHERE r.card_owner_agent_id=? AND r.status IN ('pending','approved') "
+                "AND a.prepaid=1 AND a.activated_at IS NULL AND a.refund_at IS NULL", (aid,)).fetchone():
+            return False
+        return conn.execute("DELETE FROM agents WHERE id=?", (aid,)).rowcount == 1
 
 def _resolve_username_prefix(role: str, agent_info) -> str:
     """
@@ -6474,27 +6498,19 @@ async def _safe_edit_or_send(query, text, reply_markup=None, parse_mode=None):
             reply_markup=reply_markup,
             parse_mode=parse_mode
         )
+        return True
     except BadRequest as e:
-        # کلیک تکراری روی صفحه‌ای که متن و کیبوردش تغییر نکرده،
-        # خطای واقعی نیست و نباید پیام تکراری یا Traceback تولید کند.
+        # A repeated click is already displaying the requested content.
         if "message is not modified" in str(e).lower():
-            return
-
-        # سایر BadRequestها ممکن است مثلاً ناشی از غیرقابل‌ویرایش بودن
-        # پیام باشند؛ رفتار fallback قبلی حفظ می‌شود.
-        with contextlib.suppress(Exception):
-            await query.message.reply_text(
-                text,
-                reply_markup=reply_markup,
-                parse_mode=parse_mode
-            )
+            return True
     except Exception:
-        with contextlib.suppress(Exception):
-            await query.message.reply_text(
-                text,
-                reply_markup=reply_markup,
-                parse_mode=parse_mode
-            )
+        pass
+    try:
+        await query.message.reply_text(
+            text, reply_markup=reply_markup, parse_mode=parse_mode)
+        return True
+    except Exception:
+        return False
 
 async def _get_connection_history(username: str, n: int = 8):
     """Read retained SSH events from rotated auth.log files when available.
@@ -8745,6 +8761,12 @@ def _nav_home_rows(role, *, brand_ready=True):
 
 
 def _nav_button(label, callback):
+    # Only the internal team renderer supplies these restricted URL actions.
+    if callback.startswith(("https://t.me/", "tg://user?id=")):
+        if not (re.fullmatch(r"https://t\.me/[A-Za-z0-9_]{1,32}", callback)
+                or re.fullmatch(r"tg://user\?id=[1-9][0-9]{0,15}", callback)):
+            raise ValueError("invalid Telegram contact URL")
+        return InlineKeyboardButton(label, url=callback)
     # Native Telegram styles only for explicitly classified actions.
     # Default (client theme) for navigation and unclassified operations.
     styles = {
@@ -8774,9 +8796,10 @@ def _nav_markup(rows):
 async def _nav_render(target, title, rows):
     markup = _nav_markup(rows)
     if hasattr(target, 'edit_message_text'):
-        await _safe_edit_or_send(target, title, reply_markup=markup, parse_mode="HTML")
+        return await _safe_edit_or_send(target, title, reply_markup=markup, parse_mode="HTML")
     else:
         await target.reply_text(title, reply_markup=markup, parse_mode="HTML")
+        return True
 
 
 def _nav_settings_rows(role, *, superadmin=False, card_allowed=False):
@@ -8993,20 +9016,98 @@ async def _show_nav_agent_brand(target, context):
         [[("🔙 انصراف", "nav:settings")]] if prefix else [])
 
 
+async def _resolve_team_telegram_contact(context, snapshot):
+    """Resolve the actual private chat by numeric ID, never by a cached handle."""
+    from telegram.error import TelegramError
+
+    if not snapshot:
+        return {"status": "missing"}, None
+    tid = snapshot["telegram_id"]
+    observed_at_ms = time.time_ns() // 1_000_000
+    try:
+        chat = await asyncio.wait_for(context.bot.get_chat(tid), timeout=6)
+    except (TelegramError, TimeoutError, OSError):
+        return {"status": "unavailable"}, None
+    if (getattr(chat, "id", None) != tid or getattr(chat, "type", None) != "private"
+            or not hasattr(chat, "username")):
+        return {"status": "unavailable"}, None
+    handle = chat.username
+    if handle is not None and (not isinstance(handle,str)
+                               or not re.fullmatch(r"[A-Za-z0-9_]{1,32}",handle)):
+        return {"status": "unavailable"}, None
+    # Prefer the stable account ID when Telegram allows it. A public handle
+    # can be renamed/reassigned after a message was rendered.
+    if not getattr(chat, "has_private_forwards", False):
+        url = f"tg://user?id={tid}"
+    elif handle:
+        url = "https://t.me/" + handle
+    else:
+        url = None
+    return {"status": "verified" if url else "privacy", "username": handle, "url": url}, (tid,handle,observed_at_ms)
+
+
 async def _show_nav_agent_team(target, context, *, view="home", period="all", page=1, child_id=None):
     aid = context.user_data.get("agent_id", 0)
     if not is_auth(context) or context.user_data.get("role") != "agent" or not aid:
         return
-    def read_team():
+    actor = getattr(target, "from_user", None)
+    chat = getattr(getattr(target, "message", None) or target, "chat", None)
+    if (not actor or not chat or chat.type != "private" or chat.id != actor.id
+            or getattr(actor, "is_bot", False)):
+        return
+    uid = actor.id
+
+    def read_team(observation=None):
         with db_conn() as conn:
-            conn.execute("BEGIN")
+            conn.execute("BEGIN IMMEDIATE" if observation is not None else "BEGIN")
+            if not nvl_agent_applications.team_viewer_allowed(conn,aid,uid):
+                return None
             report = nvl_daily_business.summarize_direct_team(conn, aid, period)
             allowed = conn.execute("SELECT card_permission FROM agents WHERE id=?", (aid,)).fetchone()
-            return report, bool(allowed and allowed[0] == 1)
-    report, allowed = await asyncio.to_thread(read_team)
+            snapshot = None
+            verified = False
+            if view == "detail":
+                snapshot = nvl_agent_applications.team_contact_snapshot(conn,aid,uid,child_id)
+                if observation is not None:
+                    verified = nvl_agent_applications.confirm_team_contact(
+                        conn,aid,uid,child_id,*observation)
+            return report, bool(allowed and allowed[0] == 1), snapshot, verified
+
+    result = await asyncio.to_thread(read_team)
+    if result is None:
+        await _nav_render(target,"⛔️ دسترسی به شبکه نمایندگان مجاز نیست.",
+                          [[("🏠 منوی اصلی","uact_back_to_menu")]])
+        return
+    report, allowed, snapshot, _ = result
+    contact = None
+    if view == "detail":
+        contact, observation = await _resolve_team_telegram_contact(context,snapshot)
+        # Re-read both viewer ownership and direct-child membership after
+        # the network request; an old callback cannot authorize a new link.
+        result = await asyncio.to_thread(read_team,observation)
+        if result is None:
+            await _nav_render(target,"⛔️ دسترسی به شبکه نمایندگان مجاز نیست.",
+                              [[("🏠 منوی اصلی","uact_back_to_menu")]])
+            return
+        report, allowed, current, verified = result
+        if not current:
+            contact = {"status": "missing"}
+        elif observation is not None and not verified:
+            contact = {"status": "unavailable"}
     text, rows = nvl_daily_business.render_direct_team(
-        report, view=view, page=page, child_id=child_id, card_allowed=allowed)
-    await _nav_render(target, text, rows)
+        report, view=view, page=page, child_id=child_id, card_allowed=allowed, contact=contact)
+    delivered = await _nav_render(target, text, rows)
+    # Telegram may reject a profile link because its privacy policy changed
+    # after getChat. Keep the financial detail screen usable without that link.
+    if delivered is False and contact and contact.get("url"):
+        result = await asyncio.to_thread(read_team)
+        if result is None:
+            return
+        report, allowed, _, _ = result
+        text, rows = nvl_daily_business.render_direct_team(
+            report, view=view, page=page, child_id=child_id, card_allowed=allowed,
+            contact={"status":"unavailable"})
+        await _nav_render(target, text, rows)
 
 
 async def _show_nav_agent_card(target, context):
@@ -9101,6 +9202,20 @@ async def show_main_menu(update_or_query, context):
         await update_or_query.message.reply_text(text, reply_markup=reply_markup)
     else:
         await update_or_query.effective_message.reply_text(text, reply_markup=reply_markup)
+
+
+async def _sync_agent_telegram_profile(update, context):
+    """Observe private Telegram updates only, after authentication/binding handlers."""
+    user = update.effective_user
+    chat = update.effective_chat
+    if (not user or not chat or chat.type != "private" or chat.id != user.id
+            or getattr(user, "is_bot", False) or not hasattr(user, "username")):
+        return
+    try:
+        # Restrict the write to existing agent identities at the storage layer.
+        await asyncio.to_thread(_signup.store.observe_profile, user.id, user.username)
+    except sqlite3.Error:
+        log.warning("Agent Telegram profile sync unavailable")
 
 
 async def _signup_login(update, context, aid, username):
@@ -15771,7 +15886,7 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 kb = [[InlineKeyboardButton("✅ تایید و شارژ کیف‌پول", callback_data=f"c2c_acc_{receipt_id}_{agent_id}_{amount}")],
                       [InlineKeyboardButton("❌ رد رسید", callback_data=f"c2c_rej_{receipt_id}_{agent_id}")]]
 
-                cap = f"🧾 <b>درخواست شارژ جدید (کارت‌به‌کارت)</b>\n\n👤 نماینده: {esc(agent_name)} (کد: {agent_id})\n💰 مبلغ: {int(amount):,} تومان\n📅 تاریخ: {date_str}"
+                cap = f"🧾 <b>{'شارژ اولیه پرونده نمایندگی' if signup else 'درخواست شارژ جدید (کارت‌به‌کارت)'}</b>\n\n👤 {esc(agent_name)} (کد: {agent_id})\n💰 مبلغ: {int(amount):,} تومان\n📅 تاریخ: {date_str}"
                 for admin_chat_id in admin_ids:
                     try:
                         await context.bot.send_photo(chat_id=admin_chat_id, photo=photo_id, caption=cap, reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
@@ -24684,7 +24799,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(f"⚠️ آیا مطمئنید می‌خواهید نمایندهٔ «{esc(info[0])}» را به‌طور کامل حذف کنید؟\nاین عملیات قابل بازگشت نیست.", reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
     elif d.startswith("agmdelconf_yes_") and role == 'admin':
         a_id = int(d.split("_", 2)[2])
-        await asyncio.to_thread(_db_delete_agent, a_id)
+        if not await asyncio.to_thread(_db_delete_agent, a_id):
+            return await query.edit_message_text("⛔️ حذف ممکن نیست؛ ابتدا پرونده ثبت‌نام یا تسویه مرتبط را بررسی کنید.")
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت به لیست نمایندگان", callback_data="agm_list")]])
         await query.edit_message_text("✅ نماینده حذف شد.", reply_markup=kb)
     elif d.startswith("agmdelconf_no_") and role == 'admin':
@@ -26229,7 +26345,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         info = await asyncio.to_thread(_db_get_agent_info, a_id)
         if not info:
             await query.edit_message_text("❌ این نماینده دیگر وجود ندارد."); safe_clear_context(context); return
-        await asyncio.to_thread(_db_admin_topup_agent, a_id, amount)
+        if not await asyncio.to_thread(_db_admin_topup_agent, a_id, amount):
+            safe_clear_context(context)
+            return await query.edit_message_text("⛔️ شارژ دستی حساب موقت مجاز نیست؛ فقط رسید تأییدشده معتبر است.")
         await _notify_signup_credit(context.bot, a_id)
         new_balance = info[2] + amount
         await query.edit_message_text(f"✅ مبلغ {int(amount):,} تومان به کیف‌پول «{esc(info[0])}» اضافه شد.\n💰 موجودی جدید: {int(new_balance):,} تومان")
@@ -29047,7 +29165,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("⏳ در حال دریافت اطلاعات از تلگرام...", show_alert=False)
         def _get_all_agents_raw():
             with db_conn() as conn:
-                return conn.execute("SELECT id, name, username, telegram_id FROM agents ORDER BY id").fetchall()
+                return conn.execute("SELECT id,name,username,telegram_id FROM agents WHERE NOT EXISTS "
+                                    "(SELECT 1 FROM agent_applications r WHERE r.agent_id=agents.id AND r.prepaid=1 AND r.activated_at IS NULL) ORDER BY id").fetchall()
         
         agents = await asyncio.to_thread(_get_all_agents_raw)
         if not agents:
@@ -33088,6 +33207,8 @@ if __name__ == '__main__':
 
     app.add_handler(CallbackQueryHandler(_signup.handle, pattern=r"^join:"))
     app.add_handler(CallbackQueryHandler(callback_handler))
+    # After the normal routing, so a first login has already bound telegram_id.
+    app.add_handler(TypeHandler(Update, _sync_agent_telegram_profile), group=1)
     app.add_error_handler(error_handler)
     print(f"🏷️ نسخهٔ در حال اجرا: {BOT_VERSION_TAG}")
     print("🚀 سیستم تجاری NeVeL (V24 Enterprise) با سیستم کیف پول و رسید فعال شد.")

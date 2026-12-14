@@ -13,7 +13,7 @@ from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardR
 from telegram.error import TelegramError
 
 from nvl_agent_applications import (CHANNELS, COOLDOWN, CREDIT_FLAGS, PAGE_SIZE,
-                                    REASONS, Unavailable, needs_credit)
+                                    REASONS, Unavailable, needs_credit, is_prepaid, is_draft)
 
 from nvl_retail_signup import credit_note, result_card, serve
 from nvl_superadmin_access import is_revoked_principal
@@ -48,39 +48,48 @@ async def welcome(message):
 
 
 def credit_settings(amount, flags):
-    rows = [[("✏️ تغییر حداقل مبلغ", "join:amount")]]
-    for key, active in flags.items():
-        rows.append([(("🟢 " if active else "⚪️ ") + CREDIT_FLAGS[key],
-                      f"join:credit:{key}:{int(not active)}")])
-    return (f"💳 شارژ اولیه نمایندگی\nحداقل مبلغ — {amount:,} تومان\n"
-            "تغییرات فقط برای درخواست‌های جدید اعمال می‌شوند.",
-            markup(*rows, [("بازگشت", "join:settings")]))
+    return (f"💳 شارژ اولیه نمایندگی\n\nحداقل مبلغ — {amount:,} تومان\n"
+            "✅ برای ثبت‌نام مستقیم و دعوتی الزامی است.\n"
+            "درخواست فقط پس از تکمیل شارژ ارسال می‌شود.\n"
+            "تغییر مبلغ فقط برای پرونده‌های جدید اعمال می‌شود.",
+            markup([("✏️ تغییر حداقل مبلغ", "join:amount")], [("بازگشت", "join:settings")]))
 
 
 def review_card(row):
     rid = row["id"]
-    text = (f"🤝 درخواست نمایندگی #{rid}\n\n"
+    draft = is_draft(row)
+    label = "⏳ در انتظار تکمیل ثبت‌نام" if draft else LABELS[row["status"]]
+    text = (f"🤝 پرونده نمایندگی #{rid}\n\n"
             f"نام — {escape(row['name'])}\n"
             f"شماره — <code>{row['phone']}</code>\n"
             f"شناسه تلگرام — <code>{row['telegram_id']}</code>\n"
-            f"معرف — {escape(row['parent_name'])}\n\n{LABELS[row['status']]}")
-    text += f"\nحداقل شارژ — {row['minimum']:,} تومان"
+            f"معرف — {escape(row['parent_name'])}\n\n{label}"
+            f"\nحداقل شارژ — {row['minimum']:,} تومان")
     extra = []
     actions = []
+    if is_prepaid(row) and row["balance"] is not None:
+        text += f"\nاعتبار پرونده — {int(row['balance']):,} تومان"
     if row["status"] == "pending":
-        if row["minimum"]:
-            extra = [("تأیید با معافیت از شارژ", f"join:exempt:{rid}")]
-        actions = [("✅ تأیید درخواست", f"join:approve:{rid}"),
-                   ("❌ رد", f"join:reject:{rid}")]
+        if draft:
+            text += "\nهنوز درخواست رسمی ارسال نشده است."
+            extra = [("لغو پرونده", f"join:reject:{rid}")]
+        else:
+            actions = [("✅ تأیید درخواست", f"join:approve:{rid}"),
+                       ("❌ رد", f"join:reject:{rid}")]
     else:
         text += f"\nبررسی‌کننده — {row['reviewer']}"
         if row["reason"]:
             text += "\n" + row["reason"]
-        if row["waived_by"]:
-            text += f"\nمعافیت توسط مدیر {row['waived_by']}"
+        if is_prepaid(row) and row["status"] == "rejected":
+            if row["refund_at"]:
+                text += "\n✅ پرونده تسویه شده است."
+            else:
+                text += "\n⚠️ اعتبار مسدود است؛ وجه باید به متقاضی بازگردانده شود."
+                extra = [("💳 بررسی بازپرداخت", f"join:refundview:{rid}")]
+        elif row["waived_by"]:
+            text += f"\nمعافیت تاریخی توسط مدیر {row['waived_by']}"
         elif needs_credit(row):
             text += "\n⏳ در انتظار شارژ"
-            extra = [("معافیت از شارژ اولیه", f"join:waive:{rid}")]
         elif row["funded_at"]:
             text += "\n✅ شارژ اولیه تکمیل شد."
     return text, markup(actions, extra, [INBOX])
@@ -88,13 +97,30 @@ def review_card(row):
 
 def status_card(row):
     if not row:
-        return "هنوز درخواستی ثبت نکرده‌اید.", markup([LOGIN])
+        return "هنوز پرونده‌ای ایجاد نکرده‌اید.", markup([LOGIN])
+    draft = is_draft(row)
+    if draft:
+        text = f"🤝 <b>ثبت‌نام نمایندگی #{row['id']}</b>\n\n"
+        if row["balance"] is None:
+            return text + "با مدیر تماس بگیرید.", markup([TRACK])
+        balance = int(row["balance"])
+        due = max(0, math.ceil(row["minimum"] - row["balance"]))
+        text += (f"حداقل شارژ — <b>{row['minimum']:,} تومان</b>\n"
+                 f"اعتبار تأییدشده — {balance:,} تومان\n"
+                 f"مبلغ باقی‌مانده — {due:,} تومان\n\n")
+        if "pending_receipt" in row.keys() and row["pending_receipt"]:
+            return text + "⏳ رسید در حال بررسی است. دوباره واریز نکنید.", markup([TRACK])
+        if due:
+            return text + "🔒 ثبت درخواست تا تکمیل شارژ امکان‌پذیر نیست. تمام مبلغ در کیف پول نمایندگی قابل استفاده است.", markup(
+                [(f"💳 تکمیل شارژ {due:,} تومان", f"join:pay:{row['id']}")], [TRACK])
+        return text + "✅ حداقل شارژ تکمیل شده است. اکنون درخواست را برای مدیریت ارسال کنید.", markup(
+            [("✅ ثبت درخواست نمایندگی", f"join:submit:{row['id']}")], [TRACK])
     text = f"درخواست نمایندگی #{row['id']}\n{LABELS[row['status']]}"
     if needs_credit(row):
         if row["balance"] is None:
             return text + "\nبا مدیر تماس بگیرید.", markup([TRACK])
         due = math.ceil(row["minimum"] - row["balance"])
-        text += f"\n{credit_note(row['minimum'])}\nموجودی — {int(row['balance']):,} تومان"
+        text += f"\nحداقل شارژ — {row['minimum']:,} تومان\nموجودی — {int(row['balance']):,} تومان"
         if "pending_receipt" in row.keys() and row["pending_receipt"]:
             return text + "\nرسید در حال بررسی است. دوباره واریز نکنید.", markup([TRACK])
         return text, markup([(f"💳 شارژ {due:,} تومان", f"join:pay:{row['id']}")],
@@ -104,14 +130,17 @@ def status_card(row):
             [("🔑 تعیین رمز و ورود", f"join:activate:{row['id']}")])
     if row["status"] == "approved":
         if row["login_username"]:
-            text += f"\nنام کاربری برای ورود — {row['login_username']}"
+            text += f"\nنام کاربری برای ورود — {escape(row['login_username'])}"
         else:
             text += "\nبرای بررسی حساب با مدیر تماس بگیرید."
         return text, markup([LOGIN])
     if row["status"] == "rejected":
-        text += "\n" + row["reason"] + "\n۷ روز پس از رد درخواست می‌توانید دوباره اقدام کنید."
-        return text, markup([LOGIN])
-    return text, markup([LOGIN], [TRACK] if row["status"] == "pending" else [])
+        text += "\n" + escape(row["reason"] or "")
+        if is_prepaid(row):
+            text += ("\n✅ تسویه ثبت شد." if row["refund_at"] else
+                     "\nاعتبار شما مسدود و در انتظار بازپرداخت است. با مدیریت هماهنگ کنید.")
+        return text + "\n۷ روز پس از رد درخواست و تکمیل تسویه می‌توانید دوباره اقدام کنید.", markup([LOGIN], [TRACK])
+    return text, markup([TRACK], [LOGIN])
 
 
 async def notify(bot, uid, card):
@@ -129,12 +158,18 @@ def storefront_status(row, panel):
     if not row:
         return {"text": "هنوز درخواستی ثبت نکرده‌اید."}
     status = row["status"]
+    if is_draft(row):
+        return {"text": "✅ اطلاعات ثبت‌نام ذخیره شد. برای تکمیل شارژ اولیه و ارسال درخواست وارد پنل شوید.\n"
+                        f"حداقل شارژ — {row['minimum']:,} تومان",
+                "prepayment": True, "panel": panel}
     text = f"درخواست نمایندگی #{row['id']}\n{LABELS[status]}"
     if status == "approved":
         return {"text": text + "\nبرای ادامه وارد پنل نمایندگی شوید.",
                 "approved": True, "panel": panel}
     if status == "rejected":
-        text += f"\n{row['reason']}\n۷ روز پس از رد درخواست می‌توانید دوباره اقدام کنید."
+        text += f"\n{row['reason']}\n۷ روز پس از رد درخواست و تکمیل تسویه می‌توانید دوباره اقدام کنید."
+        if is_prepaid(row):
+            text += "\n✅ تسویه ثبت شد." if row["refund_at"] else "\n⚠️ در انتظار بازپرداخت."
     return {"text": text, "pending": status == "pending"}
 
 
@@ -169,8 +204,11 @@ class Signup:
                     or uid in reserved or uid in await asyncio.to_thread(self.recipients)):
                 raise Unavailable("این حساب امکان ثبت درخواست ندارد.")
             row = await asyncio.to_thread(self.store.latest, uid)
+            if row and "telegram_username" in payload:
+                await asyncio.to_thread(self.store.observe_profile, uid, payload["telegram_username"])
             if op == "status" or (row and (row["status"] != "rejected"
-                                          or row["reviewed_at"] + COOLDOWN > time.time())):
+                                          or row["reviewed_at"] + COOLDOWN > time.time()
+                                          or (is_prepaid(row) and not row["refund_at"]))):
                 return storefront_status(row, bot.username)
             code = payload.get("code")
             if code is not None and not re.fullmatch(r"[a-zA-Z0-9_-]{1,60}", code):
@@ -181,13 +219,9 @@ class Signup:
             if (op != "send" or pid != payload["parent_id"] or type(payload["minimum"]) is not int
                     or not isinstance(payload["name"], str) or not isinstance(payload["phone"], str)):
                 raise Unavailable(EXPIRED)
-            row = await asyncio.to_thread(self.store.submit, uid, payload["name"], payload["phone"],
-                                          pid, payload["minimum"])
-            # A slow Telegram recipient must not delay the storefront after commit.
-            if schedule:
-                schedule(self._announce(bot, row))
-            else:
-                await self._announce(bot, row)
+            identity = {"telegram_username": payload["telegram_username"]} if "telegram_username" in payload else {}
+            row = await asyncio.to_thread(self.store.prepare, uid, payload["name"], payload["phone"],
+                                          pid, payload["minimum"], **identity)
             return storefront_status(row, bot.username)
         except Unavailable as exc:
             return {"text": str(exc)}
@@ -287,6 +321,15 @@ class Signup:
             aid, amount = await asyncio.to_thread(self.store.due, uid, rid)
             data.clear()
             return await self.payment(message, context, amount, signup=(rid, aid))
+        if re.fullmatch(r"submit:[0-9]{1,12}", action):
+            rid = int(action.split(":")[1])
+            row = await asyncio.to_thread(self.store.submit, uid, rid)
+            data.clear()
+            data["state"] = "LOGIN_USER"
+            text, keyboard = status_card(row)
+            await message.reply_text(text, parse_mode="HTML", reply_markup=keyboard)
+            await self._announce(context.bot, row)
+            return
         if action == "status" or action.startswith("activate:"):
             await dismiss_contact(update, context)
             data.clear()
@@ -300,7 +343,7 @@ class Signup:
                                          reply_markup=ReplyKeyboardRemove())
                 return
             text, keyboard = status_card(row)
-            return await message.reply_text(text, reply_markup=keyboard)
+            return await message.reply_text(text, parse_mode="HTML", reply_markup=keyboard)
         raise Unavailable(EXPIRED)
 
     async def _text(self, update, context):
@@ -325,7 +368,7 @@ class Signup:
             policy = await asyncio.to_thread(self.store.policy, actor, *credit.groups())
             text, keyboard = credit_settings(*policy)
             return await query.edit_message_text(text, reply_markup=keyboard)
-        match = re.fullmatch(r"(queue|history|view|approve|exempt|waive|reject|info|capacity|other):([0-9]{1,12})", action)
+        match = re.fullmatch(r"(queue|history|drafts|view|approve|exempt|waive|reject|info|capacity|other|refundview|refund):([0-9]{1,12})", action)
         settings = re.fullmatch(r"settings(?::(invite|public):([01]))?", action)
         if settings:
             channels = await asyncio.to_thread(self.store.channels, actor, *settings.groups())
@@ -336,9 +379,9 @@ class Signup:
         if not match:
             raise Unavailable(EXPIRED)
         op, number = match[1], int(match[2])
-        if op in ("queue", "history"):
+        if op in ("queue", "history", "drafts"):
             history = op == "history"
-            rows = await asyncio.to_thread(self.store.queue, actor, history, number)
+            rows = await asyncio.to_thread(self.store.drafts, actor, number) if op == "drafts" else await asyncio.to_thread(self.store.queue, actor, history, number)
             buttons = [[(r["name"] + (" · " + LABELS[r["status"]] if history else ""),
                          f"join:view:{r['id']}")] for r in rows[:PAGE_SIZE]]
             nav = []
@@ -346,12 +389,23 @@ class Signup:
                 nav.append(("قبلی", f"join:{op}:{number-1}"))
             if len(rows) > PAGE_SIZE:
                 nav.append(("بعدی", f"join:{op}:{number+1}"))
-            title = "تاریخچه درخواست‌ها" if history else "درخواست‌های در انتظار بررسی"
+            title = "پرونده‌های در انتظار شارژ/ارسال" if op == "drafts" else ("تاریخچه درخواست‌ها" if history else "درخواست‌های در انتظار بررسی")
             await query.edit_message_text(title + ("" if rows else "\nموردی وجود ندارد."),
-                reply_markup=markup(*buttons, nav, [INBOX] if history else [
+                reply_markup=markup(*buttons, nav, [INBOX] if history or op == "drafts" else [
+                    ("در انتظار شارژ", "join:drafts:0")], [] if history or op == "drafts" else [
                     ("تاریخچه", "join:history:0"), ("تنظیمات جذب", "join:settings")],
                     [("بازگشت", "agm_menu_back")]))
             return
+        if op == "refundview":
+            row, receipts = await asyncio.to_thread(self.store.refund_details, actor, number)
+            text, _ = review_card(row)
+            lines = [text, "", "ابتدا بازپرداخت واقعی وجه را از صاحب کارت به متقاضی انجام و بررسی کنید."]
+            for receipt_id, amount, owner in receipts:
+                lines.append(f"رسید #{receipt_id} — {int(amount):,} تومان — صاحب کارت: {owner or 'مرکزی'}")
+            lines.append("تأیید نهایی، اعتبار موقت را صفر و سهم هر صاحب کارت را به کیف پول او بازمی‌گرداند.")
+            return await query.edit_message_text("\n".join(lines), parse_mode="HTML",
+                reply_markup=markup([("✅ بازپرداخت واقعی انجام شد", f"join:refund:{number}")],
+                                    [("انصراف", f"join:view:{number}")]))
         if op in ("view", "reject"):
             row = await asyncio.to_thread(self.store.detail, actor, number)
             text, keyboard = review_card(row)

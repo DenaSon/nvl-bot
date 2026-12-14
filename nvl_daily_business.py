@@ -11,6 +11,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from html import escape
 import sqlite3
+import re
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -18,7 +19,7 @@ TEHRAN = ZoneInfo("Asia/Tehran")
 UTC = timezone.utc
 TYPES = frozenset({
     "AGENT_CREATED", "BANK_TOPUP", "MANUAL_TOPUP", "PARTNER_TRANSFER",
-    "PURCHASE", "PURCHASE_REFUND", "MANUAL_DEDUCT",
+    "PURCHASE", "PURCHASE_REFUND", "MANUAL_DEDUCT", "SIGNUP_REFUND",
     "REFERRAL_COMMISSION", "AGENT_CASHBACK", "WITHDRAWABLE_TRANSFER",
     "WITHDRAWAL_REQUEST", "WITHDRAWAL_PAID", "WITHDRAWAL_CANCELLED",
 })
@@ -133,12 +134,30 @@ def summarize_direct_team(conn, parent_id, period="all", *, now=None):
     start = None if period == "all" else _bounds(day - timedelta(days={"today":0,"7d":6,"30d":29}[period]))[0]
     stop = _ts(instant)
     lower = _ts(start) if start else ""
+    # Keep temporary, unactivated signup accounts out of the reseller network.
+    application_columns = {r[1] for r in conn.execute("PRAGMA table_info(agent_applications)")}
+    exclusion = (" AND NOT EXISTS (SELECT 1 FROM agent_applications r "
+                 "WHERE r.agent_id=agents.id AND r.prepaid=1 AND r.activated_at IS NULL)"
+                 if "prepaid" in application_columns else "")
     children = conn.execute(
         "SELECT id,name,username,COALESCE(lifetime_accounts_sold,0) FROM agents "
-        "WHERE parent_id=? AND id<>? ORDER BY id", (parent_id,parent_id)).fetchall()
+        "WHERE parent_id=? AND id<>?" + exclusion + " ORDER BY id", (parent_id,parent_id)).fetchall()
     rows = {aid: dict(id=aid, name=name, username=username, lifetime=lifetime, created=0,
                       renewed=0, extras=0, ssh=0, v2ray=0, gross=0, refunds=0,
                       commission=0, unclassified=0) for aid,name,username,lifetime in children}
+    # A cached username is display-only, never a link or an identity proof.
+    profile_columns = {r[1] for r in conn.execute("PRAGMA table_info(agent_telegram_profiles)")}
+    agent_columns = {r[1] for r in conn.execute("PRAGMA table_info(agents)")}
+    if "telegram_id" in agent_columns and "telegram_username" in profile_columns:
+        active_only = (" AND NOT EXISTS (SELECT 1 FROM agent_applications r "
+                       "WHERE r.agent_id=a.id AND r.activated_at IS NULL)"
+                       if "activated_at" in application_columns else "")
+        for aid, handle in conn.execute(
+                "SELECT a.id,p.telegram_username FROM agents a JOIN agent_telegram_profiles p "
+                "ON p.telegram_id=a.telegram_id WHERE a.parent_id=? AND a.id<>? AND a.telegram_id>0"
+                + active_only,(parent_id,parent_id)):
+            if aid in rows and isinstance(handle,str) and re.fullmatch(r"[A-Za-z0-9_]{1,32}",handle):
+                rows[aid]["telegram_username"] = handle
     for aid,kind,service,op,amount,count in conn.execute(
         "SELECT e.agent_id,e.kind,e.service_type,e.operation,SUM(e.amount_toman),COUNT(*) "
         "FROM nvl_business_events e JOIN agents a ON a.id=e.agent_id "
@@ -189,7 +208,7 @@ TEAM_PERIODS = (("today", "امروز"), ("7d", "۷ روز"), ("30d", "۳۰ رو
 TEAM_LABELS = dict(TEAM_PERIODS)
 
 
-def render_direct_team(report, *, view="overview", page=1, child_id=None, card_allowed=False):
+def render_direct_team(report, *, view="overview", page=1, child_id=None, card_allowed=False, contact=None):
     """Pure presentation: never trust a callback's child ID outside scoped rows."""
     period = report["period"]
     if period not in TEAM_LABELS or view not in ("home", "overview", "list", "detail"):
@@ -222,14 +241,35 @@ def render_direct_team(report, *, view="overview", page=1, child_id=None, card_a
         row = next((row for row in members if row["id"] == child_id), None)
         if row is None:
             return "⛔️ این نماینده در زیرمجموعه مستقیم شما نیست.", [home]
-        lines = [f"👤 <b>{escape(name(row))}</b> | {TEAM_LABELS[period]}",
-                 "", "<b>فروش اولیه ثبت‌شده</b>",
+        lines = [f"👤 <b>{escape(name(row))}</b> | {TEAM_LABELS[period]}"]
+        contact_keys = []
+        if contact is not None:
+            # Only the handler's fresh, scoped Telegram observation can create links.
+            handle = contact.get("username")
+            url = contact.get("url")
+            safe_handle = isinstance(handle,str) and bool(re.fullmatch(r"[A-Za-z0-9_]{1,32}",handle))
+            safe_url = isinstance(url,str) and bool(
+                re.fullmatch(r"tg://user\?id=[1-9][0-9]{0,15}",url) or
+                (safe_handle and url == "https://t.me/" + handle))
+            if safe_url:
+                label = "@" + handle if safe_handle else "مشاهده پروفایل تلگرام"
+                lines.append(f'تلگرام: <a href="{escape(url,quote=True)}">{escape(label)}</a>')
+                contact_keys.append([("💬 ارتباط مستقیم در تلگرام",url)])
+                lines.append("ارتباط تابع تنظیمات حریم خصوصی تلگرام است.")
+            elif contact.get("status") == "privacy":
+                lines.append("تلگرام: نام کاربری عمومی ندارد؛ ارتباط مستقیم محدود است.")
+            elif contact.get("status") == "unavailable":
+                lines.append("تلگرام: تأیید هویت فعلاً ممکن نیست.")
+                contact_keys.append([("🔄 بررسی دوباره تلگرام", f"team_detail_{period}_{page}_{row['id']}")])
+            else:
+                lines.append("تلگرام: هنوز امکان ارتباط مستقیم فراهم نیست.")
+        lines.extend(["", "<b>فروش اولیه ثبت‌شده</b>",
                  f"کل: {row['created']:,} | SSH: {row['ssh']:,} | V2Ray: {row['v2ray']:,}",
                  f"تمدید: {row['renewed']:,} | افزایش حجم/کاربر: {row['extras']:,}",
                  "", "<b>عملکرد مالی</b>",
                  f"خرید ناخالص: {cash(row['gross'])}", f"بازگشت اعتبار: {cash(row['refunds'])}",
                  f"خالص خرید: <b>{cash(row['net'])}</b>",
-                 f"پورسانت منتسب: {cash(row['commission'])}"]
+                 f"پورسانت منتسب: {cash(row['commission'])}"])
         if period == "all":
             lines.append(f"شمارنده تاریخی فروش: {row['lifetime']:,}")
         if row["unclassified"]:
@@ -237,7 +277,7 @@ def render_direct_team(report, *, view="overview", page=1, child_id=None, card_a
         lines.extend(["", f"دفتر مالی از: {date_label(report['ledger_since'])}",
                       f"تفکیک جدید از: {date_label(report['detail_since'])}",
                       "خرید ثبت‌شده در NVL؛ نه درآمد خرده‌فروشی."])
-        return "\n".join(lines), [[("🔙 فهرست زیرمجموعه‌ها", f"team_list_{period}_{page}")], home]
+        return "\n".join(lines), contact_keys + [[("🔙 فهرست زیرمجموعه‌ها", f"team_list_{period}_{page}")], home]
     if view == "overview":
         lines = [f"📊 <b>گزارش شبکه | {TEAM_LABELS[period]}</b>", "",
                  f"نمایندگان مستقیم: <b>{len(members):,}</b>",
@@ -261,11 +301,15 @@ def render_direct_team(report, *, view="overview", page=1, child_id=None, card_a
     total_pages = max(1, (len(members) + 4) // 5)
     page = max(1, min(page, total_pages))
     lines = [f"👥 <b>زیرمجموعه‌های مستقیم | {TEAM_LABELS[period]}</b>",
-             f"{len(members):,} نفر · صفحه {page} از {total_pages}"]
+             f"{len(members):,} نفر · صفحه {page} از {total_pages}",
+             "برای ارتباط مستقیم، جزئیات نماینده را باز کنید."]
     keys = []
     for row in members[(page-1)*5:page*5]:
-        lines.extend(["", f"<b>{escape(name(row))}</b>",
-                      f"فروش ثبت‌شده: {row['created']:,} | خالص خرید: {cash(row['net'])}"])
+        lines.extend(["", f"<b>{escape(name(row))}</b>"])
+        handle = row.get("telegram_username")
+        if isinstance(handle,str) and re.fullmatch(r"[A-Za-z0-9_]{1,32}",handle):
+            lines.append(f"تلگرام (آخرین مشاهده): <code>@{escape(handle)}</code>")
+        lines.append(f"فروش ثبت‌شده: {row['created']:,} | خالص خرید: {cash(row['net'])}")
         keys.append([(name(row), f"team_detail_{period}_{page}_{row['id']}")])
     if not members:
         lines.append("\nهنوز زیرمجموعه مستقیمی ثبت نشده است.")
@@ -305,6 +349,7 @@ def summarize(conn, day, *, now=None):
     counts = {key: 0 for key in TYPES}
     buyers, topuppers = set(), set()
     central_bank = partner_bank = Decimal("0")
+    signup_central_refunds = signup_partner_refunds = Decimal("0")
     for kind, agent_id, amount, card_owner in raw:
         value = Decimal(str(amount))
         total[kind] += value
@@ -320,6 +365,11 @@ def summarize(conn, day, *, now=None):
                 partner_bank += value
         elif kind == "PARTNER_TRANSFER":
             partner_bank += value
+        elif kind == "SIGNUP_REFUND":
+            if card_owner is None:
+                signup_central_refunds += value
+            else:
+                signup_partner_refunds += value
     started = conn.execute(
         "SELECT value FROM nvl_business_metadata WHERE key='started_at_utc'"
     ).fetchone()
@@ -332,6 +382,8 @@ def summarize(conn, day, *, now=None):
         "totals": total, "buyers": len(buyers),
         "topuppers": len(topuppers), "central_bank": central_bank,
         "partner_bank": partner_bank,
+        "signup_central_refunds": signup_central_refunds,
+        "signup_partner_refunds": signup_partner_refunds,
         "wallet_topups": total["BANK_TOPUP"] + total["MANUAL_TOPUP"] + total["PARTNER_TRANSFER"],
         "net_purchases": total["PURCHASE"] - total["PURCHASE_REFUND"],
     }
@@ -373,6 +425,10 @@ def render_report(summary, *, previous=None, label=None, preview=False):
         f"• کارت اختصاصی نمایندگان: <b>{_money(summary['partner_bank'])}</b> تومان",
         "• خرید از کیف پول، دوباره به ورودی پول اضافه نشده است.",
     ]
+    if totals.get("SIGNUP_REFUND", 0):
+        rows.extend(["", "↩️ <b>بازپرداخت ثبت‌نام</b>",
+                     f"• مرکزی: {_money(summary['signup_central_refunds'])} تومان",
+                     f"• کارت نمایندگان: {_money(summary['signup_partner_refunds'])} تومان"])
     if previous is not None and not preview and not summary["partial"]:
         last = previous["net_purchases"]
         if not previous["partial"]:
@@ -429,6 +485,9 @@ def render_rich_report(summary, *, previous=None, label=None, preview=False):
     # Older summary payloads have no transfer dimension. Preserve their table contract.
     if "PARTNER_TRANSFER" in totals:
         details.insert(-1, ("انتقال اعتبار نمایندگان", f"{_money(totals['PARTNER_TRANSFER'])} تومان"))
+    if totals.get("SIGNUP_REFUND", 0):
+        details.extend([("بازپرداخت ثبت‌نام مرکزی", f"{_money(summary['signup_central_refunds'])} تومان"),
+                        ("بازپرداخت ثبت‌نام از کارت نمایندگان", f"{_money(summary['signup_partner_refunds'])} تومان")])
     blocks = [
         {"type": "heading", "size": 3, "text": "📊 NVL | گزارش مالی روزانه"},
         {"type": "paragraph", "text": f"📅 {day} · {period} · تهران"},

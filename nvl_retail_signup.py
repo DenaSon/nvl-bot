@@ -24,17 +24,16 @@ def markup(*rows):
 
 
 def credit_note(amount):
-    if not amount:
-        return "شارژ اولیه الزامی نیست."
-    return (f"حداقل شارژ پس از تأیید — {amount:,} تومان\n"
-            "تمام مبلغ در کیف پول شما قابل استفاده است.")
+    return (f"حداقل شارژ اجباری قبل از ثبت درخواست — {amount:,} تومان\n"
+            "پس از تأیید رسید و ارسال درخواست، تمام مبلغ در کیف پول نمایندگی قابل استفاده است.\n"
+            "در صورت رد درخواست، بازپرداخت با هماهنگی مدیریت انجام می‌شود.")
 
 
 def result_card(result):
-    if result.get("approved"):
+    if result.get("approved") or result.get("prepayment"):
         link = f"https://t.me/{result['panel']}?start=agent_status"
         return result["text"], InlineKeyboardMarkup([
-            [InlineKeyboardButton("ادامه در پنل نمایندگی", url=link)],
+            [InlineKeyboardButton("💳 تکمیل شارژ اولیه" if result.get("prepayment") else "ادامه در پنل نمایندگی", url=link)],
             [InlineKeyboardButton(HOME[0], callback_data=HOME[1])]])
     return result["text"], markup([TRACK] if result.get("pending") else [], [HOME])
 
@@ -107,8 +106,8 @@ async def summary(message, form):
     form.update(state="review", token=token)
     await message.reply_text(
         f"نام — {form['name']}\nشماره — {form['phone']}\nمعرف — {form['parent']}\n\n"
-        f"{credit_note(form['minimum'])}\nاین اطلاعات برای بررسی به مدیر ارسال می‌شود.",
-        reply_markup=markup([("✅ ثبت درخواست", "apply:send:" + token)],
+        f"{credit_note(form['minimum'])}\nابتدا پرونده موقت ایجاد می‌شود؛ هنوز درخواست به مدیریت ارسال نمی‌شود.",
+        reply_markup=markup([("ادامه و شارژ اولیه", "apply:send:" + token)],
                             [("ویرایش نام", "apply:name:" + token), ("انصراف", "apply:cancel")]))
 
 
@@ -149,6 +148,9 @@ class RetailSignup:
             return await message.reply_text("از دکمه‌های مرحله قبل استفاده کنید. برای لغو /cancel را بزنید.")
 
         payload = {"uid": user.id, "op": action}
+        # Telegram supplies this field; never accept an editable username from the form.
+        if hasattr(user, "username"):
+            payload["telegram_username"] = user.username
         if action in ("begin", "status", "cancel"):
             await dismiss(message, data)
             if action == "cancel":

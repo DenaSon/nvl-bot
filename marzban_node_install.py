@@ -96,7 +96,7 @@ def _panel_reason(node):
     return "PANEL_ERROR"
 
 
-async def verify_node_connection(service, node_id, *, expected=None, timeout=120, interval=2):
+async def verify_node_connection(service, node_id, *, expected=None, timeout=120, interval=2, force_reconnect=False):
     """Bounded panel verification; no install, enable, address or firewall writes."""
     if node_id in _CONNECTING:
         return NodeConnectionReport(reason="BUSY")
@@ -128,8 +128,9 @@ async def verify_node_connection(service, node_id, *, expected=None, timeout=120
                 last_xray = str(node.get("xray_version") or "")[:80]
                 if last_status == "disabled":
                     return NodeConnectionReport(last_status, last_xray, "DISABLED", attempts)
-                if last_status == "connected":
-                    return NodeConnectionReport(last_status, last_xray, "CONNECTED", attempts)
+                if last_status == "connected" and not (force_reconnect and attempts == 0):
+                    reason = "RECONNECT_FAILED" if force_reconnect and attempts and not accepted else "CONNECTED"
+                    return NodeConnectionReport(last_status, last_xray, reason, attempts)
                 if last_status == "error":
                     last_reason = _panel_reason(node)
                 else:
@@ -589,6 +590,8 @@ def run_install(
         diagnostic_codes = ()
         listeners_rechecked = False
         if verify_connection is not None:
+            # The established SSH transport can be used without retaining the session password.
+            session.scrub_secret()
             try:
                 connection = verify_connection()
                 if not isinstance(connection, NodeConnectionReport):

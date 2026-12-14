@@ -442,6 +442,13 @@ class NodeConnectionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(report.reason,reason)
             service.reconnect_node.assert_not_awaited()
 
+    async def test_explicit_manual_reconnect_still_runs_for_connected_node(self):
+        service=SimpleNamespace(get_node=AsyncMock(return_value=(True,self.node("connected"))),
+            reconnect_node=AsyncMock(return_value=(True,{})))
+        report=await installer.verify_node_connection(service,1,timeout=.1,interval=.01,force_reconnect=True)
+        self.assertTrue(report.connected)
+        service.reconnect_node.assert_awaited_once_with(1)
+
     async def test_rejected_reconnect_not_reported_as_firewall(self):
         service=SimpleNamespace(get_node=AsyncMock(return_value=(True,self.node("connecting"))),
             reconnect_node=AsyncMock(return_value=(False,"secret backend response")))

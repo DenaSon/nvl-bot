@@ -10124,9 +10124,9 @@ _MZA_REMOTE_DIAGNOSTICS = {
 }
 
 
-async def _mza_wait_node_connected(service, node_id, *, timeout=120, expected=None):
+async def _mza_wait_node_connected(service, node_id, *, timeout=120, expected=None, force_reconnect=False):
     return await marzban_node_install.verify_node_connection(
-        service, node_id, timeout=timeout, expected=expected)
+        service, node_id, timeout=timeout, expected=expected, force_reconnect=force_reconnect)
 
 
 def _mza_connection_result_text(result):
@@ -20552,7 +20552,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         expected = (node.get("address"), node.get("port"), node.get("api_port"))
         await query.edit_message_text("⏳ در حال بررسی و اتصال مجدد نود به مرزبان...")
-        result = await _mza_wait_node_connected(service, node_id, expected=expected)
+        result = await _mza_wait_node_connected(service, node_id, expected=expected, force_reconnect=True)
         await query.edit_message_text(
             _mza_connection_result_text(result),
             parse_mode='HTML',

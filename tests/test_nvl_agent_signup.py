@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 from telegram.error import Forbidden
 
 import nvl_daily_business
-from nvl_agent_applications import Applications, Unavailable, install_schema, mark_funded, needs_credit, validate_payment_owner
+from nvl_agent_applications import Applications, Unavailable, install_schema, mark_funded, needs_credit, validate_payment_owner, telegram_profile_for_agent
 from nvl_agent_signup import Signup, welcome
 from nvl_retail_signup import RetailSignup, serve, request
 from nvl_superadmin_access import active_superadmin_ids, is_private_superadmin
@@ -333,11 +333,11 @@ class TelegramTests(Database, unittest.IsolatedAsyncioTestCase):
     async def sale(self, action=None, **kw):
         return await self.event(action, ctx=self.sales, **kw)
 
-    async def event(self, action=None, uid=42, ctx=None, contact=None, text=None, group=False):
+    async def event(self, action=None, uid=42, ctx=None, contact=None, text=None, group=False, telegram_username="Real_Applicant"):
         retail = ctx is self.sales
         msg = NS(contact=contact, text=text, reply_text=AsyncMock(), delete=AsyncMock())
         query = NS(data=("apply:" if retail else "join:") + action, answer=AsyncMock(), edit_message_text=AsyncMock()) if action else None
-        update = NS(effective_user=NS(id=uid, full_name="A <B>"), callback_query=query,
+        update = NS(effective_user=NS(id=uid, full_name="A <B>", username=telegram_username), callback_query=query,
                     effective_message=msg, message=msg,
                     effective_chat=NS(id=uid, type="group" if group else "private"))
         await (self.intake if retail else self.ui).handle(update, ctx or self.user)
@@ -419,6 +419,8 @@ class TelegramTests(Database, unittest.IsolatedAsyncioTestCase):
         await self.sale(contact=NS(user_id=42, phone_number="+12025550123"))
         token = self.sales.user_data["application"]["token"]
         draft = await self.sale("send:" + token)
+        with self.connect() as db:
+            self.assertEqual(telegram_profile_for_agent(db,2)["telegram_username"],"Real_Applicant")
         await self.sale("send:" + token)
         self.bot.send_message.assert_not_awaited()
         self.assertFalse(self.store.queue(11,False,0))

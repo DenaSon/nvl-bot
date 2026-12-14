@@ -215,6 +215,23 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(session.stage, "PREFLIGHT_BLOCKED")
         self.assertIsNone(session.password)
 
+    def test_existing_managed_listener_is_not_a_conflict(self):
+        import json
+        session = self._ready_session()
+        outputs=healthy_outputs(ports=(22,62050))
+        outputs["docker ps -a --format '{{.Names}}'"]=(0,"marzban-node\n")
+        outputs[bootstrap.MANAGED_MARKER_CHECK]=(0,"")
+        labels={"com.docker.compose.project":"marzban-node","com.docker.compose.service":"marzban-node"}
+        env=["SERVICE_PORT=62050","XRAY_API_PORT=62051","SSL_CLIENT_CERT_FILE=/var/lib/marzban-node/cert.pem","SERVICE_PROTOCOL=rest"]
+        outputs[bootstrap.MANAGED_INSPECT]=(0,"|".join(json.dumps(x) for x in (labels,env,"host",True)))
+        outputs[bootstrap.MANAGED_TOP]=(0,"PID\n123\n")
+        outputs[bootstrap.MANAGED_LISTENERS]=(0,'LISTEN 0 4096 0.0.0.0:62050 0.0.0.0:* users:(("node",pid=123,fd=3))')
+        def factory(credentials, **kw):
+            return FakeExecutor(credentials,outputs=outputs,**kw)
+        report=bootstrap.run_preflight(session,executor_factory=factory)
+        self.assertTrue(report.ready)
+        self.assertEqual(report.managed_state,"running")
+
     def test_non_root_blocks_preflight(self):
         session = self._ready_session()
         outputs = healthy_outputs()

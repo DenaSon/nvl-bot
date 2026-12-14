@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import secrets
 import threading
@@ -63,6 +64,7 @@ class NodePreflightReport:
     ready: bool = False
     observed_at: str = ""
     error: str = ""
+    managed_state: str = "fresh"
 
     @property
     def blockers(self) -> tuple[NodePreflightCheck, ...]:
@@ -306,6 +308,49 @@ def _parse_listener_ports(text: str) -> tuple[int, ...]:
     return tuple(sorted(ports))
 
 
+MANAGED_MARKER_CHECK = "grep -Fxq 'managed-by=NVL' /var/lib/marzban-node/.nvl-managed && grep -Fxq 'component=marzban-node' /var/lib/marzban-node/.nvl-managed"
+MANAGED_INSPECT = "docker inspect --format '{{json .Config.Labels}}|{{json .Config.Env}}|{{json .HostConfig.NetworkMode}}|{{json .State.Running}}' marzban-node"
+MANAGED_TOP = "docker top marzban-node -eo pid"
+MANAGED_LISTENERS = "ss -H -ltnp"
+
+
+def inspect_managed_container(executor, service_port, api_port):
+    """Identify existing NVL Compose container and prove ownership of occupied ports."""
+    result = executor.run(MANAGED_INSPECT, timeout=20)
+    if result.exit_code != 0:
+        return None
+    try:
+        labels, env, network, running = (json.loads(part) for part in result.stdout.strip().split("|"))
+        if (type(labels) is not dict or type(env) is not list or network != "host"
+                or type(running) is not bool
+                or labels.get("com.docker.compose.project") != "marzban-node"
+                or labels.get("com.docker.compose.service") != "marzban-node"):
+            return None
+        required = {"SERVICE_PORT":str(service_port), "XRAY_API_PORT":str(api_port),
+                    "SSL_CLIENT_CERT_FILE":"/var/lib/marzban-node/cert.pem", "SERVICE_PROTOCOL":"rest"}
+        for key, value in required.items():
+            if [entry for entry in env if isinstance(entry,str) and entry.startswith(key+"=")] != [key+"="+value]:
+                return None
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if not running:
+        return ("stopped", frozenset())
+    top = executor.run(MANAGED_TOP, timeout=20)
+    sockets = executor.run(MANAGED_LISTENERS, timeout=20)
+    if top.exit_code != 0 or sockets.exit_code != 0:
+        return None
+    pids = {line.strip() for line in top.stdout.splitlines() if line.strip().isdigit()}
+    if not pids:
+        return None
+    owned = set()
+    for port in (service_port, api_port):
+        lines = [line for line in sockets.stdout.splitlines()
+                 if len(line.split()) >= 4 and line.split()[3].endswith(":"+str(port))]
+        if lines and all((owners := set(re.findall(r"pid=(\d+)",line))) and owners <= pids for line in lines):
+            owned.add(port)
+    return ("running", frozenset(owned))
+
+
 def _command(executor, command: str, *, timeout: int = 20):
     return executor.run(command, timeout=timeout)
 
@@ -395,11 +440,9 @@ def run_preflight(
                     compose_version = compose_result.stdout.strip()
 
             listeners_result = _command(executor, "ss -H -ltn")
-            listener_ports = (
-                _parse_listener_ports(listeners_result.stdout)
-                if listeners_result.exit_code == 0
-                else ()
-            )
+            if listeners_result.exit_code != 0:
+                raise SSHConnectionError("could not inspect listening ports")
+            listener_ports = _parse_listener_ports(listeners_result.stdout)
 
             files_result = _command(
                 executor,
@@ -408,6 +451,7 @@ def run_preflight(
                 "test -f /etc/systemd/system/marzban-node.service",
             )
             marzban_node_detected = files_result.exit_code == 0
+            existing_container = False
             if docker_installed:
                 containers = _command(
                     executor,
@@ -415,9 +459,23 @@ def run_preflight(
                 )
                 if (
                     containers.exit_code == 0
-                    and "marzban-node" in containers.stdout.lower()
+                    and "marzban-node" in containers.stdout.split()
                 ):
+                    existing_container = True
                     marzban_node_detected = True
+            managed_state = "fresh"
+            owned_ports = frozenset()
+            if marzban_node_detected:
+                if _command(executor, MANAGED_MARKER_CHECK).exit_code != 0:
+                    managed_state = "unmanaged"
+                elif existing_container:
+                    info = inspect_managed_container(executor, session.service_port, session.api_port)
+                    if info is None:
+                        managed_state = "unverified"
+                    else:
+                        managed_state, owned_ports = info
+                else:
+                    managed_state = "partial"
 
         except Exception as exc:
             report = _build_ssh_failure_report(session, exc)
@@ -506,29 +564,26 @@ def run_preflight(
             ("XRAY_API_PORT", "Xray API Port", session.api_port),
         ):
             occupied = port in listener_ports
+            conflict = occupied and port not in owned_ports
             checks.append(
                 NodePreflightCheck(
                     code,
-                    CHECK_FAIL if occupied else CHECK_PASS,
+                    CHECK_FAIL if conflict else CHECK_PASS,
                     (
-                        f"{label} {port} is already listening"
-                        if occupied
-                        else f"{label} {port} is free"
+                        f"{label} {port} is already listening (unverified owner)"
+                        if conflict else f"{label} {port} belongs to the existing NVL container"
+                        if occupied else f"{label} {port} is free"
                     ),
-                    blocking=occupied,
+                    blocking=conflict,
                 )
             )
 
         checks.append(
             NodePreflightCheck(
                 "MARZBAN_NODE_EXISTING",
-                CHECK_WARN if marzban_node_detected else CHECK_PASS,
-                (
-                    "Existing Marzban-node artifacts/container detected; "
-                    "Phase 7 must reconcile instead of overwriting"
-                    if marzban_node_detected
-                    else "No existing Marzban-node installation detected"
-                ),
+                CHECK_FAIL if managed_state in {"unmanaged","unverified"} else CHECK_WARN if marzban_node_detected else CHECK_PASS,
+                f"Existing Marzban-node state: {managed_state}" if marzban_node_detected else "No existing Marzban-node installation detected",
+                blocking=managed_state in {"unmanaged","unverified"},
             )
         )
 
@@ -554,6 +609,7 @@ def run_preflight(
             service_port=session.service_port,
             api_port=session.api_port,
             marzban_node_detected=marzban_node_detected,
+            managed_state=managed_state,
             checks=tuple(checks),
             ready=ready,
             observed_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

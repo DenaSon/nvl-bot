@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import os
 import re
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from marzban_node_bootstrap import NodeBootstrapBusy, NodeBootstrapError, NodeBootstrapSession
+from marzban_node_bootstrap import (NodeBootstrapBusy, NodeBootstrapError, NodeBootstrapSession,
+    MANAGED_MARKER_CHECK, inspect_managed_container)
 from marzban_node_xray_core import target_version, archive_for_architecture, executable_path, INSTALL_SCRIPT, INSTALL_SCRIPT_PATH
 from server_migration.ssh import ParamikoRemoteExecutor
 
@@ -19,6 +22,14 @@ COMPOSE_PATH = f"{APP_DIR}/docker-compose.yml"
 CERT_PATH = f"{DATA_DIR}/cert.pem"
 MANAGED_MARKER = f"{DATA_DIR}/.nvl-managed"
 IMAGE = "gozargah/marzban-node:latest"
+IMAGE_ENV = "NVL_MARZBAN_NODE_IMAGE"
+
+
+def target_image():
+    value = os.environ.get(IMAGE_ENV, IMAGE)
+    if not re.fullmatch(r"gozargah/marzban-node(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[a-f0-9]{64})", value):
+        raise ValueError("invalid Marzban-node image reference")
+    return value
 
 
 class NodeInstallError(NodeBootstrapError):
@@ -214,12 +225,12 @@ def _validate_certificate(certificate: str) -> str:
     return value + "\n"
 
 
-def _compose_text(service_port: int, api_port: int, *, xray_version: str) -> str:
+def _compose_text(service_port: int, api_port: int, *, xray_version: str, image: str = IMAGE) -> str:
     return (
         "services:\n"
         "  marzban-node:\n"
         "    container_name: marzban-node\n"
-        f"    image: {IMAGE}\n"
+        f"    image: {image}\n"
         "    restart: always\n"
         "    network_mode: host\n"
         "    environment:\n"
@@ -327,6 +338,7 @@ def run_install(
     managed_retry = False
     xray_version = ""
     xray_archive = ""
+    image = IMAGE
 
     try:
         cert = _validate_certificate(certificate)
@@ -345,6 +357,7 @@ def run_install(
         stage = "xray-core-plan"
         xray_version = target_version()
         xray_archive = archive_for_architecture(session.last_report.architecture)
+        image = target_image()
 
         stage = "ownership-check"
         ownership = _run(
@@ -357,38 +370,99 @@ def run_install(
             stage=stage,
             timeout=20,
         ).stdout.strip()
-        if ownership == "unmanaged":
-            raise NodeInstallError(
-                stage,
-                "existing Marzban-node files are not marked as NVL-managed; refusing to overwrite",
-            )
+        if ownership not in {"fresh", "nvl"}:
+            raise NodeInstallError(stage, "existing Marzban-node files are not marked as NVL-managed; refusing to overwrite")
         managed_retry = ownership == "nvl"
-        # Only resume marker-only installs. Never modify an existing container through
-        # the provisioning wizard; upgrades require a separate explicit flow.
-        if managed_retry:
-            existing = executor.run(
-                "docker ps -a --format '{{.Names}}'", timeout=20,
-            )
-            if existing.exit_code == 0 and "marzban-node" in existing.stdout.split():
-                raise NodeInstallError(
-                    "existing-running-node",
-                    "existing managed node container found; refusing reinstall or upgrade",
-                )
+        existing = None
+        owned_ports = frozenset()
+        docker_probe = executor.run("command -v docker", timeout=20)
+        if docker_probe.exit_code == 0:
+            existing = _run(executor, "docker ps -a --format '{{.Names}}'", stage=stage, timeout=20)
+        existing_container = existing is not None and "marzban-node" in existing.stdout.split()
+        if existing_container:
+            if not managed_retry or executor.run(MANAGED_MARKER_CHECK, timeout=20).exit_code != 0:
+                raise NodeInstallError("existing-running-node", "unverified existing container; refusing mutation")
+            info = inspect_managed_container(executor, session.service_port, session.api_port)
+            if info is None:
+                raise NodeInstallError("existing-running-node", "existing container configuration or ownership is unverified")
+            existing_state, owned_ports = info
 
         stage = "port-recheck"
         before_ports = _listener_ports(executor)
-        if not managed_retry:
-            conflicts = [
-                port
-                for port in (session.service_port, session.api_port)
-                if port in before_ports
-            ]
-            if conflicts:
-                raise NodeInstallError(
-                    stage,
-                    "required ports became occupied after preflight: "
-                    + ", ".join(str(port) for port in conflicts),
-                )
+        conflicts = [port for port in (session.service_port, session.api_port)
+                     if port in before_ports and port not in owned_ports]
+        if conflicts:
+            raise NodeInstallError(stage, "required ports are occupied by an unverified process: "
+                                   + ", ".join(str(port) for port in conflicts))
+
+        if existing_container:
+            stage = "existing-certificate"
+            expected_hash = hashlib.sha256(cert.encode()).hexdigest()
+            cert_result = _run(executor, "sha256sum /var/lib/marzban-node/cert.pem", stage=stage, timeout=20)
+            if not cert_result.stdout.split() or cert_result.stdout.split()[0] != expected_hash:
+                raise NodeInstallError(stage, "existing certificate differs; refusing automatic replacement")
+            if existing_state == "stopped":
+                stage = "resume-container"
+                _run(executor, "docker start marzban-node", stage=stage, timeout=60)
+                _run(executor, "for i in $(seq 1 30); do ss -H -ltn | awk '{print $4}' | "
+                     f"grep -Eq ':{int(session.service_port)}$' && exit 0; sleep 1; done; exit 1",
+                     stage="service-listener", timeout=45)
+            # Keep the existing container/image/config. Do not pull, recreate or overwrite.
+            stage = "existing-running-node"
+            core = _run(executor, "docker exec marzban-node sh -c 'exec \"$XRAY_EXECUTABLE_PATH\" version'",
+                        stage=stage, timeout=30).stdout.strip().splitlines()
+            parts = core[0].split() if core else []
+            if len(parts)<2 or parts[0]!="Xray":
+                raise NodeInstallError(stage, "existing Xray core could not be verified")
+            observed_version = parts[1]
+            running = _run(executor, "docker inspect -f '{{.State.Running}}' marzban-node",stage=stage,timeout=20)
+            if running.stdout.strip().lower() != "true":
+                raise NodeInstallError(stage, "existing container is not running")
+            ports = _listener_ports(executor)
+            if session.service_port not in ports:
+                raise NodeInstallError("service-listener", "existing service is not listening; inspect container logs")
+            info = inspect_managed_container(executor,session.service_port,session.api_port)
+            if info is None or info[0]!="running" or session.service_port not in info[1]:
+                raise NodeInstallError(stage, "existing service listener ownership is unverified")
+            ports = tuple(info[1])
+            running = "true"
+            connection = None
+            diagnostic_codes = ()
+            listeners_rechecked = False
+            if verify_connection is not None:
+                # The established SSH transport can be used without retaining the session password.
+                session.scrub_secret()
+                try:
+                    connection = verify_connection()
+                    if not isinstance(connection, NodeConnectionReport):
+                        raise TypeError("invalid connection result")
+                except Exception:
+                    connection = NodeConnectionReport(reason="PANEL_UNAVAILABLE")
+                updated_ports, updated_running, diagnostic_codes = _remote_diagnostics(executor, session, connection)
+                if updated_ports is not None:
+                    ports = updated_ports
+                    listeners_rechecked = True
+                if updated_running is not None:
+                    running = str(updated_running).lower()
+
+            if listeners_rechecked:
+                # Port ownership is checked again after the connection starts Xray.
+                info = inspect_managed_container(executor,session.service_port,session.api_port)
+                if info is None or info[0] != "running":
+                    ports = ()
+                    diagnostic_codes = (*diagnostic_codes, "LISTENER_CHECK_FAILED")
+                    listeners_rechecked = False
+                else:
+                    ports = tuple(info[1])
+            report = NodeInstallReport(node_id=session.node_id,host=session.host,
+                ssh_port=session.ssh_port,service_port=session.service_port,api_port=session.api_port,
+                success=True,stage="remote-install-complete",container_running=running == "true",
+                service_port_listening=session.service_port in ports,api_port_listening=session.api_port in ports,
+                xray_core_version=observed_version,managed_retry=True,observed_at=_now_text(),
+                connection=connection,diagnostic_codes=diagnostic_codes,listeners_rechecked=listeners_rechecked)
+            session.stage = "REMOTE_INSTALL_COMPLETE"
+            session.started_at = time.time()
+            return report
 
         stage = "prerequisites"
         prereq_probe = executor.run(
@@ -507,7 +581,7 @@ def run_install(
         )
         executor.write_text(
             COMPOSE_PATH,
-            _compose_text(session.service_port, session.api_port, xray_version=xray_version),
+            _compose_text(session.service_port, session.api_port, xray_version=xray_version, image=image),
             mode=0o600,
         )
 
@@ -580,7 +654,7 @@ def run_install(
 
         ports = _listener_ports(executor)
         image_result = executor.run(
-            "docker image inspect gozargah/marzban-node:latest --format '{{.Id}}'",
+            f"docker image inspect {image} --format '{{{{.Id}}}}'",
             timeout=30,
         )
         if image_result.exit_code == 0:

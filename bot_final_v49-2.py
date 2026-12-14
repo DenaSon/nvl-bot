@@ -5369,6 +5369,9 @@ def _db_admin_topup_agent(aid, amount):
     مقدار مصرف‌شدهٔ شارژ اضطراری به‌طور خودکار کسر می‌شود و شمارندهٔ درخواست‌های پیاپی صفر می‌شود
     (نماینده دوباره ۲ درخواست شارژ اضطراری در اختیار خواهد داشت)."""
     with db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if nvl_agent_applications.frozen_account(conn, aid):
+            return False
         conn.execute("UPDATE agents SET balance = balance + ? WHERE id=?", (amount, aid))
         _apply_emergency_repayment(conn, aid, amount)
         nvl_agent_applications.mark_funded(conn, aid)
@@ -5384,12 +5387,17 @@ def _db_admin_topup_agent(aid, amount):
                              (datetime.now(IRAN_TZ).strftime("%Y-%m-%d %H:%M:%S"), agent_name, "شارژ دستی", "-", amount, "توسط ادمین"))
             acc_conn.commit()
     except Exception: pass
+    return True
+
 def _db_admin_deduct_agent(aid, amount, source_key):
     """کاهش دستی کیف‌پول و ثبت اتمیک رویداد مالی؛ کلید منبع از پیام تایید می‌آید."""
     if amount <= 0 or not source_key:
         return False
     try:
         with db_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if nvl_agent_applications.frozen_account(conn, aid):
+                return False
             updated = conn.execute(
                 "UPDATE agents SET balance = balance - ? WHERE id=?", (amount, aid)
             ).rowcount
@@ -5519,7 +5527,10 @@ def _db_update_agent_password(aid, new_password):
             (SELECT 1 FROM agent_applications WHERE agent_id=? AND activated_at IS NULL
              AND minimum>0)""", (hash_password(new_password), aid, aid)).rowcount == 1
 def _db_get_all_agents():
-    with db_conn() as conn: return conn.execute("SELECT id, name, referral_code FROM agents").fetchall()
+    with db_conn() as conn:
+        return conn.execute("SELECT id,name,referral_code FROM agents WHERE NOT EXISTS "
+                            "(SELECT 1 FROM agent_applications r WHERE r.agent_id=agents.id "
+                            "AND r.prepaid=1 AND r.activated_at IS NULL)").fetchall()
 
 def _get_active_account_count_by_agent(agent_id: int) -> int:
     """تعداد اکانت‌های فعلاً فعال (وضعیت '🟢 فعال') یک نماینده را برمی‌گرداند."""
@@ -5752,9 +5763,21 @@ def _db_create_agent(u, p, n, pid):
         return False, None
 def _db_update_agent_field(aid, field, v):
     if field not in _ALLOWED_AGENT_FIELDS: raise ValueError("فیلد غیرمجاز")
-    with db_conn() as conn: conn.execute(f"UPDATE agents SET {field}=? WHERE id=?", (v, aid))
+    with db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if nvl_agent_applications.frozen_account(conn, aid):
+            raise nvl_agent_applications.Unavailable("حساب موقت فقط از بخش پرونده‌های ثبت‌نام قابل بررسی است.")
+        conn.execute(f"UPDATE agents SET {field}=? WHERE id=?", (v, aid))
+
 def _db_delete_agent(aid):
-    with db_conn() as conn: conn.execute("DELETE FROM agents WHERE id=?", (aid,))
+    with db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if nvl_agent_applications.frozen_account(conn, aid) or conn.execute(
+                "SELECT 1 FROM receipts r JOIN agent_applications a ON a.agent_id=r.agent_id "
+                "WHERE r.card_owner_agent_id=? AND r.status IN ('pending','approved') "
+                "AND a.prepaid=1 AND a.activated_at IS NULL AND a.refund_at IS NULL", (aid,)).fetchone():
+            return False
+        return conn.execute("DELETE FROM agents WHERE id=?", (aid,)).rowcount == 1
 
 def _resolve_username_prefix(role: str, agent_info) -> str:
     """
@@ -15771,7 +15794,7 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 kb = [[InlineKeyboardButton("✅ تایید و شارژ کیف‌پول", callback_data=f"c2c_acc_{receipt_id}_{agent_id}_{amount}")],
                       [InlineKeyboardButton("❌ رد رسید", callback_data=f"c2c_rej_{receipt_id}_{agent_id}")]]
 
-                cap = f"🧾 <b>درخواست شارژ جدید (کارت‌به‌کارت)</b>\n\n👤 نماینده: {esc(agent_name)} (کد: {agent_id})\n💰 مبلغ: {int(amount):,} تومان\n📅 تاریخ: {date_str}"
+                cap = f"🧾 <b>{'شارژ اولیه پرونده نمایندگی' if signup else 'درخواست شارژ جدید (کارت‌به‌کارت)'}</b>\n\n👤 {esc(agent_name)} (کد: {agent_id})\n💰 مبلغ: {int(amount):,} تومان\n📅 تاریخ: {date_str}"
                 for admin_chat_id in admin_ids:
                     try:
                         await context.bot.send_photo(chat_id=admin_chat_id, photo=photo_id, caption=cap, reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
@@ -24684,7 +24707,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(f"⚠️ آیا مطمئنید می‌خواهید نمایندهٔ «{esc(info[0])}» را به‌طور کامل حذف کنید؟\nاین عملیات قابل بازگشت نیست.", reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
     elif d.startswith("agmdelconf_yes_") and role == 'admin':
         a_id = int(d.split("_", 2)[2])
-        await asyncio.to_thread(_db_delete_agent, a_id)
+        if not await asyncio.to_thread(_db_delete_agent, a_id):
+            return await query.edit_message_text("⛔️ حذف ممکن نیست؛ ابتدا پرونده ثبت‌نام یا تسویه مرتبط را بررسی کنید.")
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت به لیست نمایندگان", callback_data="agm_list")]])
         await query.edit_message_text("✅ نماینده حذف شد.", reply_markup=kb)
     elif d.startswith("agmdelconf_no_") and role == 'admin':
@@ -26229,7 +26253,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         info = await asyncio.to_thread(_db_get_agent_info, a_id)
         if not info:
             await query.edit_message_text("❌ این نماینده دیگر وجود ندارد."); safe_clear_context(context); return
-        await asyncio.to_thread(_db_admin_topup_agent, a_id, amount)
+        if not await asyncio.to_thread(_db_admin_topup_agent, a_id, amount):
+            safe_clear_context(context)
+            return await query.edit_message_text("⛔️ شارژ دستی حساب موقت مجاز نیست؛ فقط رسید تأییدشده معتبر است.")
         await _notify_signup_credit(context.bot, a_id)
         new_balance = info[2] + amount
         await query.edit_message_text(f"✅ مبلغ {int(amount):,} تومان به کیف‌پول «{esc(info[0])}» اضافه شد.\n💰 موجودی جدید: {int(new_balance):,} تومان")
@@ -29047,7 +29073,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("⏳ در حال دریافت اطلاعات از تلگرام...", show_alert=False)
         def _get_all_agents_raw():
             with db_conn() as conn:
-                return conn.execute("SELECT id, name, username, telegram_id FROM agents ORDER BY id").fetchall()
+                return conn.execute("SELECT id,name,username,telegram_id FROM agents WHERE NOT EXISTS "
+                                    "(SELECT 1 FROM agent_applications r WHERE r.agent_id=agents.id AND r.prepaid=1 AND r.activated_at IS NULL) ORDER BY id").fetchall()
         
         agents = await asyncio.to_thread(_get_all_agents_raw)
         if not agents:

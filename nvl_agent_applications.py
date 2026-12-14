@@ -109,6 +109,49 @@ def telegram_profile_for_agent(db, aid):
         return None
     return dict(telegram_id=row[0], telegram_username=row[1], observed_at_ms=row[2])
 
+def team_viewer_allowed(db, aid, uid):
+    """A persisted agent session must still belong to this private Telegram user."""
+    if (type(aid) is not int or aid <= 0 or type(uid) is not int or uid <= 0
+            or is_revoked_principal(uid)):
+        return False
+    return bool(db.execute("""SELECT 1 FROM agents a
+        WHERE a.id=? AND a.telegram_id=?
+        AND NOT EXISTS (SELECT 1 FROM agent_applications r
+                        WHERE r.agent_id=a.id AND r.activated_at IS NULL)""", (aid,uid)).fetchone())
+
+
+def team_contact_snapshot(db, parent_id, viewer_uid, child_id):
+    """Resolve the current direct child only, never accept Telegram ID from callback."""
+    if (not team_viewer_allowed(db, parent_id, viewer_uid)
+            or type(child_id) is not int or child_id <= 0 or child_id == parent_id):
+        return None
+    row = db.execute("""SELECT a.telegram_id FROM agents a
+        WHERE a.id=? AND a.parent_id=? AND a.telegram_id>0 AND a.telegram_id<>?
+        AND NOT EXISTS (SELECT 1 FROM agent_applications r
+                        WHERE r.agent_id=a.id AND r.activated_at IS NULL)""",
+        (child_id,parent_id,viewer_uid)).fetchone()
+    if not row or is_revoked_principal(row[0]):
+        return None
+    return telegram_profile_for_agent(db,child_id)
+
+
+def confirm_team_contact(db, parent_id, viewer_uid, child_id, telegram_id, username, observed_at_ms):
+    """Recheck the relationship after Telegram I/O; reject a newer conflicting observation."""
+    current = team_contact_snapshot(db,parent_id,viewer_uid,child_id)
+    if not current or current["telegram_id"] != telegram_id:
+        return False
+    if username is not None and (not isinstance(username,str)
+                                 or not re.fullmatch(r"[A-Za-z0-9_]{1,32}",username)):
+        return False
+    observe_telegram_profile(db,telegram_id,username,observed_at_ms=observed_at_ms)
+    current = team_contact_snapshot(db,parent_id,viewer_uid,child_id)
+    if not current or current["telegram_id"] != telegram_id:
+        return False
+    # A newer observation (including handle reassignment) always wins.
+    return (current["observed_at_ms"] is not None
+            and current["observed_at_ms"] >= observed_at_ms
+            and current["telegram_username"] == username)
+
 
 DEFAULT_MINIMUM = 200_000
 CREDIT_FLAGS = {"required": "الزام شارژ اولیه", "direct": "شارژ ثبت‌نام مستقیم",

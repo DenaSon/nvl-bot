@@ -18864,7 +18864,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         # Retail's generated identities are reserved for the separate store.
-        if re.fullmatch(r"rt_[a-z2-7]{26}", username, flags=re.IGNORECASE):
+        if re.fullmatch(r"(?:rt_[a-z2-7]{26}|nvl_[0-9]+_[0-9]{2,})", username, flags=re.IGNORECASE):
             context.user_data.pop("mza_create_busy", None)
             await query.edit_message_text("⛔️ این قالب نام کاربری مختص فروشگاه است؛ نام دیگری انتخاب کنید.")
             return

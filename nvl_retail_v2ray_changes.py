@@ -28,9 +28,10 @@ class Worker:
 
     def _owner(self,db,source):
         original=creation._request(source)
-        username,ref=creation._identity(original)
-        if source["service_ref"]!=ref:
+        identity=creation._stored_v2ray_identity(db,original)
+        if identity is None or source["service_ref"]!=identity[1]:
             return None
+        username,ref=identity
         journal=db.execute("""SELECT o.request_json,o.fingerprint,o.state,o.service_ref,
             e.state,e.backend_id,e.username,e.service_ref FROM retail_core_operations o
             JOIN retail_marzban_execution e ON e.operation_id=o.operation_id AND e.customer_id=o.customer_id

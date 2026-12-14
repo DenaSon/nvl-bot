@@ -162,3 +162,15 @@ class V2RayChangeTests(unittest.IsolatedAsyncioTestCase):
         self.m.commit()
         self.assertEqual(await self.process(row),"HOLD")
         self.assertNotIn("modify",self.port.calls)
+
+    async def test_legacy_uuid_subscription_can_still_renew(self):
+        def old_name(conn, req):
+            return creation._identity(req)[0]
+        with patch("nvl_retail_fenced_adapter._next_v2ray_username",side_effect=old_name):
+            source=await self.source()
+        username=self.port.payload["username"]
+        self.assertTrue(username.startswith("rt_"))
+        row=self.change(source)
+        self.assertEqual(await self.process(row),"READY")
+        self.assertEqual(self.port.payload["username"],username)
+        self.assertEqual(self.port.calls.count("create"),1)

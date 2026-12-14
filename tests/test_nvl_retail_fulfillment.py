@@ -2,6 +2,7 @@ import asyncio
 import sqlite3
 import unittest
 import uuid
+from unittest.mock import patch
 
 import nvl_retail_store as store
 import nvl_retail_receipts as receipts
@@ -166,3 +167,35 @@ class FulfillmentTests(unittest.IsolatedAsyncioTestCase):
         first,second=await asyncio.gather(self.process(row),self.process(row))
         self.assertEqual({first,second},{"READY","NOT_CLAIMED"})
         self.assertEqual(self.port.calls.count("create"),1)
+
+    async def test_readable_names_are_sequential_and_customer_scoped(self):
+        first=self.order()
+        self.assertEqual(await self.process(first),"READY")
+        self.assertEqual(self.port.payload["username"],"nvl_1_01")
+        # The shared test port models one backend account at a time.
+        self.port=Port()
+        second=self.order("v2ray_vol")
+        self.assertEqual(await self.process(second),"READY")
+        self.assertEqual(self.port.payload["username"],"nvl_1_02")
+        self.assertTrue(await self.worker.deliver(self.db,self.master,first["id"],self.send))
+        self.assertTrue(await self.worker.redeliver(self.db,self.master,first["id"],self.send))
+
+    async def test_readable_name_skips_legacy_case_collision(self):
+        self.master.execute("INSERT INTO ssh_accounts(username) VALUES ('NVL_1_01')")
+        self.master.commit()
+        row=self.order()
+        self.assertEqual(await self.process(row),"READY")
+        self.assertEqual(self.port.payload["username"],"nvl_1_02")
+
+    async def test_legacy_uuid_name_remains_deliverable_and_recoverable(self):
+        row=self.order()
+        req=fulfillment._request(row)
+        old,_=fulfillment._identity(req)
+        with patch("nvl_retail_fenced_adapter._next_v2ray_username",return_value=old):
+            self.assertEqual(await self.process(row),"READY")
+        self.assertEqual(self.port.payload["username"],old)
+        self.db.execute("UPDATE orders SET fulfillment_state='RUNNING',service_ref=NULL WHERE id=?",(row["id"],))
+        self.db.commit()
+        self.assertTrue(self.worker.recover_completed(self.db,self.master,row["id"]))
+        self.assertTrue(await self.worker.deliver(self.db,self.master,row["id"],self.send))
+        self.assertTrue(await self.worker.redeliver(self.db,self.master,row["id"],self.send))

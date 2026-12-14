@@ -58,6 +58,41 @@ class FencedMasterAdapter(master.MasterAdapter):
         return True
 
 
+def _next_v2ray_username(conn, req):
+    """Allocate a readable identity inside the existing reservation transaction."""
+    if (not conn.in_transaction or req.action != "create"
+            or req.service_type not in master._TYPES):
+        raise ValueError("V2Ray creation reservation required")
+    prefix = f"nvl_{req.customer_id}_"
+    sequence = 0
+    for (name,) in conn.execute(
+            "SELECT username FROM retail_master_ownership WHERE customer_id=?",
+            (req.customer_id,)):
+        if name.startswith(prefix):
+            suffix = name[len(prefix):]
+            if suffix.isascii() and suffix.isdecimal():
+                sequence = max(sequence, int(suffix))
+    # Include local legacy accounts, case variants and outstanding fences.
+    # A remote-only collision is still rejected by the existing preflight read.
+    while True:
+        sequence += 1
+        name = f"{prefix}{sequence:02d}"
+        if len(name) > 32:
+            raise core.OperationConflict("retail username namespace exhausted")
+        if conn.execute("SELECT 1 FROM ssh_accounts WHERE lower(username)=?", (name,)).fetchone():
+            continue
+        if conn.execute("SELECT 1 FROM retail_master_ownership WHERE lower(username)=?", (name,)).fetchone():
+            continue
+        if conn.execute("SELECT 1 FROM nvl_shared_account_fence WHERE username_key=?", (name,)).fetchone():
+            continue
+        ssh_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='retail_ssh_ownership'").fetchone()
+        if ssh_table and conn.execute(
+                "SELECT 1 FROM retail_ssh_ownership WHERE lower(username)=?", (name,)).fetchone():
+            continue
+        return name
+
+
 def prepare_new(conn, req, *, username, service_ref, adapter_options,
                 anchor_epoch=None, inbound_tags=None):
     """Atomically admit a new order and reserve its shared account fence.
@@ -75,6 +110,8 @@ def prepare_new(conn, req, *, username, service_ref, adapter_options,
                 "SELECT 1 FROM retail_core_operations WHERE operation_id=? OR order_id=?",
                 (req.operation_id, req.order_id)).fetchone():
             raise core.OperationConflict("existing order requires journal lookup")
+        if username is None:
+            username = _next_v2ray_username(conn, req)
         lease = fence.acquire_in_transaction(
             conn, username, actor="retail", operation_id=req.operation_id)
         adapter = FencedMasterAdapter(lease=lease, customer_id=req.customer_id,

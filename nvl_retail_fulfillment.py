@@ -5,6 +5,7 @@ runs outside the public bot and reuses the fenced Marzban adapter. SSH
 has a separate adapter; Stars is not admitted by either worker yet.
 """
 import base64
+import re
 import time
 import uuid
 
@@ -50,6 +51,19 @@ def _identity(req):
     # Stable, reserved username; 29 ASCII characters within Marzban limit.
     encoded=base64.b32encode(uuid.UUID(req.operation_id).bytes).decode().rstrip("=").lower()
     return "rt_"+encoded, "retail:"+req.operation_id
+
+
+def _stored_v2ray_identity(conn, req):
+    """Resolve only the original owner binding; never regenerate a new name."""
+    legacy, ref = _identity(req)
+    owner = master._owner(conn, ref)
+    if owner is None or owner[2:5] != (req.customer_id, req.service_type, req.operation_id):
+        return None
+    username = owner[0]
+    if (username != legacy and (type(username) is not str or len(username) > 32
+            or re.fullmatch(rf"nvl_{req.customer_id}_[0-9]{{2,}}", username) is None)):
+        return None
+    return username, ref
 
 
 def pending(conn, service_types=_V2RAY):
@@ -108,15 +122,15 @@ class MarzbanFulfillment:
         req=_claim(retail_db,order_id)
         if req is None:
             return "NOT_CLAIMED"
-        username,ref=_identity(req)
+        _,ref=_identity(req)
         original=self.options["authorize"]
         def authorize(conn, actual, backend, name, service_ref):
-            return (actual==req and name==username and service_ref==ref
+            return (actual==req and service_ref==ref
                 and self._authorize(retail_db,req)
                 and original(conn,actual,backend,name,service_ref) is True)
         options=dict(self.options,authorize=authorize)
         try:
-            adapter=fenced.prepare_new(master_db,req,username=username,service_ref=ref,
+            adapter=fenced.prepare_new(master_db,req,username=None,service_ref=ref,
                 adapter_options=options,anchor_epoch=int(time.time()),inbound_tags=self.tags)
             phase=await adapter.execute(master_db,req.operation_id,req.customer_id,port)
             if phase=="VERIFIED_PENDING_FINALIZE":
@@ -143,9 +157,10 @@ class MarzbanFulfillment:
         return True
 
     def _verified_link(self, master_db, req, ref):
-        username,expected_ref=_identity(req)
-        if ref!=expected_ref:
+        identity=_stored_v2ray_identity(master_db,req)
+        if identity is None or ref!=identity[1]:
             return None
+        username,expected_ref=identity
         row=master_db.execute("""SELECT o.request_json,o.fingerprint,o.state,o.service_ref,
             e.state,e.backend_id,e.username,e.service_ref,a.sub_url
             FROM retail_core_operations o JOIN retail_marzban_execution e

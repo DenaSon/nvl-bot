@@ -5036,12 +5036,28 @@ def _db_toggle_status(un, expected_status=None, actor="manual"):
 # ==========================================
 # 🛡️ پایش تخطی از ظرفیت مجاز (جلوگیری از اشتراک‌گذاری غیرمجاز اکانت)
 # ==========================================
+def _retail_status_monitor_filter(conn):
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nvl_shared_account_fence'").fetchone():
+        return (" AND NOT EXISTS (SELECT 1 FROM nvl_shared_account_fence f "
+                "WHERE f.username_key=lower(ssh_accounts.username) AND f.actor='retail')")
+    return ""
+
+
+async def _run_retail_serialized_monitor(app, tick):
+    manager=getattr(app,"bot_data",{}).get("retail_admin_status")
+    if manager is None:
+        await tick(app)
+    else:
+        async with manager.lock:
+            await tick(app)
+
+
 def _db_get_active_accounts_for_monitor():
     """لیست اکانت‌های فعال با ظرفیت مجازشان و وضعیت فعلی «تخطی مستمر» (برای حلقهٔ پایش).
     🆕 ستونِ host هم اضافه شد تا اقدامِ قفل‌کردن روی Edgeِ درست اجرا شود."""
     with db_conn() as conn:
         return conn.execute(
-            "SELECT username, users_limit, agent_id, violation_since, violation_last_notified, host FROM ssh_accounts WHERE status='🟢 فعال' AND service_type='ssh'").fetchall()
+            "SELECT username, users_limit, agent_id, violation_since, violation_last_notified, host FROM ssh_accounts WHERE status='🟢 فعال' AND service_type='ssh'"+_retail_status_monitor_filter(conn)).fetchall()
 
 def _db_set_violation_since(un, ts_or_none):
     """ثبت/پاک‌کردن زمان شروع تخطی مستمر برای یک اکانت (ts_or_none=None یعنی ریست، چون به زیر ظرفیت برگشته)."""
@@ -29483,7 +29499,7 @@ async def _capacity_monitor_loop(app):
               CAPACITY_CHECK_INTERVAL_SECONDS, CAPACITY_SUSPEND_AFTER_MINUTES)
     while True:
         try:
-            await _capacity_monitor_tick(app)
+            await _run_retail_serialized_monitor(app, _capacity_monitor_tick)
         except Exception:
             log.exception("خطای غیرمنتظره در حلقهٔ پایش ظرفیت — دور بعدی ادامه می‌یابد.")
         await asyncio.sleep(CAPACITY_CHECK_INTERVAL_SECONDS)
@@ -29576,7 +29592,7 @@ async def _hold_activation_loop(app):
               HOLD_CHECK_INTERVAL_SECONDS, ACCOUNT_HOLD_DAYS)
     while True:
         try:
-            await _hold_activation_tick(app)
+            await _run_retail_serialized_monitor(app, _hold_activation_tick)
         except Exception:
             log.exception("خطای غیرمنتظره در حلقهٔ پایش آنهولد — دور بعدی ادامه می‌یابد.")
         await asyncio.sleep(HOLD_CHECK_INTERVAL_SECONDS)
@@ -29596,7 +29612,7 @@ async def _expiry_monitor_tick(app):
         with db_conn() as conn:
             conn.execute(
                 "UPDATE ssh_accounts SET status='🔴 غیرفعال' "
-                "WHERE status='🟢 فعال' AND expire_date != 'نامحدود' AND expire_date != '-' AND expire_date != '' AND expire_date < ?",
+                "WHERE status='🟢 فعال' AND expire_date != 'نامحدود' AND expire_date != '-' AND expire_date != '' AND expire_date < ?"+_retail_status_monitor_filter(conn),
                 (now_str,)
             )
     await asyncio.to_thread(_db_mark_time_expired)
@@ -29627,7 +29643,7 @@ async def _expiry_monitor_tick(app):
                                 def _db_sync_marzban_status(usernames):
                                     with db_conn() as conn:
                                         conn.executemany(
-                                            "UPDATE ssh_accounts SET status='🔴 غیرفعال' WHERE status='🟢 فعال' AND username=?",
+                                            "UPDATE ssh_accounts SET status='🔴 غیرفعال' WHERE status='🟢 فعال' AND username=?"+_retail_status_monitor_filter(conn),
                                             [(u,) for u in usernames]
                                         )
                                 await asyncio.to_thread(_db_sync_marzban_status, disabled_usernames)
@@ -29638,7 +29654,7 @@ async def _expiry_monitor_loop(app):
     log.info("🧹 حلقهٔ پایش انقضای اکانت‌ها آغاز شد (بازهٔ چک: ۱ ساعت).")
     while True:
         try:
-            await _expiry_monitor_tick(app)
+            await _run_retail_serialized_monitor(app, _expiry_monitor_tick)
         except Exception:
             log.exception("خطای غیرمنتظره در حلقهٔ پایش انقضا — دور بعدی ادامه می‌یابد.")
         await asyncio.sleep(3600)  # هر یک ساعت چک می‌کند

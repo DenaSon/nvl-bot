@@ -116,6 +116,7 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
             conn.execute("ALTER TABLE orders DROP COLUMN change_option_id")
             conn.execute("ALTER TABLE orders DROP COLUMN source_order_id")
             conn.execute("ALTER TABLE orders DROP COLUMN action")
+            conn.execute("DROP TABLE retail_service_status")
             conn.execute("DROP TABLE retail_lifecycle_notices")
             conn.execute("DROP TABLE retail_support_settings")
             conn.execute("DROP TABLE retail_change_options")

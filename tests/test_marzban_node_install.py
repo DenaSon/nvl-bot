@@ -2,6 +2,11 @@ import asyncio
 import hashlib
 import json
 import pathlib
+import os
+import tempfile
+import subprocess
+import zipfile
+import shutil
 from unittest.mock import AsyncMock, patch
 from types import SimpleNamespace
 import unittest
@@ -66,9 +71,9 @@ class InstallFakeExecutor:
             return bad("forced failure")
 
         if command == bootstrap.MANAGED_MARKER_CHECK:
-            return ok() if self.existing_verified else bad()
+            return ok() if self.existing_verified or (self.ownership=='nvl' and not self.existing_running) else bad()
         if command == bootstrap.MANAGED_INSPECT:
-            if not self.existing_verified:
+            if self.existing_running and not self.existing_verified:
                 return bad()
             labels={"com.docker.compose.project":"marzban-node","com.docker.compose.service":"marzban-node"}
             env=["SERVICE_PORT=62050","XRAY_API_PORT=62051","SSL_CLIENT_CERT_FILE=/var/lib/marzban-node/cert.pem","SERVICE_PROTOCOL=rest"]
@@ -260,6 +265,7 @@ class NodeInstallTests(unittest.TestCase):
         self.assertIn('XRAY_API_PORT: "62051"', compose)
         self.assertIn('SERVICE_PROTOCOL: "rest"', compose)
         self.assertIn('XRAY_EXECUTABLE_PATH: "/var/lib/marzban-node/xray-core/xray-v26.6.1"', compose)
+        self.assertIn('XRAY_ASSETS_PATH: "/var/lib/marzban-node/xray-core/assets-v26.6.1"', compose)
         install_script, install_mode = executor.writes[installer.INSTALL_SCRIPT_PATH]
         self.assertEqual(install_mode, 0o700)
         self.assertIn("sha256sum -c -", install_script)
@@ -488,6 +494,50 @@ class NodeInstallTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 installer.target_image()
 
+class XrayBootstrapScriptTests(unittest.TestCase):
+    @unittest.skipUnless(all(shutil.which(x) for x in ("unzip","sha256sum","awk","grep","sh")), "shell tools unavailable")
+    def test_real_script_verifies_digest_assets_and_idempotent_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp)
+            archive=root/"fixture.zip"
+            digest=root/"fixture.dgst"
+            core=root/"core"
+            bin_dir=root/"bin"
+            bin_dir.mkdir()
+            with zipfile.ZipFile(archive,"w") as z:
+                z.writestr("xray","#!/bin/sh\nprintf 'Xray 26.6.1 (fixture)\\n'\n")
+                z.writestr("geoip.dat",b"fixture-ip")
+                z.writestr("geosite.dat",b"fixture-site")
+            def update_digest():
+                digest.write_text("SHA2-256= "+hashlib.sha256(archive.read_bytes()).hexdigest()+"\n")
+            update_digest()
+            curl=bin_dir/"curl"
+            curl.write_text("""#!/bin/sh
+set -eu
+while [ "$1" != "--output" ]; do shift; done
+case "$3" in *.dgst) cp "$FIXTURE_DIGEST" "$2";; *) cp "$FIXTURE_ARCHIVE" "$2";; esac
+""")
+            curl.chmod(0o755)
+            script=root/"install.sh"
+            script.write_text(installer.INSTALL_SCRIPT.replace("/var/lib/marzban-node/xray-core",str(core)))
+            env=dict(os.environ,PATH=str(bin_dir)+os.pathsep+os.environ["PATH"],
+                FIXTURE_ARCHIVE=str(archive),FIXTURE_DIGEST=str(digest))
+            def run():
+                return subprocess.run(["sh",str(script),"26.6.1","Xray-linux-64.zip"],
+                    env=env,capture_output=True,text=True,timeout=10)
+            result=run()
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual((core/"assets-v26.6.1"/"geoip.dat").read_bytes(),b"fixture-ip")
+            self.assertEqual((core/"assets-v26.6.1"/"geosite.dat").read_bytes(),b"fixture-site")
+            self.assertEqual(run().returncode,0)
+            digest.write_text("SHA256= "+"0"*64+"\n")
+            self.assertIn("XRAY_DIGEST_MISMATCH",run().stderr)
+            update_digest()
+            (core/"assets-v26.6.1"/"geoip.dat").write_bytes(b"changed")
+            self.assertIn("XRAY_EXISTING_ASSETS_MISMATCH",run().stderr)
+            self.assertFalse(list(core.glob(".stage.*")))
+
+
 class NodeConnectionTests(unittest.IsolatedAsyncioTestCase):
     def node(self, status, **changes):
         return dict(address="172.86.117.246",port=62050,api_port=62051,
@@ -535,6 +585,14 @@ class NodeConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.reason,"TLS_ERROR")
         self.assertNotIn("secret",repr(report))
 
+    async def test_specific_xray_asset_and_bind_errors(self):
+        for message, reason in (("failed to load geosite.dat","XRAY_ASSETS_ERROR"),
+                                ("failed to start xray: address already in use","PORT_CONFLICT")):
+            service=SimpleNamespace(get_node=AsyncMock(return_value=(True,self.node("error",message=message))),
+                reconnect_node=AsyncMock(return_value=(True,{})))
+            report=await installer.verify_node_connection(service,1,timeout=.03,interval=.01)
+            self.assertEqual(report.reason,reason)
+
     async def test_panel_unavailable_does_not_reconnect(self):
         service=SimpleNamespace(get_node=AsyncMock(return_value=(False,None)),reconnect_node=AsyncMock())
         report=await installer.verify_node_connection(service,1,timeout=.03,interval=.01)
@@ -559,6 +617,7 @@ class PostInstallDiagnosticsTests(unittest.TestCase):
         self.assertIsNone(session.password)
         self.assertTrue(instances[0].closed)
         self.assertGreaterEqual(instances[0].commands.count("ss -H -ltn"),3)
+        self.assertIn(bootstrap.MANAGED_LISTENERS,instances[0].commands)
 
 if __name__ == "__main__":
     unittest.main()

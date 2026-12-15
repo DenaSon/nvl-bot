@@ -152,7 +152,8 @@ class Worker:
             days=validity.remaining_days(expiry,int(self.clock()))
             if days is None:
                 return False
-            message+=f"\nمدت تمدید: {row['duration_days']} روز"\n            message+=(f"\nزمان باقی‌مانده: {days} روز (گرد شده به بالا)" if days
+            message+=f"\nمدت تمدید: {row['duration_days']} روز"
+            message+=(f"\nزمان باقی‌مانده: {days} روز (گرد شده به بالا)" if days
                       else "\nاعتبار زمانی به پایان رسیده است.")
         try:
             if await send_private(uid,message) is not True:

@@ -11,7 +11,7 @@ from typing import Any
 
 from marzban_node_bootstrap import (NodeBootstrapBusy, NodeBootstrapError, NodeBootstrapSession,
     MANAGED_MARKER_CHECK, inspect_managed_container)
-from marzban_node_xray_core import target_version, archive_for_architecture, executable_path, INSTALL_SCRIPT, INSTALL_SCRIPT_PATH
+from marzban_node_xray_core import target_version, archive_for_architecture, executable_path, assets_path, INSTALL_SCRIPT, INSTALL_SCRIPT_PATH
 from server_migration.ssh import ParamikoRemoteExecutor
 
 
@@ -102,7 +102,11 @@ def _panel_reason(node):
         return "TLS_ERROR"
     if any(s in message for s in ("connection refused", "timed out", "timeout", "no route", "unreachable")):
         return "NETWORK_ERROR"
-    if any(s in message for s in ("xray", "config", "failed to start")):
+    if any(s in message for s in ("address already in use", "bind: address")):
+        return "PORT_CONFLICT"
+    if any(s in message for s in ("geoip.dat", "geosite.dat", "failed to load geosite", "failed to load geoip")):
+        return "XRAY_ASSETS_ERROR"
+    if any(s in message for s in ("xray", "config", "failed to start", "failed to restart")):
         return "XRAY_ERROR"
     return "PANEL_ERROR"
 
@@ -202,7 +206,9 @@ def _remote_diagnostics(executor, session, connection):
                 content = (logs.stdout + "\n" + logs.stderr).lower()
                 if any(s in content for s in ("certificate verify failed", "bad certificate", "tls handshake", "ssl error")):
                     codes.append("TLS_LOG_ERROR")
-                if any(s in content for s in ("failed to start xray", "failed to load config", "failed to parse", "invalid config")):
+                if any(s in content for s in ("geoip.dat", "geosite.dat", "failed to load geosite", "failed to load geoip")):
+                    codes.append("XRAY_ASSETS_ERROR")
+                if any(s in content for s in ("failed to start xray", "failed to start core", "failed to load config", "failed to parse", "invalid config")):
                     codes.append("XRAY_LOG_ERROR")
                 if any(s in content for s in ("address already in use", "bind: address")):
                     codes.append("PORT_CONFLICT")
@@ -239,6 +245,7 @@ def _compose_text(service_port: int, api_port: int, *, xray_version: str, image:
         f'      XRAY_API_PORT: "{int(api_port)}"\n'
         '      SERVICE_PROTOCOL: "rest"\n'
         f'      XRAY_EXECUTABLE_PATH: "{executable_path(xray_version)}"\n'
+        f'      XRAY_ASSETS_PATH: "{assets_path(xray_version)}"\n'
         "    volumes:\n"
         "      - /var/lib/marzban-node:/var/lib/marzban\n"
         "      - /var/lib/marzban-node:/var/lib/marzban-node\n"
@@ -373,6 +380,8 @@ def run_install(
         if ownership not in {"fresh", "nvl"}:
             raise NodeInstallError(stage, "existing Marzban-node files are not marked as NVL-managed; refusing to overwrite")
         managed_retry = ownership == "nvl"
+        if managed_retry and executor.run(MANAGED_MARKER_CHECK, timeout=20).exit_code != 0:
+            raise NodeInstallError(stage, "existing NVL marker is invalid; refusing to overwrite")
         existing = None
         owned_ports = frozenset()
         docker_probe = executor.run("command -v docker", timeout=20)
@@ -570,7 +579,7 @@ def run_install(
             executor,
             f"/bin/sh {INSTALL_SCRIPT_PATH} {xray_version} {xray_archive}",
             stage=stage,
-            timeout=480,
+            timeout=540,
         )
 
         stage = "write-config"
@@ -642,6 +651,10 @@ def run_install(
         first_line = core_out[0].split() if core_out else []
         if len(first_line) < 2 or first_line[:2] != ["Xray", xray_version]:
             raise NodeInstallError(stage, "node Xray version does not match pinned target")
+        stage = "xray-assets-verify"
+        _run(executor, "docker exec marzban-node sh -c 'test -s \"$XRAY_ASSETS_PATH/geoip.dat\" && "
+             "test -r \"$XRAY_ASSETS_PATH/geoip.dat\" && test -s \"$XRAY_ASSETS_PATH/geosite.dat\" && "
+             "test -r \"$XRAY_ASSETS_PATH/geosite.dat\"'", stage=stage, timeout=30)
 
         stage = "service-listener"
         wait_command = (
@@ -678,6 +691,17 @@ def run_install(
                 listeners_rechecked = True
             if updated_running is not None:
                 running = str(updated_running).lower()
+
+        if listeners_rechecked:
+            info = inspect_managed_container(executor, session.service_port, session.api_port)
+            if info is None or info[0] != "running":
+                ports = ()
+                listeners_rechecked = False
+                diagnostic_codes = (*diagnostic_codes, "LISTENER_CHECK_FAILED")
+            else:
+                ports = tuple(info[1])
+                if session.service_port not in ports or (connection.connected and session.api_port not in ports):
+                    diagnostic_codes = (*diagnostic_codes, "LISTENER_OWNERSHIP_UNVERIFIED")
 
         report = NodeInstallReport(
             node_id=session.node_id,

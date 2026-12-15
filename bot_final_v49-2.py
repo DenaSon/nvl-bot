@@ -10192,7 +10192,7 @@ _MZA_REMOTE_DIAGNOSTICS = {
     "TLS_LOG_ERROR": "در گزارش کانتینر خطای TLS مشاهده شد.",
     "XRAY_LOG_ERROR": "در گزارش کانتینر خطای راه‌اندازی یا پیکربندی Xray مشاهده شد.",
     "XRAY_ASSETS_ERROR": "فایل‌های GeoIP یا GeoSite قابل بارگذاری نیستند.",
-    "LISTENER_OWNERSHIP_UNVERIFIED": "مالکیت پورت‌های مورد انتظار توسط کانتینر تأیید نشد."
+    "LISTENER_OWNERSHIP_UNVERIFIED": "مالکیت پورت‌های مورد انتظار توسط کانتینر تأیید نشد.",
     "PORT_CONFLICT": "در گزارش کانتینر تداخل پورت مشاهده شد.",
 }
 

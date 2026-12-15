@@ -312,11 +312,15 @@ class RetailUI:
                 return
             if data in ("retail:help","retail:help:ssh","retail:help:v2ray"):
                 kind=data.split(":")[-1] if data!="retail:help" else None
-                await q.edit_message_text("آموزش اتصال\n\nبرنامه موردنظر را انتخاب کنید.",
-                    reply_markup=guides.menu(kind))
+                support = await self.read(store.support_username) if kind is None else None
+                title = "راهنما و پشتیبانی" if kind is None else "آموزش اتصال"
+                prompt = "بخش موردنظر را انتخاب کنید." if kind is None else "برنامه موردنظر را انتخاب کنید."
+                await q.edit_message_text(title + "\n\n" + prompt,
+                    reply_markup=guides.menu(kind, applications=self.intake is not None, support=support))
                 return
             if data.startswith("retail:guide:"):
-                message,keyboard=guides.detail(data.removeprefix("retail:guide:"))
+                message,keyboard=guides.detail(data.removeprefix("retail:guide:"),
+                    applications=self.intake is not None)
                 await q.edit_message_text(message,parse_mode="HTML",reply_markup=keyboard)
                 return
             if data == "retail:catalog" or data.startswith("retail:catalog:"):

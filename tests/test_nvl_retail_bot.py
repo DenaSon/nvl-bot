@@ -333,6 +333,48 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("ستاره",call.args[0])
             self.assertEqual(self.orders(),[])
 
+    async def test_live_agency_guide_reuses_existing_application_routes(self):
+        ui=bot.RetailUI(self.path,receipt_checkout=True)
+        home=[b.callback_data for row in ui.menu().inline_keyboard for b in row]
+        self.assertIn("apply:begin",home)
+        self.assertIn("apply:status",home)
+        update=self.update("retail:help")
+        await ui.callback(update,None)
+        buttons=[b for row in update.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertIn("retail:guide:agency",[b.callback_data for b in buttons])
+        self.assertFalse(any(b.url for b in buttons))
+        update=self.update("retail:guide:agency")
+        await ui.callback(update,None)
+        call=update.callback_query.edit_message_text.call_args
+        callbacks=[b.callback_data for row in call.kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertEqual(callbacks,["apply:begin","apply:status","retail:help","retail:home"])
+        self.assertIn("شارژ اولیه",call.args[0])
+        self.assertEqual(self.orders(),[])
+        hidden=self.update("retail:guide:agency")
+        await self.ui.callback(hidden,None)
+        self.assertIn("درخواست معتبر نیست",hidden.callback_query.edit_message_text.call_args.args[0])
+
+    async def test_support_link_only_in_general_help_and_updates_live(self):
+        ui=bot.RetailUI(self.path,receipt_checkout=True)
+        bot.db_call(self.path,store.set_support_username,username="@ExampleSupport")
+        for username in ("ExampleSupport","OtherSupport"):
+            bot.db_call(self.path,store.set_support_username,username=username)
+            update=self.update("retail:help")
+            await ui.callback(update,None)
+            buttons=[b for row in update.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard for b in row]
+            self.assertEqual([b.url for b in buttons if b.url],["https://t.me/"+username])
+        for kind in ("ssh","v2ray"):
+            update=self.update("retail:help:"+kind)
+            await ui.callback(update,None)
+            buttons=[b for row in update.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard for b in row]
+            self.assertFalse(any(b.url or b.callback_data=="retail:guide:agency" for b in buttons))
+        bot.db_call(self.path,store.clear_support_username)
+        update=self.update("retail:help")
+        await ui.callback(update,None)
+        buttons=[b for row in update.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertFalse(any(b.url for b in buttons))
+        self.assertEqual(self.orders(),[])
+
     async def test_connection_guides_filtered_by_service(self):
         for kind,expected in (("ssh",["retail:guide:npv"]),
                               ("v2ray",["retail:guide:v2box","retail:guide:ng","retail:guide:n"])):

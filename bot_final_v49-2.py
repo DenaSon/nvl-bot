@@ -9870,7 +9870,7 @@ def _db_ssh_invoice_last_renewal_days(un, created):
     return max(candidates, key=lambda item: item[0])[1] if candidates else None
 
 
-async def _build_invoice_text(un: str, *, connection=None):
+async def _build_invoice_text(un: str, *, connection=None, retail=False):
     """Build a fresh, readable SSH invoice from the current account and routing settings."""
     row = await asyncio.to_thread(_db_get_user, un)
     if not row:
@@ -9885,6 +9885,10 @@ async def _build_invoice_text(un: str, *, connection=None):
         mode_label = "🔐 TLS (اتصال با گواهی معتبر)" if connection.conn_mode == "tls" else "🔌 مستقیم"
     remaining = get_remaining_days(exp)
     hold_active, _deadline, hold_days = await asyncio.to_thread(_db_get_hold_info, un)
+    expiry_label = format_db_date_to_jalali(exp)
+    if retail and hold_active:
+        from nvl_retail_ssh_fulfillment import held_validity_display
+        expiry_label, remaining = held_validity_display(_deadline, hold_days)
     renewal_days = await asyncio.to_thread(_db_ssh_invoice_last_renewal_days, un, crt)
     if renewal_days is not None:
         duration_heading = "مدت آخرین تمدید"
@@ -9915,7 +9919,7 @@ async def _build_invoice_text(un: str, *, connection=None):
         "📋 <b>مشخصات اشتراک</b>\n"
         f"🔀 <b>حالت اتصال:</b> {esc(mode_label)}\n"
         f"⏳ <b>{duration_heading}:</b> {duration_text}\n"
-        f"📅 <b>تاریخ انقضا:</b> {esc(format_db_date_to_jalali(exp))}\n"
+        f"📅 <b>تاریخ انقضا:</b> {esc(expiry_label)}\n"
         f"⌛ <b>زمان باقی‌مانده:</b> {esc(remaining)}\n"
         f"👥 <b>تعداد اتصال مجاز:</b> {esc(lim)}\n"
         "📦 <b>حجم:</b> نامحدود\n"
@@ -9932,8 +9936,12 @@ async def _build_retail_ssh_delivery(un: str):
         return None
     host, port, _ = await _ssh_endpoint_info(row[6], row[7])
     connection = await _build_napsternet_connection(host, port, un, row[0], row[7] or "direct")
-    invoice = await _build_invoice_text(un, connection=connection)
+    invoice = await _build_invoice_text(un, connection=connection, retail=True)
     return SSHDelivery(invoice, connection) if invoice else None
+
+
+async def _build_retail_ssh_invoice(un: str):
+    return await _build_invoice_text(un, retail=True)
 
 
 async def _ssh_invoice_markup(un: str, *, back_callback: str | None = None):
@@ -33156,7 +33164,7 @@ async def _post_init(app):
                 guard=_db_assert_account_write_allowed, route=_default_customer_relay_checked,
                 schedule=lambda days, created: calculate_hidden_hold_schedule(
                     days, created_at=created, linux_safety_margin_days=HOLD_EXPIRY_SAFETY_MARGIN_DAYS),
-                run_cmd=run_cmd, sync_limit=_sync_user_limit_file, invoice=_build_invoice_text,
+                run_cmd=run_cmd, sync_limit=_sync_user_limit_file, invoice=_build_retail_ssh_invoice,
                  build_delivery=_build_retail_ssh_delivery)
         except Exception as exc:
             log.error("RETAIL_STAGE_UNAVAILABLE (%s)", type(exc).__name__)

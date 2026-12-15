@@ -346,6 +346,36 @@ class ConnectionSenderTests(unittest.IsolatedAsyncioTestCase):
             service_type="v2ray",validity_text=label))
         self.assertIn(label,self.bot.send_document.await_args.kwargs["caption"])
 
+    async def test_admin_usage_reader_rechecks_ownership_and_authority(self):
+        from types import SimpleNamespace
+        source={"id":self.oid,"service_type":"v2ray_vol"}
+        worker=Mock()
+        worker.reader.backend_id="fixture"
+        owned=("nvl1_01","ref",{"expiry_epoch":0,"quota_bytes":100})
+        worker._owner.return_value=owned
+        port=Mock()
+        port.backend_id="fixture"
+        port.read=AsyncMock(return_value=SimpleNamespace(kind="PRESENT",
+            payload={"username":"nvl1_01","expire":None,"data_limit":100,"used_traffic":20}))
+        @contextmanager
+        def master_connection():
+            yield Mock()
+        reader=runtime.AdminUsageReader(path="/unused",master_connection=master_connection,
+            worker=worker,port=port,ready=lambda:True)
+        reader.source=Mock(return_value=source)
+        allowed=AsyncMock(return_value=True)
+        self.assertEqual(await reader.read(self.oid,allowed),{"used":20,"quota":100,"expiry":0})
+        port.read.assert_awaited_once_with("nvl1_01")
+        port.read.return_value.payload["used_traffic"]=True
+        self.assertIsNone(await reader.read(self.oid,allowed))
+        port.read.return_value.payload["used_traffic"]=20
+        allowed.side_effect=[True,False]
+        self.assertIsNone(await reader.read(self.oid,allowed))
+        allowed.side_effect=None
+        worker._owner.side_effect=[owned,None]
+        self.assertIsNone(await reader.read(self.oid,allowed))
+        port.modify.assert_not_called()
+
     async def test_validity_read_is_owner_bound_and_read_only(self):
         from types import SimpleNamespace
         from unittest.mock import patch

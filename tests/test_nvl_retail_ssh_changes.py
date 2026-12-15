@@ -234,11 +234,21 @@ class SSHRenewalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.count_writes(),1)
 
     async def test_linux_status_reader_no_shadow_passwords(self):
-        user="rt_fixture"
-        entry=SimpleNamespace(pw_uid=1001,pw_shell="/bin/false")
-        with patch("nvl_retail_ssh_changes.pwd.getpwnam",return_value=entry), patch(
-                "nvl_retail_ssh_changes._read_output",new=AsyncMock(side_effect=[
-                    "Account expires : 2027-02-20\n",user+" P 2027-01-01 0 99999 7 -1\n"])) as read:
-            self.assertEqual(await renew.read_linux_account(user),renew.LinuxAccount(1001,"2027-02-20","P"))
-            self.assertEqual(read.await_args_list[0].args,("sudo","-n","chage","-l","-i",user))
-            self.assertEqual(read.await_args_list[1].args,("sudo","-n","passwd","-S",user))
+        for user in ("rt_fixture","nvl1_01"):
+            entry=SimpleNamespace(pw_uid=1001,pw_shell="/bin/false")
+            with patch("nvl_retail_ssh_changes.pwd.getpwnam",return_value=entry), patch(
+                    "nvl_retail_ssh_changes._read_output",new=AsyncMock(side_effect=[
+                        "Account expires : 2027-02-20\n",user+" P 2027-01-01 0 99999 7 -1\n"])) as read:
+                self.assertEqual(await renew.read_linux_account(user),renew.LinuxAccount(1001,"2027-02-20","P"))
+                self.assertEqual(read.await_args_list[0].args,("sudo","-n","chage","-l","-i",user))
+                self.assertEqual(read.await_args_list[1].args,("sudo","-n","passwd","-S",user))
+
+    async def test_legacy_ssh_name_can_still_renew(self):
+        from nvl_retail_fulfillment import _identity
+        with patch("nvl_retail_fenced_adapter._next_retail_username",side_effect=lambda db,req:_identity(req)[0]):
+            source=await self.source()
+        name=next(iter(self.linux))
+        self.assertTrue(name.startswith("rt_"))
+        row=self.order(source)
+        self.assertEqual(await self.process(row),"READY")
+        self.assertEqual(list(self.linux),[name])

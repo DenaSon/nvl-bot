@@ -14,6 +14,7 @@ import pwd
 
 import nvl_retail_core_contract as core
 import nvl_retail_fulfillment as creation
+import nvl_retail_fenced_adapter as names
 import nvl_retail_change_execution as change
 import nvl_shared_account_fence as fence
 
@@ -58,7 +59,8 @@ async def _read_output(*args):
 
 
 async def read_linux_account(username):
-    if not username.startswith("rt_") or fence._key(username)!=username:
+    if (type(username) is not str or fence._key(username)!=username
+            or not (username.startswith("rt_") or names.readable_username(username))):
         raise ValueError("invalid Retail identity")
     account=pwd.getpwnam(username)
     if account.pw_uid<1000 or account.pw_shell!="/bin/false":
@@ -113,9 +115,10 @@ class Worker:
 
     def _owner(self,db,source):
         original=creation._request(source)
-        username,ref=creation._identity(original)
-        if source["service_ref"]!=ref:
+        identity=creation._stored_ssh_identity(db,original)
+        if identity is None or source["service_ref"]!=identity[1]:
             return None
+        username,ref=identity
         row=db.execute("""SELECT o.request_json,o.fingerprint,o.state,o.service_ref,
             s.username,s.customer_id,s.state,a.expire_date,a.creation_date,
             a.hold_active,a.hold_deadline,a.hold_duration_days,a.status,a.host,a.users_limit

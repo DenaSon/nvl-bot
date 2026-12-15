@@ -9,6 +9,7 @@ import secrets
 
 import nvl_retail_core_contract as core
 import nvl_retail_fulfillment as orders
+import nvl_retail_fenced_adapter as names
 import nvl_shared_account_fence as fence
 
 _RESERVED="⏳ درحال ساخت"
@@ -56,7 +57,7 @@ class SSHFulfillment:
         row=orders._load(db,req.order_id,orders._SSH)
         return bool(row and orders._request(row)==req and row["fulfillment_state"]=="RUNNING")
 
-    def _reserve(self, db, retail_db, req, username, ref):
+    def _reserve(self, db, retail_db, req, ref):
         if db.in_transaction:
             raise RuntimeError("idle Master connection required")
         db.execute("BEGIN IMMEDIATE")
@@ -65,6 +66,10 @@ class SSHFulfillment:
             host=self.route(db)
             if not host or not self._paid(retail_db,req):
                 raise RuntimeError("SSH admission denied")
+            if db.execute("SELECT 1 FROM retail_core_operations WHERE operation_id=? OR order_id=?",
+                          (req.operation_id,req.order_id)).fetchone():
+                raise core.OperationConflict("existing order requires journal lookup")
+            username=names._next_retail_username(db,req)
             if db.execute("SELECT 1 FROM ssh_accounts WHERE lower(username)=?",(username,)).fetchone():
                 raise core.OperationConflict("account already exists")
             if core.register(db,req).state!="PENDING":
@@ -80,7 +85,7 @@ class SSHFulfillment:
             if not core.claim(db,req.operation_id,req.customer_id):
                 raise core.OperationConflict("claim conflict")
             db.commit()
-            return lease,host
+            return username,lease,host
         except BaseException:
             db.rollback()
             raise
@@ -103,14 +108,14 @@ class SSHFulfillment:
         req=orders._claim(retail_db,order_id,orders._SSH)
         if req is None:
             return "NOT_CLAIMED"
-        username,ref=orders._identity(req)
+        _,ref=orders._identity(req)
         # Password is random, never taken from Telegram or logged. The existing
         # Master account stores it for the existing invoice and maintenance paths.
         password=secrets.token_urlsafe(15)
         created=datetime.now()
         try:
             sched=self.schedule(req.duration_days,created)
-            lease,host=self._reserve(db,retail_db,req,username,ref)
+            username,lease,host=self._reserve(db,retail_db,req,ref)
             if not self._bound(db,retail_db,req,username,ref,lease,host):
                 raise RuntimeError("SSH dispatch denied")
             ok,_,_=await self.run_cmd("sudo","useradd","-s","/bin/false","-e",
@@ -159,9 +164,10 @@ class SSHFulfillment:
         return "READY"
 
     def _verified(self,db,req,ref):
-        username,expected=orders._identity(req)
-        if ref!=expected:
+        identity=orders._stored_ssh_identity(db,req)
+        if identity is None or ref!=identity[1]:
             return False
+        username=identity[0]
         row=db.execute("""SELECT o.request_json,o.fingerprint,o.state,o.service_ref,
             s.username,s.customer_id,s.state,a.agent_id,a.service_type,a.status,a.password
             FROM retail_core_operations o JOIN retail_ssh_ownership s ON s.operation_id=o.operation_id
@@ -184,8 +190,11 @@ class SSHFulfillment:
 
     async def _delivery(self, db, req, ref, username):
         from ssh_credential_ui import SSHDelivery
+        if orders._stored_ssh_identity(db,req)!=(username,ref) or self.ready() is not True:
+            return None
         invoice=await (self.build_delivery or self.build_invoice)(username)
-        if not self._verified(db,req,ref) or self.ready() is not True:
+        if (orders._stored_ssh_identity(db,req)!=(username,ref)
+                or not self._verified(db,req,ref) or self.ready() is not True):
             return None
         if isinstance(invoice,SSHDelivery):
             row=db.execute("SELECT password FROM ssh_accounts WHERE username=?",(username,)).fetchone()
@@ -202,7 +211,10 @@ class SSHFulfillment:
         req=orders._request(order)
         if not self._verified(db,req,order["service_ref"]):
             return False
-        username,_=orders._identity(req)
+        identity=orders._stored_ssh_identity(db,req)
+        if identity is None:
+            return False
+        username,_=identity
         try:
             invoice=await self._delivery(db,req,order["service_ref"],username)
             if invoice is None:
@@ -224,7 +236,10 @@ class SSHFulfillment:
         req=orders._request(order)
         if not self._verified(db,req,order["service_ref"]):
             return False
-        username,_=orders._identity(req)
+        identity=orders._stored_ssh_identity(db,req)
+        if identity is None:
+            return False
+        username,_=identity
         try:
             invoice=await self._delivery(db,req,order["service_ref"],username)
             if invoice is None:

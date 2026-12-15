@@ -174,3 +174,11 @@ class V2RayChangeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.process(row),"READY")
         self.assertEqual(self.port.payload["username"],username)
         self.assertEqual(self.port.calls.count("create"),1)
+
+    async def test_previous_readable_subscription_can_still_renew(self):
+        with patch("nvl_retail_fenced_adapter._next_v2ray_username",return_value="nvl_1_01"):
+            source=await self.source()
+        row=self.change(source)
+        self.assertEqual(await self.process(row),"READY")
+        self.assertEqual(self.port.payload["username"],"nvl_1_01")
+        self.assertEqual(self.port.calls.count("create"),1)

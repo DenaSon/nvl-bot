@@ -76,6 +76,7 @@ class RedeliveryTests(unittest.TestCase):
             self.db.execute("ALTER TABLE orders DROP COLUMN action")
             self.db.execute("DROP TABLE retail_change_options")
             self.db.execute("DROP TABLE retail_redelivery")
+            self.db.execute("DROP TABLE retail_service_status")
             self.db.execute("DROP TABLE retail_lifecycle_notices")
             self.db.execute("DROP TABLE retail_support_settings")
             self.db.execute("PRAGMA user_version=5")
@@ -103,6 +104,7 @@ class RedeliveryTests(unittest.TestCase):
         oid=self.order()
         with self.db:
             self.db.execute("ALTER TABLE retail_redelivery DROP COLUMN request_kind")
+            self.db.execute("DROP TABLE retail_service_status")
             self.db.execute("DROP TABLE retail_lifecycle_notices")
             self.db.execute("DROP TABLE retail_support_settings")
             self.db.execute("PRAGMA user_version=7")

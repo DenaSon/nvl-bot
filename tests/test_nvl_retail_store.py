@@ -43,6 +43,7 @@ class StoreTests(unittest.TestCase):
     def test_support_setting_upgrades_v8_only_on_explicit_write(self):
         pid = self.publish()
         order = self.order(pid)
+        self.db.execute("DROP TABLE retail_service_status")
         self.db.execute("DROP TABLE retail_lifecycle_notices")
         self.db.execute("DROP TABLE retail_support_settings")
         self.db.execute("PRAGMA user_version=8")

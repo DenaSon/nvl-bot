@@ -10,6 +10,9 @@ import json
 import logging
 from pathlib import Path
 import sqlite3
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, CopyTextButton
 from html import escape
@@ -25,6 +28,7 @@ import nvl_retail_redelivery as redelivery
 import nvl_retail_v2ray_changes as v2changes
 import nvl_retail_ssh_changes as sshchanges
 import nvl_retail_change_execution as change
+import nvl_retail_marzban_verification as validity
 
 log=logging.getLogger(__name__)
 _MASTER_TABLES={"ssh_accounts","settings","host_pool","failover_operations",
@@ -74,11 +78,52 @@ def selected(conn,customer_id,state,service_types):
         (*service_types,*(() if customer_id is None else (customer_id,)),state))]
 
 
+_VALIDITY_UNAVAILABLE="اعتبار فعلی: موقتاً قابل تأیید نیست."
+
+
+def v2ray_validity_text(expiry_epoch, now_epoch):
+    days=validity.remaining_days(expiry_epoch,now_epoch)
+    if days is None:
+        return "اعتبار زمانی: بدون محدودیت"
+    expires=datetime.fromtimestamp(expiry_epoch,ZoneInfo("Asia/Tehran"))
+    label=(f"زمان باقی‌مانده: {days} روز (گرد شده به بالا)" if days
+           else "اعتبار زمانی: منقضی شده")
+    return label+"\nانقضا (میلادی، تهران): "+expires.strftime("%Y-%m-%d %H:%M")
+
+
+async def verified_v2ray_validity(worker,port,db,order,link,*,clock=time.time):
+    """Read only, and never trust the original purchased duration as live expiry."""
+    try:
+        req=orders._request(order)
+        ref=order["service_ref"]
+        identity=orders._stored_v2ray_identity(db,req)
+        if (worker.ready() is not True or identity is None or identity[1]!=ref
+                or port.backend_id!=worker.reader.backend_id
+                or worker._verified_link(db,req,ref)!=link):
+            return _VALIDITY_UNAVAILABLE
+        meta=worker.reader.owned_service(db,req.customer_id,ref)
+        if meta is None:
+            return _VALIDITY_UNAVAILABLE
+        obs=await asyncio.wait_for(port.read(identity[0]),timeout=5)
+        if obs.kind!="PRESENT" or obs.payload.get("username")!=identity[0]:
+            return _VALIDITY_UNAVAILABLE
+        p=obs.payload
+        expiry=0 if "expire" in p and p["expire"] is None else p.get("expire")
+        if (type(expiry) is not int or expiry!=meta["expiry_epoch"]
+                or worker.ready() is not True
+                or worker._verified_link(db,req,ref)!=link
+                or worker.reader.owned_service(db,req.customer_id,ref)!=meta):
+            return _VALIDITY_UNAVAILABLE
+        return v2ray_validity_text(expiry,int(clock()))
+    except Exception:
+        return _VALIDITY_UNAVAILABLE
+
+
 class Runtime:
     def __init__(self, *, retail_path, master_connection, customer_id=None,
                  ssh_worker, v2ray_worker, port, send_ssh, send_v2ray,
                  redelivery_enabled=False, change_worker=None, send_change=None,
-                 ssh_change_worker=None, connection_sender=None):
+                 ssh_change_worker=None, connection_sender=None, validity_reader=None):
         if customer_id is not None:
             core._integer(customer_id,"telegram_user_id")
         self.path=retail_path
@@ -90,6 +135,7 @@ class Runtime:
         self.send_ssh=send_ssh
         self.send_v2ray=send_v2ray
         self.connection_sender=connection_sender
+        self.validity_reader=validity_reader
         self.redelivery_enabled=redelivery_enabled
         if (change_worker is not None or ssh_change_worker is not None) and not callable(send_change):
             raise TypeError("explicit change notification sender required")
@@ -98,15 +144,23 @@ class Runtime:
         self.send_change=send_change
         self.lock=asyncio.Lock()
 
-    def _sender(self, sender, order_id, service_type, kind="DETAILS", *, expected_uid):
-        if self.connection_sender is None:
+    def _sender(self, sender, order_id, service_type, kind="DETAILS", *, expected_uid,
+                master_db=None, order=None):
+        show_validity=(kind=="DETAILS" and service_type in orders._V2RAY
+                       and self.validity_reader is not None and order is not None)
+        if self.connection_sender is None and not show_validity:
             return sender
         async def send(uid, payload):
             if type(uid) is not int or uid != expected_uid:
                 log.warning("RETAIL_CONNECTION_RECIPIENT_MISMATCH")
                 return False
+            extra={}
+            if show_validity:
+                extra["validity_text"]=await self.validity_reader(master_db,order,payload)
+            if self.connection_sender is None:
+                return await sender(uid,payload,**extra)
             return await self.connection_sender(uid, payload, order_id=order_id,
-                service_type=service_type, kind=kind)
+                service_type=service_type, kind=kind,**extra)
         return send
 
     async def tick(self):
@@ -134,7 +188,7 @@ class Runtime:
                                     else:
                                         await worker.process(r,m,oid,self.port)
                                 else:
-                                    await worker.deliver(r,m,oid,self._sender(sender,oid,row["service_type"],expected_uid=row["telegram_user_id"]))
+                                    await worker.deliver(r,m,oid,self._sender(sender,oid,row["service_type"],expected_uid=row["telegram_user_id"],master_db=m,order=row))
                         except Exception:
                             # Never log backend credentials, links or invoice text.
                             log.warning("RETAIL_ORDER_FAILED order=%s phase=%s",oid,phase)
@@ -190,7 +244,9 @@ class Runtime:
                     try:
                         with self.master_connection() as m:
                             worker,sender=(self.ssh,self.send_ssh) if item["service_type"]=="ssh" else (self.v2ray,self.send_v2ray)
-                            sent=await worker.redeliver(r,m,oid,self._sender(sender,oid,item["service_type"],kind,expected_uid=item["telegram_user_id"]))
+                            row=orders._load(r,oid,orders._SSH if item["service_type"]=="ssh" else orders._V2RAY)
+                            sent=await worker.redeliver(r,m,oid,self._sender(sender,oid,item["service_type"],kind,
+                                expected_uid=item["telegram_user_id"],master_db=m,order=row))
                     except Exception:
                         log.warning("RETAIL_REDELIVERY_FAILED")
                     redelivery.finish(r,order_id=oid,token=token,sent=sent)
@@ -217,7 +273,7 @@ class ConnectionSender:
                 protect_content=protected,reply_markup=InlineKeyboardMarkup(rows) if rows else None)
         return True
 
-    async def send(self, uid, payload, *, order_id, service_type, kind="DETAILS"):
+    async def send(self, uid, payload, *, order_id, service_type, kind="DETAILS", validity_text=None):
         core._integer(uid,"telegram_user_id")
         core._uuid(order_id,"order_id")
         if kind not in ("DETAILS","QR","LINK"):
@@ -243,12 +299,15 @@ class ConnectionSender:
             copy=InlineKeyboardButton("📋 کپی لینک اشتراک",copy_text=CopyTextButton(text=link)) if 1<=len(link)<=256 else InlineKeyboardButton("🔗 دریافت لینک اشتراک",callback_data=f"retail:link:{order_id}")
             rows.append([copy])
             text="🌐 <b>اشتراک شما آماده است.</b>\n\n<code>"+escape(link)+"</code>"
+            if validity_text is not None:
+                text+="\n\n"+escape(validity_text)
             encoder=subscription_qr_png
         rows.append([InlineKeyboardButton("📚 راهنمای اتصال",callback_data="retail:connecthelp:"+("ssh" if is_ssh else "v2ray"))])
         if kind=="DETAILS":
             if not is_ssh and not self._fits_text(link):
                 return await self._send_link_file(uid,link,
-                    "اشتراک شما آماده است. برای دریافت نسخه قابل کپی، دکمه دریافت لینک را بزنید.",
+                    "اشتراک شما آماده است. برای دریافت نسخه قابل کپی، دکمه دریافت لینک را بزنید."
+                    +("\n"+validity_text if validity_text else ""),
                     protected=True,rows=rows)
             await self.bot.send_message(chat_id=uid,text=text,parse_mode="HTML",
                 protect_content=True,disable_web_page_preview=True,
@@ -437,9 +496,9 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
             await bot.send_message(chat_id=uid,text=text,parse_mode="HTML",protect_content=True)
             return True
 
-        async def send_v2ray(uid,text):
+        async def send_v2ray(uid,text,*,validity_text=None):
             core._integer(uid,"telegram_user_id")
-            await bot.send_message(chat_id=uid,text="اشتراک شما آماده است.\n"+text,
+            await bot.send_message(chat_id=uid,text="اشتراک شما آماده است.\n"+text+("\n\n"+validity_text if validity_text else ""),
                                    parse_mode=None,protect_content=True,disable_web_page_preview=True)
             return True
 
@@ -456,7 +515,8 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
             send_ssh=send_ssh,send_v2ray=send_v2ray,redelivery_enabled=True,
             change_worker=change_worker,send_change=send_change,
             ssh_change_worker=ssh_change_worker,
-            connection_sender=ConnectionSender(bot).send if rich_delivery else None)
+            connection_sender=ConnectionSender(bot).send if rich_delivery else None,
+            validity_reader=lambda db,row,link:verified_v2ray_validity(vw,port,db,row,link))
         from nvl_retail_notifications import LifecycleReminders
         reminders=LifecycleReminders(path=cfg["retail_path"],master_connection=master_connection,
             ssh_worker=ssh_change_worker,v2ray_worker=change_worker,port=port,bot=bot,ready=ready)

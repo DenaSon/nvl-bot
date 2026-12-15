@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import re
 import time
@@ -33,9 +34,11 @@ def target_image():
 
 
 class NodeInstallError(NodeBootstrapError):
-    def __init__(self, stage: str, message: str):
+    def __init__(self, stage: str, message: str, *, exit_code=None, signals=()):
         super().__init__(message)
         self.stage = str(stage)
+        self.exit_code = exit_code
+        self.signals = tuple(signals)
 
 
 @dataclass(frozen=True)
@@ -62,6 +65,10 @@ class NodeInstallReport:
     connection: NodeConnectionReport | None = None
     diagnostic_codes: tuple[str, ...] = ()
     listeners_rechecked: bool = False
+    exit_code: int | None = None
+    error_signals: tuple[str, ...] = ()
+    attempt_id: int | None = None
+    history_saved: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         # Certificate and SSH password are intentionally absent.
@@ -78,6 +85,51 @@ class NodeConnectionReport:
     @property
     def connected(self) -> bool:
         return self.status == "connected" and self.reason == "CONNECTED"
+
+
+# Only fixed evidence labels and bounded numeric error codes are persisted.
+# Never copy raw remote logs, API response bodies, certificates or passwords.
+_SCRIPT_SIGNALS = frozenset({
+    "XRAY_INVALID_VERSION", "XRAY_UNSUPPORTED_ARCHIVE", "XRAY_ARCHIVE_DOWNLOAD_FAILED",
+    "XRAY_DIGEST_DOWNLOAD_FAILED", "XRAY_DIGEST_INVALID", "XRAY_DIGEST_MISMATCH",
+    "XRAY_ARCHIVE_MEMBER_INVALID", "XRAY_BINARY_VERSION_MISMATCH",
+    "XRAY_EXISTING_BINARY_MISMATCH", "XRAY_EXISTING_ASSETS_MISMATCH",
+})
+_ERROR_PATTERNS = (
+    ("DNS_RESOLUTION_FAILED", ("could not resolve", "temporary failure in name resolution", "name or service not known")),
+    ("CONNECTION_REFUSED", ("connection refused",)),
+    ("NETWORK_UNREACHABLE", ("network is unreachable", "no route to host")),
+    ("TIMEOUT", ("timed out", "timeout", "time-out")),
+    ("SSH_AUTH_FAILED", ("authentication failed", "authenticationexception", "permission denied (publickey")),
+    ("SSH_HOST_KEY_MISMATCH", ("host key mismatch", "fingerprint mismatch", "host key fingerprint")),
+    ("TLS_CERTIFICATE_FAILED", ("certificate verify failed", "bad certificate", "ssl certificate problem")),
+    ("TLS_HANDSHAKE_FAILED", ("tls handshake", "ssl error")),
+    ("DISK_FULL", ("no space left on device",)),
+    ("PERMISSION_DENIED", ("permission denied", "operation not permitted")),
+    ("EXEC_FORMAT_ERROR", ("exec format error", "wrong architecture")),
+    ("EXECUTABLE_MISSING", ("executable file not found", "command not found", "no such file or directory")),
+    ("PORT_CONFLICT", ("address already in use", "bind: address", "ports are occupied")),
+    ("GEOIP_ERROR", ("geoip.dat", "failed to load geoip")),
+    ("GEOSITE_ERROR", ("geosite.dat", "failed to load geosite")),
+    ("XRAY_CONFIG_ERROR", ("failed to load config", "failed to parse", "invalid config", "unknown field")),
+    ("XRAY_START_FAILED", ("failed to start xray", "failed to start core", "failed to restart xray")),
+    ("XRAY_VERSION_MISMATCH", ("version mismatch", "does not match pinned target")),
+    ("IMAGE_PULL_FAILED", ("manifest unknown", "pull access denied", "no matching manifest")),
+    ("DOCKER_DAEMON_UNAVAILABLE", ("cannot connect to the docker daemon",)),
+    ("UNMANAGED_INSTALL", ("refusing to overwrite", "unverified existing container")),
+    ("CERTIFICATE_MISMATCH", ("existing certificate differs", "invalid pem")),
+)
+
+
+def error_signals(text):
+    """Extract evidence without retaining arbitrary user/backend text."""
+    text=str(text or "")[-32000:]
+    low=text.lower()
+    codes=[code for code, patterns in _ERROR_PATTERNS if any(p in low for p in patterns)]
+    codes.extend(sorted(set(re.findall(r"\bXRAY_[A-Z_]+\b",text)) & _SCRIPT_SIGNALS))
+    codes.extend("CURL_EXIT_"+x for x in re.findall(r"curl:\s*\((\d{1,2})\)",text))
+    codes.extend("HTTP_"+x for x in re.findall(r"(?:returned error:|HTTP(?:/\d(?:\.\d)?)?\s+|status(?: code)?[:=]\s*)([45]\d\d)\b",text,re.I))
+    return tuple(dict.fromkeys(codes))[:24]
 
 
 _CONNECTING = set()
@@ -207,7 +259,9 @@ def _remote_diagnostics(executor, session, connection):
             if logs.exit_code != 0:
                 codes.append("LOG_CHECK_FAILED")
             else:
-                content = (logs.stdout + "\n" + logs.stderr).lower()
+                raw = logs.stdout + "\n" + logs.stderr
+                codes.extend(error_signals(raw))
+                content = raw.lower()
                 if any(s in content for s in ("certificate verify failed", "bad certificate", "tls handshake", "ssl error")):
                     codes.append("TLS_LOG_ERROR")
                 if any(s in content for s in ("geoip.dat", "geosite.dat", "failed to load geosite", "failed to load geoip")):
@@ -261,7 +315,8 @@ def _run(executor, command: str, *, stage: str, timeout: int = 60):
     if result.exit_code != 0:
         detail = (result.stderr or result.stdout or "").strip()
         detail = detail[-1200:] if detail else f"exit code {result.exit_code}"
-        raise NodeInstallError(stage, detail)
+        raise NodeInstallError(stage, detail, exit_code=result.exit_code,
+                               signals=error_signals(result.stderr + "\n" + result.stdout))
     return result
 
 
@@ -353,6 +408,7 @@ def run_install(
 
     try:
         cert = _validate_certificate(certificate)
+        stage = "ssh-connect"
         credentials = session.credentials()
         executor = executor_factory(
             credentials,
@@ -769,7 +825,9 @@ def run_install(
             image_id=image_id,
             managed_retry=managed_retry,
             observed_at=_now_text(),
-            error=error_text[-1600:],
+            error=error_text.replace(session.password or '\x00', '[REDACTED]')[-1600:],
+            exit_code=getattr(exc,"exit_code",None),
+            error_signals=tuple(dict.fromkeys((*getattr(exc,"signals",()), *error_signals(error_text)))),
             xray_core_version=xray_version,
             diagnostic_codes=failure_codes,
         )

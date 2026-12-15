@@ -195,6 +195,41 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         await self.ui.callback(update,ctx)
         self.assertIn("در دسترس نیست",update.callback_query.edit_message_text.call_args.args[0])
 
+    async def test_status_reservation_blocks_checkout_until_activation(self):
+        import nvl_retail_runtime as runtime
+        import nvl_retail_changes as changes
+        import uuid
+        self.install_subscription_schema()
+        oid,_=self.subscription(uid=456,kind="v2ray")
+        option=retail.db_call(self.path,changes.publish_option,service_type="v2ray",
+            action="renew",quantity=30,price_toman=100000)
+        manager=runtime.AdminStatusManager(path=self.path,master_connection=Mock(),
+            worker=Mock(),port=Mock(),ready=lambda:True,guard=Mock(),lock=Mock())
+        token=manager.reserve(oid,"disabled",123)
+        self.assertIsNotNone(token)
+        self.assertIsNone(manager.reserve(oid,"disabled",123))
+        def purchase():
+            return retail.db_call(self.path,changes.create_change_order,
+                telegram_user_id=456,source_order_id=oid,option_id=option,
+                order_id=str(uuid.uuid4()),checkout_mode="LIVE",live_ready=True)
+        with self.assertRaises(ValueError):
+            purchase()
+        manager.finish_reservation(oid,token,True)
+        source,options=retail.db_call(self.path,retail.customer_change_options,
+            telegram_user_id=456,source_order_id=oid)
+        self.assertIsNone(source)
+        self.assertEqual(options,[])
+        with self.assertRaises(ValueError):
+            purchase()
+        token=manager.reserve(oid,"active",123)
+        manager.finish_reservation(oid,token,False)
+        with self.assertRaises(ValueError):
+            purchase()
+        token=manager.reserve(oid,"active",123)
+        manager.finish_reservation(oid,token,True)
+        self.assertEqual(purchase()["source_order_id"],oid)
+        self.assertIsNone(manager.reserve(oid,"disabled",123))
+
     async def test_status_confirmation_is_explicit_and_single_use(self):
         self.install_subscription_schema()
         oid,_=self.subscription(uid=456,kind="v2ray")

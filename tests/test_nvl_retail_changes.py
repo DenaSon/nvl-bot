@@ -127,6 +127,7 @@ class ChangeOrderTests(unittest.TestCase):
             self.db.execute("ALTER TABLE orders DROP COLUMN action")
             self.db.execute("DROP TABLE retail_change_options")
             self.db.execute("ALTER TABLE retail_redelivery DROP COLUMN request_kind")
+            self.db.execute("DROP TABLE retail_support_settings")
             self.db.execute("PRAGMA user_version=6")
         store.initialize(self.db)
         self.assertEqual(self.db.execute("PRAGMA user_version").fetchone()[0],store.SCHEMA_VERSION)

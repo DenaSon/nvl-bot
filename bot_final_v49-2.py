@@ -10177,6 +10177,8 @@ _MZA_CONNECTION_REASONS = {
     "TLS_ERROR": "مرزبان خطای TLS یا گواهی گزارش کرده است.",
     "NETWORK_ERROR": "مرزبان خطای دسترسی شبکه گزارش کرده است.",
     "XRAY_ERROR": "مرزبان خطای راه‌اندازی یا پیکربندی Xray گزارش کرده است.",
+    "XRAY_ASSETS_ERROR": "خطای فایل‌های GeoIP یا GeoSite؛ نسخه و مسیر فایل‌های Xray بررسی شود.",
+    "PORT_CONFLICT": "تداخل پورت در پیکربندی Xray گزارش شده است."
 }
 _MZA_REMOTE_DIAGNOSTICS = {
     "SERVICE_NOT_LISTENING": "پورت سرویس پس از نصب در دسترس نیست.",
@@ -10188,7 +10190,9 @@ _MZA_REMOTE_DIAGNOSTICS = {
     "CONTAINER_RESTARTED": "کانتینر حداقل یک‌بار راه‌اندازی مجدد شده است.",
     "LOG_CHECK_FAILED": "دریافت گزارش کانتینر ناموفق بود.",
     "TLS_LOG_ERROR": "در گزارش کانتینر خطای TLS مشاهده شد.",
-    "XRAY_LOG_ERROR": "در گزارش کانتینر خطای Xray مشاهده شد.",
+    "XRAY_LOG_ERROR": "در گزارش کانتینر خطای راه‌اندازی یا پیکربندی Xray مشاهده شد.",
+    "XRAY_ASSETS_ERROR": "فایل‌های GeoIP یا GeoSite قابل بارگذاری نیستند.",
+    "LISTENER_OWNERSHIP_UNVERIFIED": "مالکیت پورت‌های مورد انتظار توسط کانتینر تأیید نشد."
     "PORT_CONFLICT": "در گزارش کانتینر تداخل پورت مشاهده شد.",
 }
 
@@ -10211,12 +10215,16 @@ def _mza_connection_result_text(result):
 
 def _mza_node_install_result_text(report, node=None):
     if not report.success:
+        diagnostics = "\n".join("• " + esc(_MZA_REMOTE_DIAGNOSTICS[code])
+            for code in report.diagnostic_codes if code in _MZA_REMOTE_DIAGNOSTICS)
         return (
             "❌ <b>Phase 7 کامل نشد</b>\n"
             "━━━━━━━━━━━━━━\n"
             f"مرحله  <code>{esc(report.stage)}</code>\n"
+            f"Xray هدف  <code>{esc(report.xray_core_version or '—')}</code>\n"
             f"خطا  <code>{esc(report.error)}</code>\n\n"
-            "رمز SSH از حافظه NVL پاک شد. نصب مجدد فقط روی فایل‌های NVL-managed اجازه داده می‌شود."
+            + (diagnostics + "\n\n" if diagnostics else "")
+            + "رمز SSH از حافظه NVL پاک شد. نصب مجدد فقط روی فایل‌های NVL-managed اجازه داده می‌شود."
         )
     result = report.connection
     lines = [
@@ -10226,6 +10234,7 @@ def _mza_node_install_result_text(report, node=None):
         f"Docker  <b>✅</b> <code>{esc(report.docker_version or 'installed')}</code>",
         f"Compose  <b>✅</b> <code>{esc(report.compose_version or 'available')}</code>",
         "Certificate  <b>✅ installed</b>",
+        f"Xray نصب‌شده  <code>{esc(report.xray_core_version or '—')}</code>",
         f"Container  <b>{'✅ running' if report.container_running else '⚠️ stopped'}</b>",
         f"Service {esc(report.service_port)}  <b>{'✅ listening' if report.service_port_listening else '⚠️ not detected'}</b>",
         f"Xray API {esc(report.api_port)}  <b>{'✅ listening' if report.api_port_listening else '⏳ not detected'}</b>",

@@ -263,7 +263,8 @@ class V123B32MoveUiTests(unittest.TestCase):
             "# 🚀 Marzban Node bootstrap Phase 6 input.",
         )
         self.assertIn("service.get_node_settings()", region)
-        self.assertIn("marzban_node_install.run_install", region)
+        self.assertIn("_mza_recorded_install", region)
+        self.assertIn('operation="move-install"', region)
         self.assertIn('certificate=str(settings_payload.get("certificate") or "")', region)
         self.assertIn("هنوز Node.address و DNS تغییر نمی‌کنند", region)
         self.assertIn('"destination_ready"] = True', region)

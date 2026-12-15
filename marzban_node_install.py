@@ -280,7 +280,7 @@ def install_history_schema(conn):
         id INTEGER PRIMARY KEY,
         node_id INTEGER NOT NULL,
         host TEXT NOT NULL,
-        ssh_port INTEGER NOT NULL,
+        ssh_port INTEGER,
         service_port INTEGER NOT NULL,
         api_port INTEGER NOT NULL,
         operation TEXT NOT NULL CHECK(operation IN ('preflight','install','move-preflight','move-install','reconnect')),
@@ -299,7 +299,7 @@ def start_history(conn, *, node_id, host, ssh_port, service_port, api_port, oper
     return conn.execute("""INSERT INTO marzban_node_install_history
         (node_id,host,ssh_port,service_port,api_port,operation,state,stage)
         VALUES(?,?,?,?,?,?,'RUNNING','started')""",
-        (int(node_id),normalize_host(host),normalize_port(ssh_port),
+        (int(node_id),normalize_host(host),normalize_port(ssh_port) if ssh_port is not None else None,
          normalize_port(service_port),normalize_port(api_port),operation)).lastrowid
 
 

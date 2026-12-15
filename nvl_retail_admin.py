@@ -243,6 +243,7 @@ def subscription_rows(master_path,retail_path,*,kind="a",state="a",page=0,search
         raise ValueError("separate databases required")
     db=sqlite3.connect(rp.as_uri()+"?mode=ro",uri=True,timeout=5)
     try:
+        db.execute("PRAGMA foreign_keys=ON")
         store._check(db)
         db.execute("ATTACH DATABASE ? AS master",(mp.as_uri()+"?mode=ro",))
         db.execute("PRAGMA query_only=ON")

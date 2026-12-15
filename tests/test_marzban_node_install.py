@@ -600,6 +600,65 @@ class NodeConnectionTests(unittest.IsolatedAsyncioTestCase):
         service.reconnect_node.assert_not_awaited()
 
 
+class NodeInstallHistoryTests(unittest.TestCase):
+    def setUp(self):
+        import sqlite3
+        self.db=sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        installer.install_history_schema(self.db)
+
+    def start(self,node_id=1,operation="install"):
+        return installer.start_history(self.db,node_id=node_id,host="192.0.2.1",
+            ssh_port=22,service_port=62050,api_port=62051,operation=operation)
+
+    def test_history_preserves_failure_evidence_and_never_raw_secrets(self):
+        first=self.start()
+        report=installer.NodeInstallReport(1,"192.0.2.1",22,62050,62051,
+            False,"xray-core-install",xray_core_version="26.6.1",exit_code=22,
+            error="curl: (22) The requested URL returned error: 404; token=private-value",
+            error_signals=("XRAY_ARCHIVE_DOWNLOAD_FAILED","PRIVATE_CUSTOM_SECRET"))
+        installer.finish_history(self.db,first,report)
+        other=self.start(node_id=2)
+        second=self.start()
+        rows=installer.recent_history(self.db,1)
+        self.assertEqual([r["id"] for r in rows],[second,first])
+        self.assertEqual(rows[0]["state"],"RUNNING")
+        self.assertEqual(rows[1]["state"],"FAILED")
+        self.assertEqual(rows[1]["stage"],"xray-core-install")
+        self.assertEqual(rows[1]["evidence"]["exit_code"],22)
+        self.assertEqual(rows[1]["evidence"]["xray"],"26.6.1")
+        self.assertIn("HTTP_404",rows[1]["evidence"]["codes"])
+        self.assertIn("CURL_EXIT_22",rows[1]["evidence"]["codes"])
+        self.assertIn("XRAY_ARCHIVE_DOWNLOAD_FAILED",rows[1]["evidence"]["codes"])
+        self.assertNotIn("private-value",str(rows))
+        self.assertNotIn("PRIVATE_CUSTOM_SECRET",str(rows))
+        with self.assertRaises(RuntimeError):
+            installer.finish_history(self.db,first,report)
+
+    def test_panel_failure_remains_incomplete_even_after_remote_install(self):
+        attempt=self.start()
+        report=installer.NodeInstallReport(1,"192.0.2.1",22,62050,62051,
+            True,"remote-install-complete",container_running=True,service_port_listening=True,
+            connection=installer.NodeConnectionReport("error","26.6.1","XRAY_ASSETS_ERROR",2),
+            diagnostic_codes=("GEOSITE_ERROR","XRAY_API_PENDING"),listeners_rechecked=True)
+        installer.finish_history(self.db,attempt,report)
+        row=installer.recent_history(self.db,1)[0]
+        self.assertEqual(row["state"],"INCOMPLETE")
+        self.assertEqual(row["evidence"]["panel_reason"],"XRAY_ASSETS_ERROR")
+        self.assertEqual(row["evidence"]["reconnect_attempts"],2)
+        self.assertIn("GEOSITE_ERROR",row["evidence"]["codes"])
+
+    def test_preflight_history_does_not_store_remote_messages(self):
+        attempt=self.start(operation="preflight")
+        report=bootstrap.NodePreflightReport(1,"192.0.2.1",22,"ssh-ed25519","secret-fingerprint",
+            checks=(bootstrap.NodePreflightCheck("SSH_AUTH","FAIL","secret-message",True),),
+            ready=False,error="Authentication failed: secret-password")
+        installer.finish_history(self.db,attempt,report)
+        row=installer.recent_history(self.db,1)[0]
+        self.assertEqual(row["state"],"FAILED")
+        self.assertIn("SSH_AUTH_FAILED",row["evidence"]["codes"])
+        self.assertNotIn("secret-",str(row))
+
 class PostInstallDiagnosticsTests(unittest.TestCase):
     def test_post_connection_rechecks_ports_without_retaining_password(self):
         session=install_ready_session()

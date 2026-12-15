@@ -230,7 +230,7 @@ def customer_change_options(conn, *, telegram_user_id, source_order_id):
     core._integer(telegram_user_id, "telegram_user_id")
     core._uuid(source_order_id, "source_order_id")
     source = changes._source(conn, telegram_user_id, source_order_id)
-    if source is None:
+    if source is None or store.status_blocked(conn,source_order_id):
         return None, []
     return source, changes.options(conn, service_type=source["service_type"])
 

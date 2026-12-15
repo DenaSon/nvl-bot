@@ -171,21 +171,32 @@ class FulfillmentTests(unittest.IsolatedAsyncioTestCase):
     async def test_readable_names_are_sequential_and_customer_scoped(self):
         first=self.order()
         self.assertEqual(await self.process(first),"READY")
-        self.assertEqual(self.port.payload["username"],"nvl_1_01")
+        self.assertEqual(self.port.payload["username"],"nvl1_01")
         # The shared test port models one backend account at a time.
         self.port=Port()
         second=self.order("v2ray_vol")
         self.assertEqual(await self.process(second),"READY")
-        self.assertEqual(self.port.payload["username"],"nvl_1_02")
+        self.assertEqual(self.port.payload["username"],"nvl1_02")
         self.assertTrue(await self.worker.deliver(self.db,self.master,first["id"],self.send))
         self.assertTrue(await self.worker.redeliver(self.db,self.master,first["id"],self.send))
 
     async def test_readable_name_skips_legacy_case_collision(self):
-        self.master.execute("INSERT INTO ssh_accounts(username) VALUES ('NVL_1_01')")
+        self.master.execute("INSERT INTO ssh_accounts(username) VALUES ('NVL1_01')")
         self.master.commit()
         row=self.order()
         self.assertEqual(await self.process(row),"READY")
-        self.assertEqual(self.port.payload["username"],"nvl_1_02")
+        self.assertEqual(self.port.payload["username"],"nvl1_02")
+
+    async def test_old_readable_name_remains_deliverable_and_advances_sequence(self):
+        row=self.order()
+        with patch("nvl_retail_fenced_adapter._next_v2ray_username",return_value="nvl_1_07"):
+            self.assertEqual(await self.process(row),"READY")
+        self.assertTrue(await self.worker.deliver(self.db,self.master,row["id"],self.send))
+        self.assertTrue(await self.worker.redeliver(self.db,self.master,row["id"],self.send))
+        self.port=Port()
+        following=self.order()
+        self.assertEqual(await self.process(following),"READY")
+        self.assertEqual(self.port.payload["username"],"nvl1_08")
 
     async def test_legacy_uuid_name_remains_deliverable_and_recoverable(self):
         row=self.order()
@@ -216,7 +227,7 @@ class FulfillmentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_remote_username_collision_is_recorded_without_write(self):
         row=self.order()
-        self.port.payload={"username":"nvl_1_01"}
+        self.port.payload={"username":"nvl1_01"}
         self.assertEqual(await self.process(row),"HOLD")
         record=fulfillment.core.get_operation(self.master,row["operation_id"],row["customer_id"])
         self.assertEqual(record.reason_code,"USERNAME_EXISTS")

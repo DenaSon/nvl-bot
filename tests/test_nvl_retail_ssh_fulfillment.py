@@ -3,6 +3,7 @@ import sqlite3
 import unittest
 import uuid
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import nvl_retail_store as store
 import nvl_retail_receipts as receipts
@@ -90,6 +91,7 @@ class SSHFulfillmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.process(row),"NOT_CLAIMED")
         self.assertEqual(self.calls,["useradd","chpasswd","sync","id"])
         acct=self.master.execute("SELECT username,agent_id,host,status,users_limit,hold_active FROM ssh_accounts").fetchone()
+        self.assertEqual(acct[0],"nvl1_01")
         self.assertEqual(acct[1:],(0,"relay1",ssh._ACTIVE,2,1))
         with self.assertRaises(fence.FenceConflict):
             fence.acquire(self.master,acct[0],actor="legacy",operation_id="legacy1")
@@ -182,13 +184,32 @@ class SSHFulfillmentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_existing_account_not_adopted(self):
         row=self.order()
-        req=fulfillment._request(row)
-        name,_=fulfillment._identity(req)
-        self.master.execute("INSERT INTO ssh_accounts(username,agent_id) VALUES(?,99)",(name,))
+        self.master.execute("INSERT INTO ssh_accounts(username,agent_id) VALUES('NVL1_01',99)")
         self.master.commit()
-        self.assertEqual(await self.process(row),"HOLD")
-        self.assertEqual(self.calls,[])
-        self.assertEqual(self.master.execute("SELECT agent_id FROM ssh_accounts").fetchone()[0],99)
+        self.assertEqual(await self.process(row),"READY")
+        self.assertEqual(self.master.execute("SELECT agent_id FROM ssh_accounts WHERE username='NVL1_01'").fetchone()[0],99)
+        self.assertEqual(self.master.execute("SELECT username FROM retail_ssh_ownership").fetchone()[0],"nvl1_02")
+
+    async def test_legacy_ssh_identity_recovery_and_redelivery(self):
+        row=self.order()
+        name,_=fulfillment._identity(fulfillment._request(row))
+        with patch("nvl_retail_fenced_adapter._next_retail_username",return_value=name):
+            self.assertEqual(await self.process(row),"READY")
+        self.retail.execute("UPDATE orders SET fulfillment_state='RUNNING',service_ref=NULL")
+        self.retail.commit()
+        self.assertTrue(self.worker.recover_completed(self.retail,self.master,row["id"]))
+        self.assertTrue(await self.worker.deliver(self.retail,self.master,row["id"],self.send))
+        self.assertTrue(await self.worker.redeliver(self.retail,self.master,row["id"],self.send))
+        self.assertEqual(self.sent,[(123,"SSH invoice "+name)]*2)
+
+    async def test_ssh_owner_mismatch_blocks_delivery(self):
+        row=self.order()
+        self.assertEqual(await self.process(row),"READY")
+        with self.master:
+            self.master.execute("UPDATE ssh_accounts SET username='nvl2_01'")
+            self.master.execute("UPDATE retail_ssh_ownership SET username='nvl2_01'")
+        self.assertFalse(await self.worker.deliver(self.retail,self.master,row["id"],self.send))
+        self.assertEqual(self.sent,[])
 
     async def test_concurrent_claim(self):
         row=self.order()

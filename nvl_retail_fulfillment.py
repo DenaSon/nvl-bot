@@ -6,7 +6,6 @@ has a separate adapter; Stars is not admitted by either worker yet.
 """
 import base64
 import logging
-import re
 import time
 import uuid
 
@@ -63,10 +62,24 @@ def _stored_v2ray_identity(conn, req):
     if owner is None or owner[2:5] != (req.customer_id, req.service_type, req.operation_id):
         return None
     username = owner[0]
-    if (username != legacy and (type(username) is not str or len(username) > 32
-            or re.fullmatch(rf"nvl_{req.customer_id}_[0-9]{{2,}}", username) is None)):
+    if username != legacy and not fenced.readable_username(username,req.customer_id):
         return None
     return username, ref
+
+
+def _stored_ssh_identity(conn, req):
+    """Resolve the persisted reservation, including legacy UUID SSH names."""
+    if req.service_type!="ssh":
+        return None
+    legacy,ref=_identity(req)
+    row=conn.execute("""SELECT username,operation_id,customer_id
+        FROM retail_ssh_ownership WHERE service_ref=?""",(ref,)).fetchone()
+    if row is None or tuple(row[1:])!=(req.operation_id,req.customer_id):
+        return None
+    username=row[0]
+    if username!=legacy and not fenced.readable_username(username,req.customer_id):
+        return None
+    return username,ref
 
 
 def pending(conn, service_types=_V2RAY):

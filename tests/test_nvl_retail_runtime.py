@@ -329,6 +329,68 @@ class ConnectionSenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(self.delivery.connection.npv_uri(),kw["text"])
         self.assertTrue(kw["protect_content"])
 
+    async def test_validity_details_preserve_link_and_privacy(self):
+        link="https://sub.example.test/fixture"
+        label=runtime.v2ray_validity_text(1800000000+30*86400,1800000001)
+        self.assertIn("30 روز",label)
+        self.assertIn("تهران",label)
+        self.assertIn("منقضی",runtime.v2ray_validity_text(1800000000,1800000000))
+        self.assertIn("بدون محدودیت",runtime.v2ray_validity_text(0,1800000000))
+        self.assertTrue(await self.sender.send(123,link,order_id=self.oid,
+            service_type="v2ray",validity_text=label))
+        kw=self.bot.send_message.await_args.kwargs
+        self.assertIn(link,kw["text"])
+        self.assertIn(label,kw["text"])
+        self.assertTrue(kw["protect_content"])
+        self.assertTrue(await self.sender.send(123,link+"x"*5000,order_id=self.oid,
+            service_type="v2ray",validity_text=label))
+        self.assertIn(label,self.bot.send_document.await_args.kwargs["caption"])
+
+    async def test_validity_read_is_owner_bound_and_read_only(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        req=SimpleNamespace(customer_id=1)
+        order={"service_ref":"fixture"}
+        link="https://sub.example.test/fixture"
+        expiry=1800000000+30*86400
+        worker=Mock()
+        worker.ready.return_value=True
+        worker.reader.backend_id="fixture"
+        worker._verified_link.return_value=link
+        worker.reader.owned_service.return_value={"expiry_epoch":expiry}
+        port=Mock()
+        port.backend_id="fixture"
+        port.read=AsyncMock(return_value=SimpleNamespace(kind="PRESENT",
+            payload={"username":"nvl1_01","expire":expiry}))
+        with patch.object(orders,"_request",return_value=req), patch.object(
+                orders,"_stored_v2ray_identity",return_value=("nvl1_01","fixture")):
+            async def read():
+                return await runtime.verified_v2ray_validity(worker,port,Mock(),order,
+                    link,clock=lambda:1800000001)
+            self.assertIn("30 روز",await read())
+            port.read.assert_awaited_once_with("nvl1_01")
+            port.read.return_value.payload["expire"]+=1
+            self.assertEqual(await read(),runtime._VALIDITY_UNAVAILABLE)
+            port.read.side_effect=TimeoutError("fixture")
+            self.assertEqual(await read(),runtime._VALIDITY_UNAVAILABLE)
+            worker._verified_link.side_effect=[link,None]
+            self.assertIsNone(await read())
+            port.modify.assert_not_called()
+
+    async def test_validity_recheck_failure_blocks_delivery(self):
+        runner=runtime.Runtime(retail_path="/unused",master_connection=Mock(),
+            ssh_worker=Mock(),v2ray_worker=Mock(),port=Mock(),send_ssh=AsyncMock(),
+            send_v2ray=AsyncMock(),connection_sender=AsyncMock(return_value=True),
+            validity_reader=AsyncMock(return_value=None))
+        sender=runner._sender(runner.send_v2ray,self.oid,"v2ray",expected_uid=123,
+            master_db=Mock(),order={"service_ref":"fixture"})
+        self.assertFalse(await sender(123,"https://sub.example.test/fixture"))
+        runner.connection_sender.assert_not_awaited()
+        runner.validity_reader.return_value=runtime._VALIDITY_UNAVAILABLE
+        self.assertTrue(await sender(123,"https://sub.example.test/fixture"))
+        self.assertEqual(runner.connection_sender.await_args.kwargs["validity_text"],
+            runtime._VALIDITY_UNAVAILABLE)
+
     async def test_v2ray_copy_limit_and_link_fallback(self):
         for kind in ("v2ray","v2ray_vol"):
             for suffix in ("short","x"*300):

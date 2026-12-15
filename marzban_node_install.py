@@ -275,6 +275,122 @@ def _remote_diagnostics(executor, session, connection):
     return ports, running, tuple(dict.fromkeys(codes))
 
 
+def install_history_schema(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS marzban_node_install_history (
+        id INTEGER PRIMARY KEY,
+        node_id INTEGER NOT NULL,
+        host TEXT NOT NULL,
+        ssh_port INTEGER NOT NULL,
+        service_port INTEGER NOT NULL,
+        api_port INTEGER NOT NULL,
+        operation TEXT NOT NULL CHECK(operation IN ('preflight','install','move-preflight','move-install','reconnect')),
+        state TEXT NOT NULL CHECK(state IN ('RUNNING','READY','FAILED','INCOMPLETE')),
+        stage TEXT NOT NULL,
+        evidence_json TEXT NOT NULL DEFAULT '{}',
+        started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        finished_at TEXT
+    )""")
+    conn.execute("""CREATE INDEX IF NOT EXISTS marzban_node_install_history_node
+        ON marzban_node_install_history(node_id,id DESC)""")
+
+
+def start_history(conn, *, node_id, host, ssh_port, service_port, api_port, operation):
+    from marzban_node_bootstrap import normalize_host, normalize_port
+    return conn.execute("""INSERT INTO marzban_node_install_history
+        (node_id,host,ssh_port,service_port,api_port,operation,state,stage)
+        VALUES(?,?,?,?,?,?,'RUNNING','started')""",
+        (int(node_id),normalize_host(host),normalize_port(ssh_port),
+         normalize_port(service_port),normalize_port(api_port),operation)).lastrowid
+
+
+def _safe_version(value):
+    value=str(value or "")
+    return value if re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}(?:[-+][A-Za-z0-9.-]{1,24})?",value) else ""
+
+
+def _safe_labels(values):
+    allowed=set(_SCRIPT_SIGNALS) | {code for code,_ in _ERROR_PATTERNS} | {
+        "SERVICE_NOT_LISTENING","XRAY_API_NOT_LISTENING","XRAY_API_PENDING",
+        "LISTENER_CHECK_FAILED","CONTAINER_CHECK_FAILED","CONTAINER_STOPPED",
+        "CONTAINER_RESTARTED","LOG_CHECK_FAILED","TLS_LOG_ERROR","XRAY_LOG_ERROR",
+        "XRAY_ASSETS_ERROR","LISTENER_OWNERSHIP_UNVERIFIED","SSH_AUTH","ROOT_ACCESS",
+        "SUPPORTED_OS","SUPPORTED_ARCH","DOCKER","DOCKER_COMPOSE","NODE_PORTS_DISTINCT",
+        "SERVICE_PORT","XRAY_API_PORT","MARZBAN_NODE_EXISTING","UNKNOWN_ERROR",
+        "PANEL_UNAVAILABLE","DESTINATION_CHANGED","CERTIFICATE_UNAVAILABLE",
+        "INSTALL_EXCEPTION","PREFLIGHT_EXCEPTION","RECONNECT_EXCEPTION",
+        "CONNECTED","PENDING","BUSY","DISABLED","TLS_ERROR","NETWORK_ERROR",
+        "XRAY_ERROR","PANEL_ERROR","RECONNECT_FAILED",
+    }
+    return list(dict.fromkeys(x for x in values if isinstance(x,str) and (
+        x in allowed or re.fullmatch(r"(?:CURL_EXIT_[0-9]{1,2}|HTTP_[45][0-9]{2})",x))))[:32]
+
+
+def history_result(report):
+    """Build a bounded allowlisted record, never serialize a whole report."""
+    if isinstance(report,NodeInstallReport):
+        connection=report.connection
+        ready=report.success and report.container_running and report.service_port_listening
+        if connection is not None:
+            ready=ready and connection.connected and report.api_port_listening and report.listeners_rechecked
+        state="READY" if ready else "FAILED" if not report.success else "INCOMPLETE"
+        codes=_safe_labels((*report.error_signals,*report.diagnostic_codes,
+                            *error_signals(report.error)))
+        if not report.success and not codes:
+            codes=["UNKNOWN_ERROR"]
+        info={"codes":codes,"exit_code":report.exit_code if type(report.exit_code) is int else None,
+              "xray":_safe_version(report.xray_core_version),"container_running":bool(report.container_running),
+              "service_listening":bool(report.service_port_listening),"api_listening":bool(report.api_port_listening),
+              "listeners_rechecked":bool(report.listeners_rechecked),"managed_retry":bool(report.managed_retry)}
+        if connection is not None:
+            info.update(connection_evidence(connection))
+        return state,report.stage,info
+    if isinstance(report,NodeConnectionReport):
+        return ("READY" if report.connected else "INCOMPLETE"),"panel-connect",connection_evidence(report)
+    # NodePreflightReport: only check codes, no remote messages or fingerprints.
+    from marzban_node_bootstrap import NodePreflightReport
+    if isinstance(report,NodePreflightReport):
+        codes=_safe_labels([c.code for c in report.blockers]+list(error_signals(report.error)))
+        return ("READY" if report.ready else "FAILED"),"preflight",{"codes":codes}
+    raise TypeError("unsupported diagnostic report")
+
+
+def connection_evidence(report):
+    reasons=_safe_labels([report.reason])
+    return {"panel_reason":reasons[0] if reasons else "UNKNOWN_ERROR",
+            "panel_status":report.status if report.status in {"connected","connecting","error","disabled","unknown"} else "unknown",
+            "panel_xray":_safe_version(report.xray),"reconnect_attempts":max(0,min(2,int(report.reconnect_attempts)))}
+
+
+def finish_history(conn, attempt_id, report=None, *, failure_code=None, stage="exception"):
+    if report is None:
+        state,info="FAILED",{"codes":_safe_labels([failure_code]) or ["UNKNOWN_ERROR"]}
+    else:
+        state,stage,info=history_result(report)
+    # Stage names originate from the installer, not the backend response.
+    if not re.fullmatch(r"[a-z0-9-]{1,64}",stage):
+        stage="unknown"
+    changed=conn.execute("""UPDATE marzban_node_install_history
+        SET state=?,stage=?,evidence_json=?,finished_at=CURRENT_TIMESTAMP
+        WHERE id=? AND state='RUNNING'""",
+        (state,stage,json.dumps(info,ensure_ascii=True,separators=(",",":")),int(attempt_id))).rowcount
+    if changed!=1:
+        raise RuntimeError("installation history record unavailable")
+
+
+def recent_history(conn, node_id, limit=8):
+    limit=max(1,min(20,int(limit)))
+    rows=conn.execute("""SELECT id,host,ssh_port,service_port,api_port,operation,state,stage,
+        evidence_json,started_at,finished_at FROM marzban_node_install_history
+        WHERE node_id=? ORDER BY id DESC LIMIT ?""",(int(node_id),limit))
+    keys=[col[0] for col in rows.description]
+    result=[]
+    for row in rows:
+        item=dict(zip(keys,row))
+        item["evidence"]=json.loads(item.pop("evidence_json"))
+        result.append(item)
+    return result
+
+
 def _now_text() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 

@@ -80,7 +80,8 @@ def help_screen(section=None):
 
 def menu():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("👥 مدیریت اشتراک‌ها", style="primary", callback_data=_PREFIX+"subs:a:a:0:")],
+        [InlineKeyboardButton("📦 مدیریت اشتراک‌ها", style="primary", callback_data=_PREFIX+"subs:a:a:0:")],
+        [InlineKeyboardButton("👥 مدیریت کاربران", style="primary", callback_data=_PREFIX+"users:0")],
         [InlineKeyboardButton("📦 پلن‌های فعال", style="primary", callback_data=_PREFIX+"plans:0")],
         [InlineKeyboardButton("📊 گزارش سفارش‌ها", style="primary", callback_data=_PREFIX+"report")],
         [InlineKeyboardButton("🧾 رسیدهای در انتظار", style="primary", callback_data=_PREFIX+"receipts")],
@@ -362,6 +363,45 @@ def subscription_text(row):
     return "\n".join(lines)
 
 
+def customer_rows(conn, *, page=0, telegram_user_id=None):
+    store._check(conn)
+    if type(page) is not int or not 0<=page<=100000:
+        raise ValueError("invalid page")
+    if telegram_user_id is not None:
+        core._integer(telegram_user_id,"telegram_user_id")
+    sql="""SELECT c.id,c.telegram_user_id,c.created_at,
+        COUNT(o.id) AS orders,
+        COALESCE(SUM(CASE WHEN o.action='create' AND o.fulfillment_state='DELIVERED'
+           AND o.checkout_mode='LIVE' AND o.payment_state='PAID' THEN 1 ELSE 0 END),0) AS delivered,
+        COALESCE(SUM(CASE WHEN o.checkout_mode='LIVE' AND o.payment_method='RECEIPT'
+            AND o.payment_state='PAID' AND EXISTS (
+                SELECT 1 FROM bank_receipts b WHERE b.order_id=o.id AND b.state='APPROVED'
+                    AND b.reviewer_id>0) THEN o.price_toman ELSE 0 END),0) AS paid
+        FROM customers c LEFT JOIN orders o ON o.customer_id=c.id"""
+    args=[]
+    if telegram_user_id is not None:
+        sql+=" WHERE c.telegram_user_id=?"
+        args.append(telegram_user_id)
+    rows=store._rows(conn,sql+" GROUP BY c.id ORDER BY c.id DESC LIMIT 9 OFFSET ?",(*args,page*8))
+    return rows[:8],len(rows)>8
+
+
+def customer_purchases(conn, *, telegram_user_id, page=0):
+    return retail.customer_order_list(conn,telegram_user_id=telegram_user_id,page=page)
+
+
+def usage_text(usage):
+    used,quota=usage["used"],usage["quota"]
+    lines=["<b>📊 مصرف زنده</b>",f"مصرف: {used/1024**3:.2f} گیگابایت"]
+    if quota:
+        lines.extend([f"سقف حجم: {quota/1024**3:.2f} گیگابایت",
+                      f"باقی‌مانده: {max(0,quota-used)/1024**3:.2f} گیگابایت",
+                      f"درصد مصرف: {100*used/quota:.1f}٪"])
+    else:
+        lines.append("سقف حجم: نامحدود")
+    return "\n".join(lines)
+
+
 class RetailAdmin:
     def __init__(self, master_path, retail_path):
         self.master_path = master_path
@@ -432,12 +472,62 @@ class RetailAdmin:
         if row:
             buttons.append([InlineKeyboardButton("کپی نام کاربری",copy_text=CopyTextButton(text=row["username"])),
                             InlineKeyboardButton("کپی شناسه مالک",copy_text=CopyTextButton(text=str(row["telegram_user_id"])))])
+            if row["service_type"] in fulfillment._V2RAY:
+                buttons.append([InlineKeyboardButton("📊 مصرف زنده",style="primary",callback_data=_PREFIX+"usage:"+oid)])
             if row["status"]==_ACTIVE and row["fulfillment_state"]=="DELIVERED":
                 buttons.append([InlineKeyboardButton("📨 ارسال مجدد اطلاعات اتصال",style="primary",
                     callback_data=_PREFIX+"sr:"+oid)])
         buttons.append([InlineKeyboardButton("↩️ اشتراک‌ها",callback_data=self.subscription_back(context))])
         await q.edit_message_text(subscription_text(row) if row else "اشتراک در دسترس نیست.",
             parse_mode="HTML",reply_markup=InlineKeyboardMarkup(buttons))
+
+    async def customers(self,target,page=0,uid=None,reply=False):
+        rows,more=await self.call(customer_rows,page=page,telegram_user_id=uid)
+        buttons=[[InlineKeyboardButton(f"{r['telegram_user_id']} | {r['delivered']} اشتراک",
+                    callback_data=_PREFIX+f"user:{r['telegram_user_id']}")] for r in rows]
+        nav=[]
+        if page:
+            nav.append(InlineKeyboardButton("قبلی",callback_data=_PREFIX+f"users:{page-1}"))
+        if more:
+            nav.append(InlineKeyboardButton("بعدی",callback_data=_PREFIX+f"users:{page+1}"))
+        if nav:
+            buttons.append(nav)
+        buttons.append([InlineKeyboardButton("🔍 جستجو",style="primary",callback_data=_PREFIX+"usersearch")])
+        buttons.append([InlineKeyboardButton("↩️ فروشگاه",callback_data=_PREFIX+"home")])
+        send=target.reply_text if reply else target.edit_message_text
+        await send(f"<b>👥 مدیریت کاربران</b>\n\nصفحه {page+1} · {len(rows)} کاربر",
+                   parse_mode="HTML",reply_markup=InlineKeyboardMarkup(buttons))
+
+    async def customer_screen(self,q,uid):
+        rows,_=await self.call(customer_rows,telegram_user_id=uid)
+        if not rows:
+            await q.edit_message_text("کاربر یافت نشد.",reply_markup=back())
+            return
+        r=rows[0]
+        text=(f"<b>👤 مشخصات کاربر</b>\n\nشناسه تلگرام: <code>{uid}</code>"
+              f"\nتاریخ ثبت: {escape(r['created_at'])}\nسفارش‌ها: {r['orders']}"
+              f"\nاشتراک‌های تحویل‌شده: {r['delivered']}"
+              f"\nپرداخت‌های تأییدشده: {r['paid']:,} تومان")
+        await q.edit_message_text(text,parse_mode="HTML",reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("📦 اشتراک‌ها",style="primary",callback_data=_sub_callback(search=str(uid)))],
+            [InlineKeyboardButton("📋 سوابق سفارش",callback_data=_PREFIX+f"purchases:{uid}:0")],
+            [InlineKeyboardButton("کپی شناسه",copy_text=CopyTextButton(text=str(uid)))],
+            [InlineKeyboardButton("↩️ کاربران",callback_data=_PREFIX+"users:0")]]))
+
+    async def purchase_screen(self,q,uid,page):
+        rows,total=await self.call(customer_purchases,telegram_user_id=uid,page=retail.page_number(str(page)))
+        lines=["<b>📋 سوابق سفارش</b>",f"شناسه: <code>{uid}</code>",""]
+        for r in rows:
+            lines.append(f"{escape(retail.plan_label(r))} | {escape(retail.order_status(r))}")
+            lines.append(f"{r['price_toman'] or 0:,} تومان")
+        nav=[]
+        if page:
+            nav.append(InlineKeyboardButton("قبلی",callback_data=_PREFIX+f"purchases:{uid}:{page-1}"))
+        if (page+1)*8<total:
+            nav.append(InlineKeyboardButton("بعدی",callback_data=_PREFIX+f"purchases:{uid}:{page+1}"))
+        buttons=[nav] if nav else []
+        buttons.append([InlineKeyboardButton("↩️ کاربر",callback_data=_PREFIX+f"user:{uid}")])
+        await q.edit_message_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(buttons))
 
     async def command(self, update, context):
         if not await self.allowed(update):
@@ -449,6 +539,11 @@ class RetailAdmin:
             await msg.reply_text(_HOME, parse_mode="HTML", reply_markup=menu())
             return
         try:
+            if context.args[0]=="user":
+                if len(context.args)!=2:
+                    raise ValueError("invalid user search")
+                await self.customers(msg,uid=int(context.args[1]),reply=True)
+                return
             if context.args[0]=="search":
                 if len(context.args)!=2 or not context.args[1]:
                     raise ValueError("invalid search")
@@ -546,6 +641,29 @@ class RetailAdmin:
         try:
             if data == "home":
                 await q.edit_message_text(_HOME, parse_mode="HTML", reply_markup=menu())
+            elif data.startswith("users:"):
+                await self.customers(q,page=retail.page_number(data.split(":")[1]))
+            elif data=="usersearch":
+                await q.edit_message_text("<b>🔍 جستجوی کاربر</b>\n\n<code>/retail user</code> + شناسه تلگرام",
+                    parse_mode="HTML",reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("کپی دستور",copy_text=CopyTextButton(text="/retail user "))],
+                        [InlineKeyboardButton("↩️ کاربران",callback_data=_PREFIX+"users:0")]]))
+            elif data.startswith("user:"):
+                await self.customer_screen(q,int(data.split(":")[1]))
+            elif data.startswith("purchases:"):
+                _,uid,page=data.split(":")
+                await self.purchase_screen(q,int(uid),int(page))
+            elif data.startswith("usage:"):
+                oid=data.split(":",1)[1]
+                core._uuid(oid,"order_id")
+                reader=getattr(context,"bot_data",{}).get("retail_admin_usage")
+                usage=await reader.read(oid,lambda:self.allowed(update)) if reader is not None else None
+                if not await self.allowed(update):
+                    return
+                await q.edit_message_text(usage_text(usage) if usage is not None else "مصرف زنده در دسترس نیست.",
+                    parse_mode="HTML",reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("🔄 به‌روزرسانی",callback_data=_PREFIX+"usage:"+oid)],
+                        [InlineKeyboardButton("↩️ اشتراک",callback_data=_PREFIX+"sub:"+oid)]]))
             elif data.startswith("subs:"):
                 _,kind,state,page,search=data.split(":")
                 await self.subscriptions(q,kind=kind,state=state,page=int(page),search=search,context=context)

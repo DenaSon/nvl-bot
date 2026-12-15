@@ -83,6 +83,16 @@ class SSHFulfillmentTests(unittest.IsolatedAsyncioTestCase):
         return self.retail.execute("SELECT fulfillment_state FROM orders WHERE id=?",
                                    (row["id"],)).fetchone()[0]
 
+    def test_held_validity_is_reserved_until_activation(self):
+        from datetime import datetime
+        now=datetime(2027,1,1,12)
+        expiry,remaining=ssh.held_validity_display("2027-01-03 12:00:00",30,now=now)
+        self.assertIn("پس از فعال‌سازی",expiry)
+        self.assertIn("30 روز",remaining)
+        self.assertNotIn("30 روز",ssh.held_validity_display(
+            "2027-01-01 12:00:00",30,now=now)[1])
+        self.assertEqual(ssh.held_validity_display(None,30,now=now)[0],"نامشخص")
+
     async def test_purchase_delivery_and_fence(self):
         row=self.order()
         self.assertEqual(fulfillment.pending(self.retail,fulfillment._SSH),[row["id"]])

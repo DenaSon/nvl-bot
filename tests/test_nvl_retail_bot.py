@@ -219,6 +219,10 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         buttons=update.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
         self.assertIn(f"retail:order:{own}",[b.callback_data for row in buttons for b in row])
         self.assertNotIn(f"retail:order:{foreign}",[b.callback_data for row in buttons for b in row])
+        update=self.update(f"retail:order:{own}")
+        await self.ui.callback(update,None)
+        self.assertIn("مدت خریداری‌شده",update.callback_query.edit_message_text.call_args.args[0])
+        self.assertIn("اعتبار باقی‌مانده فعلی نیست",update.callback_query.edit_message_text.call_args.args[0])
         update=self.update(f"retail:order:{foreign}")
         await self.ui.callback(update,None)
         self.assertIn("در دسترس نیست",update.callback_query.edit_message_text.call_args.args[0])

@@ -19,6 +19,20 @@ _REQUIRED={"username","password","expire_date","creation_date","users_limit",
            "hold_deadline","hold_duration_days","host"}
 
 
+def held_validity_display(deadline, duration, *, now=None):
+    """The visible expiry is provisional until first connection or deadline."""
+    try:
+        until=datetime.fromisoformat(deadline)
+        current=now if now is not None else datetime.now()
+        if type(duration) is not int or duration<=0 or until.tzinfo is not None:
+            raise ValueError("invalid hold")
+        if until<=current:
+            return ("در انتظار ثبت فعال‌سازی", "در انتظار تأیید اعتبار")
+        return ("پس از فعال‌سازی مشخص می‌شود", f"{duration} روز رزرو شده")
+    except (ValueError,TypeError):
+        return ("نامشخص", "در انتظار تأیید اعتبار")
+
+
 def install_schema(conn):
     if not conn.in_transaction:
         raise RuntimeError("explicit migration transaction required")

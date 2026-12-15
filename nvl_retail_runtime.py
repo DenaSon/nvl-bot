@@ -126,6 +126,51 @@ async def verified_v2ray_validity(worker,port,db,order,link,*,clock=time.time):
         return None
 
 
+class AdminUsageReader:
+    def __init__(self, *, path, master_connection, worker, port, ready):
+        self.path,self.master_connection=path,master_connection
+        self.worker,self.port,self.ready=worker,port,ready
+
+    def source(self, order_id):
+        with retail.connect(self.path) as r:
+            row=orders._load(r,order_id,orders._V2RAY)
+            if not row or row["fulfillment_state"] not in ("READY","DELIVERED"):
+                return None
+            return row
+
+    async def read(self,order_id,authorize):
+        core._uuid(order_id,"order_id")
+        if not self.ready() or not await authorize():
+            return None
+        source=self.source(order_id)
+        if source is None:
+            return None
+        with self.master_connection() as m:
+            owned=self.worker._owner(m,source)
+        if owned is None or self.port.backend_id!=self.worker.reader.backend_id:
+            return None
+        username,ref,meta=owned
+        try:
+            obs=await asyncio.wait_for(self.port.read(username),timeout=5)
+        except Exception:
+            return None
+        if obs.kind!="PRESENT" or obs.payload.get("username")!=username:
+            return None
+        p=obs.payload
+        expiry=0 if "expire" in p and p["expire"] is None else p.get("expire")
+        quota=0 if "data_limit" in p and p["data_limit"] is None else p.get("data_limit")
+        used=p.get("used_traffic")
+        if (any(type(x) is not int or not 0<=x<=core.MAX_INT for x in (expiry,quota,used))
+                or expiry!=meta["expiry_epoch"] or quota!=meta["quota_bytes"]):
+            return None
+        if not self.ready() or not await authorize() or self.source(order_id)!=source:
+            return None
+        with self.master_connection() as m:
+            if self.worker._owner(m,source)!=owned:
+                return None
+        return {"used":used,"quota":quota,"expiry":expiry}
+
+
 class Runtime:
     def __init__(self, *, retail_path, master_connection, customer_id=None,
                  ssh_worker, v2ray_worker, port, send_ssh, send_v2ray,
@@ -540,6 +585,8 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
                 except asyncio.CancelledError:
                     pass
                 await bot.shutdown()
+        app.bot_data["retail_admin_usage"] = AdminUsageReader(path=cfg["retail_path"],
+            master_connection=master_connection,worker=change_worker,port=port,ready=ready)
         app.bot_data["retail_inbound_manager"] = inbound_manager
         app.bot_data["retail_sender"] = bot
         app.bot_data["retail_stage_task"]=asyncio.create_task(run())
@@ -549,6 +596,7 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
 
 
 async def stop_stage(app):
+    app.bot_data.pop("retail_admin_usage", None)
     app.bot_data.pop("retail_inbound_manager", None)
     app.bot_data.pop("retail_sender", None)
     task=app.bot_data.pop("retail_stage_task",None)

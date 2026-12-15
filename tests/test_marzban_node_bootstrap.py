@@ -109,6 +109,21 @@ class SessionTests(unittest.TestCase):
         with self.assertRaises(bootstrap.NodeBootstrapError):
             bootstrap.confirm_host_key(session, "wrong")
 
+    def test_busy_session_cannot_be_replaced_or_expired(self):
+        params=dict(node_id=9,host="node.example.com",service_port=62050,api_port=62051)
+        session=bootstrap.begin_session(100,**params)
+        session.busy=True
+        session.started_at-=bootstrap.SESSION_TTL_SECONDS+1
+        try:
+            self.assertIs(bootstrap.get_session(100),session)
+            bootstrap.cancel_session(100)
+            self.assertIs(bootstrap.get_session(100),session)
+            with self.assertRaises(bootstrap.NodeBootstrapBusy):
+                bootstrap.begin_session(100,**params)
+        finally:
+            session.busy=False
+        self.assertIsNone(bootstrap.get_session(100))
+
     def test_expired_session_scrubs_password(self):
         session = bootstrap.begin_session(
             100,
@@ -176,6 +191,16 @@ class PreflightTests(unittest.TestCase):
             for command in captured["executor"].commands
             for token in ("apt install", "systemctl restart", "docker compose up", "rm -", "cp ")
         ))
+
+    def test_unavailable_docker_inventory_blocks_preflight(self):
+        session=self._ready_session()
+        outputs=healthy_outputs()
+        outputs["docker ps -a --format '{{.Names}}'"]=(1,"")
+        report=bootstrap.run_preflight(session,executor_factory=lambda credentials,**kwargs:
+            FakeExecutor(credentials,outputs=outputs,**kwargs))
+        self.assertFalse(report.ready)
+        self.assertIn("Docker daemon unavailable",report.error)
+        self.assertIsNone(session.password)
 
     def test_missing_docker_is_warning_not_blocker(self):
         session = self._ready_session()

@@ -184,7 +184,9 @@ def begin_session(
         api_port=normalize_port(api_port),
     )
     with _SESSIONS_LOCK:
-        old = _SESSIONS.pop(session.chat_id, None)
+        old = _SESSIONS.get(session.chat_id)
+        if old is not None and old.busy:
+            raise NodeBootstrapBusy("Node bootstrap is busy")
         if old is not None:
             old.scrub_secret()
         _SESSIONS[session.chat_id] = session
@@ -195,7 +197,7 @@ def get_session(chat_id: int) -> NodeBootstrapSession | None:
     chat_id = int(chat_id)
     with _SESSIONS_LOCK:
         session = _SESSIONS.get(chat_id)
-        if session is not None and session.expired():
+        if session is not None and not session.busy and session.expired():
             _SESSIONS.pop(chat_id, None)
             session.scrub_secret()
             return None
@@ -457,10 +459,9 @@ def run_preflight(
                     executor,
                     "docker ps -a --format '{{.Names}}'",
                 )
-                if (
-                    containers.exit_code == 0
-                    and "marzban-node" in containers.stdout.split()
-                ):
+                if containers.exit_code != 0:
+                    raise SSHConnectionError("Docker daemon unavailable; existing containers cannot be safely inspected")
+                if "marzban-node" in containers.stdout.split():
                     existing_container = True
                     marzban_node_detected = True
             managed_state = "fresh"

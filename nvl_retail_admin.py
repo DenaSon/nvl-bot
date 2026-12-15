@@ -5,6 +5,9 @@ Retail database; the existing superadmin authority is read on every update.
 """
 import asyncio
 import logging
+import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from html import escape
 from io import BytesIO
 from pathlib import Path
@@ -18,6 +21,9 @@ import nvl_retail_store as store
 import nvl_retail_receipts as receipts
 import nvl_retail_changes as changes
 import nvl_retail_core_contract as core
+import nvl_retail_fulfillment as fulfillment
+import nvl_retail_fenced_adapter as names
+import nvl_retail_redelivery as redelivery
 from nvl_superadmin_access import is_private_superadmin
 
 log = logging.getLogger(__name__)
@@ -75,6 +81,7 @@ def help_screen(section=None):
 def menu():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📦 پلن‌های فعال", style="primary", callback_data=_PREFIX+"plans:0")],
+        [InlineKeyboardButton("👥 مدیریت اشتراک‌ها", style="primary", callback_data=_PREFIX+"subs:a:a:0:")],
         [InlineKeyboardButton("📊 گزارش سفارش‌ها", style="primary", callback_data=_PREFIX+"report")],
         [InlineKeyboardButton("🧾 رسیدهای در انتظار", style="primary", callback_data=_PREFIX+"receipts")],
         [InlineKeyboardButton("🌐 پروتکل‌ها و ورودی‌ها", style="primary", callback_data=_PREFIX+"inbounds:0")],
@@ -204,6 +211,143 @@ def parse_action(args):
     raise ValueError("invalid action")
 
 
+_SUB_TYPES={"a":("همه",None),"s":("SSH","ssh"),"v":("V2Ray","v2ray"),"q":("حجمی","v2ray_vol")}
+_SUB_STATES={"a":"همه","l":"فعال","h":"رزرو شده","d":"غیرفعال"}
+_ACTIVE="🟢 فعال"
+_INACTIVE="🔴 غیرفعال"
+_SUB_PAGE=8
+
+
+def _subscription_binding(operation,oid,customer,product,kind,days,quota,users,ref,
+                          username,request_json,fingerprint):
+    try:
+        req=core.OperationRequest(operation_id=operation,order_id=oid,customer_id=customer,
+            product_version_id=product,service_type=kind,action="create",
+            duration_days=days,quota_bytes=quota,users_limit=users)
+        legacy,expected=fulfillment._identity(req)
+        return int(ref==expected and (username==legacy or names.readable_username(username,customer))
+                   and req.canonical_json()==request_json and req.fingerprint()==fingerprint)
+    except (ValueError,TypeError):
+        return 0
+
+
+def subscription_rows(master_path,retail_path,*,kind="a",state="a",page=0,search="",order_id=None):
+    if (kind not in _SUB_TYPES or state not in _SUB_STATES or type(page) is not int
+            or not 0<=page<=100000 or type(search) is not str
+            or (search and not re.fullmatch(r"[A-Za-z0-9_-]{1,32}",search))):
+        raise ValueError("invalid subscription filter")
+    if order_id is not None:
+        core._uuid(order_id,"order_id")
+    rp,mp=Path(retail_path).resolve(),Path(master_path).resolve()
+    if rp==mp or rp.samefile(mp):
+        raise ValueError("separate databases required")
+    db=sqlite3.connect(rp.as_uri()+"?mode=ro",uri=True,timeout=5)
+    try:
+        db.execute("PRAGMA foreign_keys=ON")
+        store._check(db)
+        db.execute("ATTACH DATABASE ? AS master",(mp.as_uri()+"?mode=ro",))
+        db.execute("PRAGMA query_only=ON")
+        db.create_function("valid_subscription_binding",12,_subscription_binding,deterministic=True)
+        filters=[]
+        args=[]
+        if order_id is not None:
+            filters.append("o.id=?")
+            args.append(order_id)
+        if _SUB_TYPES[kind][1]:
+            filters.append("o.service_type=?")
+            args.append(_SUB_TYPES[kind][1])
+        if state=="h":
+            filters.append("a.hold_active=1 AND a.status=?")
+            args.append(_ACTIVE)
+        elif state=="l":
+            filters.append("a.hold_active=0 AND a.status=?")
+            args.append(_ACTIVE)
+        elif state=="d":
+            filters.append("a.status=?")
+            args.append(_INACTIVE)
+        if search:
+            if search.isdecimal():
+                value=int(search)
+                core._integer(value,"telegram_user_id")
+                filters.append("c.telegram_user_id=?")
+                args.append(value)
+            else:
+                filters.append("lower(a.username)=lower(?)")
+                args.append(search)
+        sql="""WITH owners AS (
+            SELECT service_ref,username,customer_id,service_type,first_operation_id AS operation_id,
+                expiry_epoch,quota_bytes,backend_id FROM master.retail_master_ownership WHERE state='ACTIVE'
+            UNION ALL
+            SELECT service_ref,username,customer_id,'ssh',operation_id,NULL,NULL,NULL
+                FROM master.retail_ssh_ownership WHERE state='ACTIVE'
+        )
+        SELECT o.id AS order_id,o.customer_id,c.telegram_user_id,o.service_type,o.service_ref,
+            a.username,a.status,a.expire_date,a.hold_active,a.hold_duration_days,a.hold_deadline,
+            a.users_limit,b.expiry_epoch,b.quota_bytes,o.created_at,o.price_toman,o.fulfillment_state
+        FROM orders o JOIN customers c ON c.id=o.customer_id
+        JOIN owners b ON b.service_ref=o.service_ref AND b.customer_id=o.customer_id
+            AND b.service_type=o.service_type AND b.operation_id=o.operation_id
+        JOIN master.retail_core_operations j ON j.operation_id=o.operation_id AND j.order_id=o.id
+            AND j.customer_id=o.customer_id AND j.service_ref=o.service_ref AND j.state='SUCCEEDED'
+        JOIN master.ssh_accounts a ON a.username=b.username AND a.agent_id=0
+            AND a.service_type=o.service_type
+        WHERE """+fulfillment._ELIGIBLE+"""
+            AND o.fulfillment_state IN ('READY','DELIVERED')
+            AND a.status IN ('🟢 فعال','🔴 غیرفعال') AND a.hold_active IN (0,1)
+            AND ((o.service_type='ssh' AND a.conn_mode='direct')
+                OR (o.service_type IN ('v2ray','v2ray_vol') AND a.conn_mode='v2ray' AND EXISTS (
+                    SELECT 1 FROM master.retail_marzban_execution e
+                    WHERE e.operation_id=o.operation_id AND e.customer_id=o.customer_id
+                    AND e.backend_id=b.backend_id AND e.username=b.username
+                    AND e.service_ref=o.service_ref AND e.state='FINALIZED')))
+            AND valid_subscription_binding(o.operation_id,o.id,o.customer_id,o.product_id,
+                o.service_type,o.duration_days,o.quota_bytes,o.users_limit,o.service_ref,
+                a.username,j.request_json,j.fingerprint)=1"""
+        if filters:
+            sql+=" AND "+" AND ".join(filters)
+        rows=store._rows(db,sql+" ORDER BY o.created_at DESC,o.id DESC LIMIT ? OFFSET ?",
+                         (*args,_SUB_PAGE+1,page*_SUB_PAGE))
+        return rows[:_SUB_PAGE],len(rows)>_SUB_PAGE
+    finally:
+        db.close()
+
+
+def subscription_detail(master_path,retail_path,order_id):
+    rows,_=subscription_rows(master_path,retail_path,order_id=order_id)
+    return rows[0] if rows else None
+
+
+def _sub_callback(kind="a",state="a",page=0,search=""):
+    return _PREFIX+f"subs:{kind}:{state}:{page}:{search}"
+
+
+def subscription_text(row):
+    from nvl_retail_ssh_fulfillment import held_validity_display
+    status="رزرو شده" if row["hold_active"] and row["status"]==_ACTIVE else row["status"]
+    if row["service_type"]=="ssh" and row["hold_active"]:
+        expiry,remaining=held_validity_display(row["hold_deadline"],row["hold_duration_days"])
+        expiry+=" | "+remaining
+    elif row["service_type"]=="ssh":
+        expiry=row["expire_date"] or "نامشخص"
+    else:
+        epoch=row["expiry_epoch"]
+        expiry=("بدون محدودیت زمانی" if epoch==0 else
+                datetime.fromtimestamp(epoch,ZoneInfo("Asia/Tehran")).strftime("%Y-%m-%d %H:%M")
+                if type(epoch) is int and epoch>0 else "نامشخص")
+    lines=[f"<b>{escape(row['username'])}</b>",
+           f"نوع: {retail._TYPES[row['service_type']]}",
+           f"مالک: {row['telegram_user_id']}",
+           f"وضعیت ثبت‌شده: {escape(status)}",
+           f"انقضای ثبت‌شده: {escape(expiry)}"]
+    if row["quota_bytes"] is not None and row["quota_bytes"]>0:
+        lines.append(f"سقف حجم ثبت‌شده: {row['quota_bytes']/1024**3:g} گیگابایت")
+    if row["users_limit"]:
+        lines.append(f"تعداد کاربر: {row['users_limit']}")
+    lines.extend([f"سفارش: <code>{escape(row['order_id'])}</code>",
+                  f"مبلغ خرید: {row['price_toman']:,} تومان"])
+    return "\n".join(lines)
+
+
 class RetailAdmin:
     def __init__(self, master_path, retail_path):
         self.master_path = master_path
@@ -223,6 +367,48 @@ class RetailAdmin:
         if await self.allowed(update) and update.effective_message is not None:
             await update.effective_message.reply_text(_HOME, parse_mode="HTML", reply_markup=menu())
 
+    async def subscriptions(self, target, *, kind="a", state="a", page=0, search="", reply=False):
+        rows,more=await asyncio.to_thread(subscription_rows,self.master_path,self.retail_path,
+            kind=kind,state=state,page=page,search=search)
+        buttons=[[InlineKeyboardButton(("✓ " if k==kind else "")+label,
+                    callback_data=_sub_callback(k,state,0,search))
+                  for k,(label,_) in _SUB_TYPES.items()],
+                 [InlineKeyboardButton(("✓ " if k==state else "")+label,
+                    callback_data=_sub_callback(kind,k,0,search))
+                  for k,label in _SUB_STATES.items()]]
+        for row in rows:
+            symbol="⏸" if row["hold_active"] and row["status"]==_ACTIVE else "🟢" if row["status"]==_ACTIVE else "🔴"
+            buttons.append([InlineKeyboardButton(f"{symbol} {row['username']}",
+                callback_data=_PREFIX+"sub:"+row["order_id"])])
+        nav=[]
+        if page:
+            nav.append(InlineKeyboardButton("قبلی",callback_data=_sub_callback(kind,state,page-1,search)))
+        if more:
+            nav.append(InlineKeyboardButton("بعدی",callback_data=_sub_callback(kind,state,page+1,search)))
+        if nav:
+            buttons.append(nav)
+        buttons.append([InlineKeyboardButton("🔍 جستجو",callback_data=_PREFIX+"subsearch")])
+        if search:
+            buttons.append([InlineKeyboardButton("حذف جستجو",callback_data=_sub_callback(kind,state))])
+        buttons.append([InlineKeyboardButton("↩️ بازگشت",callback_data=_PREFIX+"home")])
+        text="👥 مدیریت اشتراک‌ها"
+        if search:
+            text+=" | "+search
+        if not rows:
+            text+="\nاشتراکی یافت نشد."
+        send=target.reply_text if reply else target.edit_message_text
+        await send(text,reply_markup=InlineKeyboardMarkup(buttons))
+
+    async def subscription_screen(self,q,oid):
+        row=await asyncio.to_thread(subscription_detail,self.master_path,self.retail_path,oid)
+        buttons=[]
+        if row and row["status"]==_ACTIVE and row["fulfillment_state"]=="DELIVERED":
+            buttons.append([InlineKeyboardButton("ارسال مجدد اطلاعات اتصال",style="primary",
+                callback_data=_PREFIX+"sr:"+oid)])
+        buttons.append([InlineKeyboardButton("↩️ بازگشت",callback_data=_sub_callback())])
+        await q.edit_message_text(subscription_text(row) if row else "اشتراک در دسترس نیست.",
+            parse_mode="HTML",reply_markup=InlineKeyboardMarkup(buttons))
+
     async def command(self, update, context):
         if not await self.allowed(update):
             return
@@ -233,6 +419,11 @@ class RetailAdmin:
             await msg.reply_text(_HOME, parse_mode="HTML", reply_markup=menu())
             return
         try:
+            if context.args[0]=="search":
+                if len(context.args)!=2 or not context.args[1]:
+                    raise ValueError("invalid search")
+                await self.subscriptions(msg,search=context.args[1],reply=True)
+                return
             action, fn, kwargs = parse_action(context.args)
             value = await self.call(fn, **kwargs)
             if action == "card":
@@ -325,6 +516,36 @@ class RetailAdmin:
         try:
             if data == "home":
                 await q.edit_message_text(_HOME, parse_mode="HTML", reply_markup=menu())
+            elif data.startswith("subs:"):
+                _,kind,state,page,search=data.split(":")
+                await self.subscriptions(q,kind=kind,state=state,page=int(page),search=search)
+            elif data=="subsearch":
+                await q.edit_message_text("نام کاربری یا شناسه تلگرام: /retail search",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ بازگشت",
+                        callback_data=_sub_callback())]]))
+            elif data.startswith("sub:"):
+                await self.subscription_screen(q,data.removeprefix("sub:"))
+            elif data.startswith(("sr:","sy:")):
+                action,oid=data.split(":",1)
+                row=await asyncio.to_thread(subscription_detail,self.master_path,self.retail_path,oid)
+                if not row or row["status"]!=_ACTIVE or row["fulfillment_state"]!="DELIVERED":
+                    raise ValueError("unavailable subscription")
+                if action=="sr":
+                    await q.edit_message_text("ارسال اطلاعات اتصال به مالک اشتراک؟",
+                        reply_markup=InlineKeyboardMarkup([
+                            [InlineKeyboardButton("تأیید ارسال",style="success",callback_data=_PREFIX+"sy:"+oid)],
+                            [InlineKeyboardButton("انصراف",callback_data=_PREFIX+"sub:"+oid)]]))
+                    return
+                if not await self.allowed(update):
+                    return
+                result=await self.call(redelivery.request,telegram_user_id=row["telegram_user_id"],order_id=oid)
+                log.info("RETAIL_ADMIN actor=%s action=resend order=%s result=%s",
+                    update.effective_user.id,oid,result)
+                labels={"QUEUED":"درخواست ارسال ثبت شد.","PENDING":"درخواست ارسال در صف است.",
+                        "COOLDOWN":"کمی بعد دوباره تلاش کنید.","UNAVAILABLE":"ارسال در دسترس نیست."}
+                await q.edit_message_text(labels.get(result,"ارسال در دسترس نیست."),
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ بازگشت",
+                        callback_data=_PREFIX+"sub:"+oid)]]))
             elif data == "help" or data.startswith("help:"):
                 section = data.split(":", 1)[1] if ":" in data else None
                 if section is not None and section not in _HELP_SECTIONS:

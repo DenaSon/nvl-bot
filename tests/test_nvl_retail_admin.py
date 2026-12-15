@@ -43,6 +43,122 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
     def catalog(self):
         return retail.db_call(self.path,store.catalog)
 
+    def install_subscription_schema(self):
+        import nvl_retail_master_adapter as master
+        import nvl_retail_ssh_fulfillment as ssh
+        with sqlite3.connect(self.master) as conn:
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("""CREATE TABLE ssh_accounts (
+                username TEXT PRIMARY KEY,password TEXT,expire_date TEXT,creation_date TEXT,
+                users_limit INTEGER,status TEXT,agent_id INTEGER DEFAULT 0,conn_mode TEXT,
+                service_type TEXT,data_limit REAL,sub_url TEXT,host TEXT,hold_active INTEGER,
+                hold_deadline TEXT,hold_duration_days INTEGER)""")
+            conn.execute("BEGIN IMMEDIATE")
+            master.install_schema(conn)
+            ssh.install_schema(conn)
+
+    def subscription(self,uid=123,kind="ssh",status=admin._ACTIVE,hold=0,seq=1):
+        import uuid
+        import nvl_retail_fulfillment as fulfillment
+        pid=retail.db_call(self.path,store.publish_product,title="fixture",service_type=kind,
+            duration_days=0 if kind=="v2ray_vol" else 30,
+            users_limit=None if kind=="v2ray_vol" else 2,
+            quota_bytes=10*1024**3 if kind=="v2ray_vol" else None,price_toman=100000)
+        oid=str(uuid.uuid4())
+        retail.db_call(self.path,store.create_order,telegram_user_id=uid,product_id=pid,
+            order_id=oid,checkout_mode="LIVE",payment_method="RECEIPT")
+        rid=retail.db_call(self.path,receipts.submit,telegram_user_id=uid,order_id=oid,
+            file_unique_id=oid,photo=b"\xff\xd8"+oid.encode()+b"\xff\xd9")
+        retail.db_call(self.path,receipts.review,receipt_id=rid,reviewer_id=123,approve=True)
+        with retail.connect(self.path) as conn:
+            req=fulfillment._request(fulfillment._load(conn,oid,
+                fulfillment._SSH if kind=="ssh" else fulfillment._V2RAY))
+            _,ref=fulfillment._identity(req)
+            with conn:
+                conn.execute("UPDATE orders SET service_ref=?,fulfillment_state='DELIVERED' WHERE id=?",(ref,oid))
+        username=f"nvl{req.customer_id}_{seq:02d}"
+        with sqlite3.connect(self.master) as conn:
+            conn.execute("""INSERT INTO retail_core_operations
+                (operation_id,order_id,customer_id,request_json,fingerprint,state,target_ref,service_ref)
+                VALUES(?,?,?,?,?,'SUCCEEDED',?,?)""",
+                (req.operation_id,oid,req.customer_id,req.canonical_json(),req.fingerprint(),ref,ref))
+            conn.execute("""INSERT INTO ssh_accounts
+                (username,password,expire_date,creation_date,users_limit,status,agent_id,conn_mode,
+                service_type,sub_url,host,hold_active,hold_deadline,hold_duration_days)
+                VALUES(?,'fixture-secret','2030-01-30','2030-01-01',?,?,0,?,?,
+                'https://secret.test/fixture','relay1',?,'2030-01-04 00:00:00',30)""",
+                (username,req.users_limit or 0,status,"direct" if kind=="ssh" else "v2ray",kind,hold))
+            if kind=="ssh":
+                conn.execute("INSERT INTO retail_ssh_ownership VALUES(?,?,?,?,'ACTIVE')",
+                    (ref,username,req.operation_id,req.customer_id))
+            else:
+                conn.execute("""INSERT INTO retail_master_ownership
+                    (service_ref,username,backend_id,customer_id,service_type,first_operation_id,state,expiry_epoch,quota_bytes)
+                    VALUES(?,?,'backend',?,?,?,'ACTIVE',?,?)""",
+                    (ref,username,req.customer_id,kind,req.operation_id,
+                     0 if kind=="v2ray_vol" else 1896000000,req.quota_bytes or 0))
+                conn.execute("""INSERT INTO retail_marzban_execution
+                    (operation_id,customer_id,backend_id,username,service_ref,intent_json,state)
+                    VALUES(?,?,'backend',?,?,'{}','FINALIZED')""",
+                    (req.operation_id,req.customer_id,username,ref))
+        return oid,username
+
+    async def test_subscription_management_filters_and_authorization(self):
+        self.install_subscription_schema()
+        ssh_id,ssh_name=self.subscription(hold=1)
+        v2_id,v2_name=self.subscription(uid=456,kind="v2ray_vol",status=admin._INACTIVE)
+        with sqlite3.connect(self.master) as conn:
+            conn.execute("INSERT INTO ssh_accounts(username,agent_id,service_type,status) VALUES('legacy',0,'ssh',?)",(admin._ACTIVE,))
+        rows,more=admin.subscription_rows(self.master,self.path)
+        self.assertEqual({r["order_id"] for r in rows},{ssh_id,v2_id})
+        self.assertFalse(more)
+        self.assertEqual(admin.subscription_rows(self.master,self.path,kind="s",state="h")[0][0]["order_id"],ssh_id)
+        self.assertEqual(admin.subscription_rows(self.master,self.path,search="456")[0][0]["order_id"],v2_id)
+        self.assertEqual(admin.subscription_rows(self.master,self.path,search=ssh_name.upper())[0][0]["order_id"],ssh_id)
+        self.assertEqual(admin.subscription_rows(self.master,self.path,state="d")[0][0]["order_id"],v2_id)
+        for row in rows:
+            self.assertNotIn("password",row)
+            self.assertNotIn("sub_url",row)
+        self.assertLessEqual(len(admin._sub_callback("a","a",100000,"x"*32).encode()),64)
+        update=self.update(data=admin._sub_callback())
+        await self.ui.callback(update,None)
+        buttons=update.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
+        self.assertIn(admin._PREFIX+"sub:"+ssh_id,[b.callback_data for row in buttons for b in row])
+        for uid in (456,789):
+            denied=self.update(user=uid,data=admin._PREFIX+"sub:"+ssh_id)
+            await self.ui.callback(denied,None)
+            denied.callback_query.edit_message_text.assert_not_awaited()
+        update=self.update(data=admin._PREFIX+"sub:"+v2_id)
+        await self.ui.callback(update,None)
+        text=update.callback_query.edit_message_text.call_args.args[0]
+        self.assertIn("10 گیگابایت",text)
+        self.assertNotIn("fixture-secret",text)
+        self.assertNotIn("secret.test",text)
+        with sqlite3.connect(self.master) as conn:
+            conn.execute("UPDATE retail_core_operations SET fingerprint='tampered' WHERE order_id=?",(ssh_id,))
+        self.assertIsNone(admin.subscription_detail(self.master,self.path,ssh_id))
+
+    async def test_subscription_resend_only_queues_for_verified_owner(self):
+        self.install_subscription_schema()
+        oid,_=self.subscription(uid=456)
+        data=admin._PREFIX+"sr:"+oid
+        update=self.update(data=data)
+        await self.ui.callback(update,None)
+        self.assertIn("تأیید ارسال",[b.text for row in
+            update.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard for b in row])
+        with sqlite3.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM retail_redelivery").fetchone()[0],0)
+        denied=self.update(user=456,data=admin._PREFIX+"sy:"+oid)
+        await self.ui.callback(denied,None)
+        denied.callback_query.edit_message_text.assert_not_awaited()
+        update=self.update(data=admin._PREFIX+"sy:"+oid)
+        await self.ui.callback(update,None)
+        self.assertIn("ثبت شد",update.callback_query.edit_message_text.call_args.args[0])
+        with retail.connect(self.path) as conn:
+            import nvl_retail_redelivery as resend
+            pending=resend.pending(conn)
+            self.assertEqual([(r["order_id"],r["telegram_user_id"]) for r in pending],[(oid,456)])
+
     async def test_management_home_shortcut_is_superadmin_only(self):
         for kw in (dict(user=456),dict(user=789),dict(chat_type="group")):
             update=self.update(**kw)

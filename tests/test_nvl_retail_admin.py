@@ -167,6 +167,34 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(original,[b.callback_data for b in buttons])
         self.assertEqual([b.copy_text.text for b in buttons if b.copy_text],["/retail search "])
 
+    async def test_customer_management_and_usage_are_superadmin_only(self):
+        self.install_subscription_schema()
+        oid,username=self.subscription(uid=456,kind="v2ray_vol")
+        rows,_=retail.db_call(self.path,admin.customer_rows,telegram_user_id=456)
+        self.assertEqual((rows[0]["orders"],rows[0]["delivered"],rows[0]["paid"]),(1,1,100000))
+        update=self.update(data=admin._PREFIX+"user:456")
+        await self.ui.callback(update,None)
+        call=update.callback_query.edit_message_text.call_args
+        self.assertIn("100,000 تومان",call.args[0])
+        self.assertIn(admin._sub_callback(search="456"),[b.callback_data for row in
+            call.kwargs["reply_markup"].inline_keyboard for b in row])
+        update=self.update(data=admin._PREFIX+"purchases:456:0")
+        await self.ui.callback(update,None)
+        self.assertIn("100,000 تومان",update.callback_query.edit_message_text.call_args.args[0])
+        reader=SimpleNamespace(read=AsyncMock(return_value={"used":2*1024**3,"quota":10*1024**3,"expiry":0}))
+        ctx=SimpleNamespace(bot_data={"retail_admin_usage":reader})
+        data=admin._PREFIX+"usage:"+oid
+        denied=self.update(user=456,data=data)
+        await self.ui.callback(denied,ctx)
+        reader.read.assert_not_awaited()
+        update=self.update(data=data)
+        await self.ui.callback(update,ctx)
+        self.assertIn("8.00 گیگابایت",update.callback_query.edit_message_text.call_args.args[0])
+        self.assertIn("20.0٪",update.callback_query.edit_message_text.call_args.args[0])
+        reader.read.return_value=None
+        await self.ui.callback(update,ctx)
+        self.assertIn("در دسترس نیست",update.callback_query.edit_message_text.call_args.args[0])
+
     async def test_subscription_resend_only_queues_for_verified_owner(self):
         self.install_subscription_schema()
         oid,_=self.subscription(uid=456)

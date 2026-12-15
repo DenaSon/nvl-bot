@@ -92,7 +92,7 @@ def v2ray_validity_text(expiry_epoch, now_epoch):
 
 
 async def verified_v2ray_validity(worker,port,db,order,link,*,clock=time.time):
-    """Read only, and never trust the original purchased duration as live expiry."""
+    """Read-only expiry; None means the delivery binding is no longer safe."""
     try:
         req=orders._request(order)
         ref=order["service_ref"]
@@ -100,23 +100,30 @@ async def verified_v2ray_validity(worker,port,db,order,link,*,clock=time.time):
         if (worker.ready() is not True or identity is None or identity[1]!=ref
                 or port.backend_id!=worker.reader.backend_id
                 or worker._verified_link(db,req,ref)!=link):
-            return _VALIDITY_UNAVAILABLE
+            return None
         meta=worker.reader.owned_service(db,req.customer_id,ref)
         if meta is None:
-            return _VALIDITY_UNAVAILABLE
-        obs=await asyncio.wait_for(port.read(identity[0]),timeout=5)
-        if obs.kind!="PRESENT" or obs.payload.get("username")!=identity[0]:
+            return None
+        try:
+            obs=await asyncio.wait_for(port.read(identity[0]),timeout=5)
+        except Exception:
+            obs=None
+        if (worker.ready() is not True or port.backend_id!=worker.reader.backend_id
+                or worker._verified_link(db,req,ref)!=link
+                or worker.reader.owned_service(db,req.customer_id,ref)!=meta):
+            return None
+        if obs is None or obs.kind!="PRESENT" or obs.payload.get("username")!=identity[0]:
             return _VALIDITY_UNAVAILABLE
         p=obs.payload
         expiry=0 if "expire" in p and p["expire"] is None else p.get("expire")
-        if (type(expiry) is not int or expiry!=meta["expiry_epoch"]
-                or worker.ready() is not True
-                or worker._verified_link(db,req,ref)!=link
-                or worker.reader.owned_service(db,req.customer_id,ref)!=meta):
+        if type(expiry) is not int or expiry!=meta["expiry_epoch"]:
             return _VALIDITY_UNAVAILABLE
-        return v2ray_validity_text(expiry,int(clock()))
+        try:
+            return v2ray_validity_text(expiry,int(clock()))
+        except (ValueError,OverflowError,OSError):
+            return _VALIDITY_UNAVAILABLE
     except Exception:
-        return _VALIDITY_UNAVAILABLE
+        return None
 
 
 class Runtime:
@@ -157,6 +164,8 @@ class Runtime:
             extra={}
             if show_validity:
                 extra["validity_text"]=await self.validity_reader(master_db,order,payload)
+                if extra["validity_text"] is None:
+                    return False
             if self.connection_sender is None:
                 return await sender(uid,payload,**extra)
             return await self.connection_sender(uid, payload, order_id=order_id,

@@ -5,6 +5,8 @@ Retail database; the existing superadmin authority is read on every update.
 """
 import asyncio
 import logging
+import time
+import secrets
 import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -474,6 +476,10 @@ class RetailAdmin:
                             InlineKeyboardButton("کپی شناسه مالک",copy_text=CopyTextButton(text=str(row["telegram_user_id"])))])
             if row["service_type"] in fulfillment._V2RAY:
                 buttons.append([InlineKeyboardButton("📊 مصرف زنده",style="primary",callback_data=_PREFIX+"usage:"+oid)])
+                if row["fulfillment_state"]=="DELIVERED":
+                    enabling=row["status"]==_INACTIVE
+                    buttons.append([InlineKeyboardButton("فعال‌سازی" if enabling else "غیرفعال‌سازی",
+                        style="success" if enabling else "danger",callback_data=_PREFIX+("se:" if enabling else "sd:")+oid)])
             if row["status"]==_ACTIVE and row["fulfillment_state"]=="DELIVERED":
                 buttons.append([InlineKeyboardButton("📨 ارسال مجدد اطلاعات اتصال",style="primary",
                     callback_data=_PREFIX+"sr:"+oid)])
@@ -653,6 +659,46 @@ class RetailAdmin:
             elif data.startswith("purchases:"):
                 _,uid,page=data.split(":")
                 await self.purchase_screen(q,int(uid),int(page))
+            elif data.startswith(("se:","sd:")):
+                action,oid=data.split(":",1)
+                row=await asyncio.to_thread(subscription_detail,self.master_path,self.retail_path,oid)
+                target="active" if action=="se" else "disabled"
+                if (not row or row["service_type"] not in fulfillment._V2RAY
+                        or row["fulfillment_state"]!="DELIVERED"
+                        or row["status"]!=(_INACTIVE if target=="active" else _ACTIVE)):
+                    raise ValueError("unavailable status action")
+                state=getattr(context,"user_data",None)
+                if state is None or not getattr(context,"bot_data",{}).get("retail_admin_status"):
+                    await q.edit_message_text("تغییر وضعیت در دسترس نیست.",reply_markup=back())
+                    return
+                nonce=secrets.token_hex(8)
+                state["retail_status_confirm"]=(nonce,oid,target,time.monotonic()+120,update.effective_user.id)
+                label="فعال‌سازی" if target=="active" else "غیرفعال‌سازی"
+                await q.edit_message_text(f"{label} اشتراک <code>{escape(row['username'])}</code>؟",
+                    parse_mode="HTML",reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("تأیید "+label,style="success" if target=="active" else "danger",
+                            callback_data=_PREFIX+"sc:"+nonce)],
+                        [InlineKeyboardButton("انصراف",callback_data=_PREFIX+"sub:"+oid)]]))
+            elif data.startswith("sc:"):
+                nonce=data.split(":",1)[1]
+                state=getattr(context,"user_data",None)
+                pending=state.get("retail_status_confirm") if state is not None else None
+                if (not pending or pending[0]!=nonce or pending[3]<time.monotonic()
+                        or pending[4]!=update.effective_user.id):
+                    await q.edit_message_text("تأیید منقضی شده است.",reply_markup=back())
+                    return
+                state.pop("retail_status_confirm",None)
+                _,oid,target,_,actor=pending
+                manager=getattr(context,"bot_data",{}).get("retail_admin_status")
+                result=await manager.set_status(oid,target,actor,lambda:self.allowed(update)) if manager else "UNAVAILABLE"
+                if not await self.allowed(update):
+                    return
+                labels={"DONE":"وضعیت اشتراک تغییر کرد.","BUSY":"پردازش دیگری در جریان است.",
+                        "STALE":"وضعیت یا اعتبار اشتراک نیازمند بررسی است.",
+                        "HOLD":"نتیجه تغییر نامطمئن است؛ بررسی مدیر لازم است.",
+                        "UNAVAILABLE":"تغییر وضعیت در دسترس نیست."}
+                await q.edit_message_text(labels.get(result,labels["UNAVAILABLE"]),reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("↩️ اشتراک",callback_data=_PREFIX+"sub:"+oid)]]))
             elif data.startswith("usage:"):
                 oid=data.split(":",1)[1]
                 core._uuid(oid,"order_id")
@@ -675,6 +721,9 @@ class RetailAdmin:
                         [InlineKeyboardButton("کپی دستور",copy_text=CopyTextButton(text="/retail search "))],
                         [InlineKeyboardButton("↩️ اشتراک‌ها",callback_data=self.subscription_back(context))]]))
             elif data.startswith("sub:"):
+                state=getattr(context,"user_data",None)
+                if state is not None:
+                    state.pop("retail_status_confirm",None)
                 await self.subscription_screen(q,data.removeprefix("sub:"),context=context)
             elif data.startswith(("sr:","sy:")):
                 action,oid=data.split(":",1)

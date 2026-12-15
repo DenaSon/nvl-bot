@@ -215,13 +215,13 @@ class AdminStatusManager:
         if (type(expiry) is not int or type(quota) is not int or expiry!=meta["expiry_epoch"]
                 or quota!=meta["quota_bytes"] or p.get("status")!=status):
             return False
-        if status=="active":
-            used=p.get("used_traffic")
-            if expiry and expiry<=int(self.clock()):
-                return False
-            if quota and (type(used) is not int or not 0<=used<quota):
-                return False
-        return True
+        return status!="active" or self.can_activate(p,meta)
+
+    def can_activate(self,p,meta):
+        expiry,quota=meta["expiry_epoch"],meta["quota_bytes"]
+        used=p.get("used_traffic")
+        return (not expiry or expiry>int(self.clock())) and (
+            not quota or (type(used) is int and 0<=used<quota))
 
     async def set_status(self,oid,target,actor,authorize):
         core._uuid(oid,"order_id")
@@ -258,8 +258,7 @@ class AdminStatusManager:
                 try:
                     before=await asyncio.wait_for(self.port.read(username),timeout=5)
                     if (not self.matches(before,username,meta,expected)
-                            or (target=="active" and not self.matches(
-                                type(before)("PRESENT",dict(before.payload,status="active")),username,meta,"active"))
+                            or (target=="active" and not self.can_activate(before.payload,meta))
                             or not await authorize() or not self.bound(db,oid,source,owned,lease)):
                         self.release(db,lease)
                         return "STALE"

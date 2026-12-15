@@ -68,7 +68,8 @@ def selected(conn,uid,phase,types=_V2RAY):
 def claim(conn,order_id,uid,types=_V2RAY):
     with store._write(conn):
         binding=load(conn,order_id,types)
-        if not binding or binding[0]["telegram_user_id"]!=uid or binding[0]["fulfillment_state"]!="WAITING":
+        if (not binding or binding[0]["telegram_user_id"]!=uid or binding[0]["fulfillment_state"]!="WAITING"
+                or store.status_blocked(conn,binding[0]["source_order_id"])):
             return None
         if conn.execute("UPDATE orders SET fulfillment_state='RUNNING' WHERE id=? AND fulfillment_state='WAITING'",
                         (order_id,)).rowcount!=1:

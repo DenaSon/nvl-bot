@@ -1447,6 +1447,7 @@ def init_db():
             pass
 
         # V120-A — persistent read-only inventory for Marzban Main/Nodes/Public Hosts.
+        marzban_node_install.install_history_schema(conn)
         marzban_asset_discovery.install_schema(conn)
         marzban_local_health.install_schema(conn)
         marzban_regional.install_schema(conn)
@@ -10213,7 +10214,92 @@ def _mza_connection_result_text(result):
     ])
 
 
+def _mza_start_node_history(session, operation):
+    with db_conn() as conn:
+        return marzban_node_install.start_history(conn, node_id=session.node_id,
+            host=session.host, ssh_port=session.ssh_port, service_port=session.service_port,
+            api_port=session.api_port, operation=operation)
+
+
+def _mza_finish_node_history(attempt_id, report=None, **kwargs):
+    with db_conn() as conn:
+        marzban_node_install.finish_history(conn,attempt_id,report,**kwargs)
+
+
+def _mza_recorded_preflight(session, *, operation="preflight"):
+    try:
+        attempt_id=_mza_start_node_history(session,operation)
+    except Exception:
+        session.scrub_secret()
+        session.stage="PREFLIGHT_BLOCKED"
+        raise RuntimeError("installation history unavailable") from None
+    try:
+        report=marzban_node_bootstrap.run_preflight(session)
+    except Exception:
+        _mza_finish_node_history(attempt_id,failure_code="PREFLIGHT_EXCEPTION",stage="preflight")
+        raise
+    _mza_finish_node_history(attempt_id,report)
+    return report
+
+
+def _mza_recorded_install(session, *, operation="install", **kwargs):
+    from dataclasses import replace
+    try:
+        attempt_id=_mza_start_node_history(session,operation)
+    except Exception:
+        session.scrub_secret()
+        session.stage="INSTALL_FAILED"
+        return marzban_node_install.NodeInstallReport(session.node_id,session.host,session.ssh_port,
+            session.service_port,session.api_port,False,"history-start",error="Installation history unavailable")
+    try:
+        report=marzban_node_install.run_install(session,**kwargs)
+    except Exception:
+        session.scrub_secret()
+        session.stage="INSTALL_FAILED"
+        report=marzban_node_install.NodeInstallReport(session.node_id,session.host,session.ssh_port,
+            session.service_port,session.api_port,False,"install-exception",error_signals=("INSTALL_EXCEPTION",))
+    try:
+        _mza_finish_node_history(attempt_id,report)
+        return replace(report,attempt_id=attempt_id,history_saved=True)
+    except Exception:
+        log.error("MARZBAN_NODE_HISTORY_FINALIZE_FAILED id=%s",attempt_id)
+        return replace(report,attempt_id=attempt_id,history_saved=False)
+
+
+def _mza_record_blocked_install(session, operation, reason, stage):
+    try:
+        attempt_id=_mza_start_node_history(session,operation)
+        _mza_finish_node_history(attempt_id,failure_code=reason,stage=stage)
+    except Exception:
+        log.error("MARZBAN_NODE_HISTORY_BLOCKED_RECORD_FAILED node_id=%s",session.node_id)
+
+
+def _mza_node_history_text(rows):
+    lines=["📋 <b>سوابق نصب و اتصال نود</b>", "زمان‌ها: UTC"]
+    if not rows:
+        lines.append("هنوز سابقه‌ای ثبت نشده است.")
+    for row in rows:
+        evidence=row["evidence"]
+        lines.extend(["", f"<b>#{row['id']} · {esc(row['operation'])} · {esc(row['state'])}</b>",
+            f"<code>{esc(row['started_at'])}</code> · <code>{esc(row['host'])}</code>",
+            f"مرحله: <code>{esc(row['stage'])}</code>"])
+        if row["state"]=="RUNNING":
+            lines.append("نتیجه هنوز ثبت نشده؛ در صورت توقف پردازش نیازمند بررسی است.")
+        if evidence.get("panel_reason"):
+            lines.append(f"مرزبان: <code>{esc(evidence['panel_reason'])}</code>")
+        if evidence.get("xray") or evidence.get("panel_xray"):
+            lines.append(f"Xray: <code>{esc(evidence.get('xray') or evidence.get('panel_xray'))}</code>")
+        if evidence.get("exit_code") is not None:
+            lines.append(f"Exit: <code>{evidence['exit_code']}</code>")
+        if evidence.get("codes"):
+            lines.append("شواهد: <code>"+esc(", ".join(evidence["codes"][:6]))+"</code>")
+    return "\n".join(lines)
+
+
 def _mza_node_install_result_text(report, node=None):
+    tracking = (f"\nشناسه پیگیری: <code>#{report.attempt_id}</code>" if report.attempt_id else "")
+    if report.attempt_id and not report.history_saved:
+        tracking += "\n⚠️ ذخیره نتیجه ناموفق بود؛ سابقه شروع باقی مانده است."
     if not report.success:
         diagnostics = "\n".join("• " + esc(_MZA_REMOTE_DIAGNOSTICS[code])
             for code in report.diagnostic_codes if code in _MZA_REMOTE_DIAGNOSTICS)
@@ -10225,6 +10311,7 @@ def _mza_node_install_result_text(report, node=None):
             f"خطا  <code>{esc(report.error)}</code>\n\n"
             + (diagnostics + "\n\n" if diagnostics else "")
             + "رمز SSH از حافظه NVL پاک شد. نصب مجدد فقط روی فایل‌های NVL-managed اجازه داده می‌شود."
+            + tracking
         )
     result = report.connection
     lines = [
@@ -10250,7 +10337,7 @@ def _mza_node_install_result_text(report, node=None):
         lines.extend(["", "📋 <b>عیب‌یابی مقصد</b>"])
         lines.extend("• " + esc(_MZA_REMOTE_DIAGNOSTICS[code])
             for code in report.diagnostic_codes if code in _MZA_REMOTE_DIAGNOSTICS)
-    return "\n".join(lines)
+    return "\n".join(lines) + tracking
 
 
 _MZA_NODE_MOVE_TEXT_STATES = {
@@ -11914,6 +12001,7 @@ async def _show_marzban_node_detail(target, context, node_id):
         InlineKeyboardButton(bootstrap_label, callback_data=f"mza_nboot_{node_id}"),
         InlineKeyboardButton("📜 راه‌اندازی دستی", callback_data=f"mza_nsetup_{node_id}"),
     ])
+    kb.append([InlineKeyboardButton("📋 سوابق نصب و خطاها",callback_data=f"mza_nhistory_{node_id}")])
     kb.extend([
         [
             InlineKeyboardButton("✏️ نام", callback_data=f"mza_nedit_name_{node_id}"),
@@ -13510,8 +13598,9 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode='HTML',
             )
             report = await asyncio.to_thread(
-                marzban_node_bootstrap.run_preflight,
+                _mza_recorded_preflight,
                 session,
+                operation="move-preflight",
             )
             await status_message.edit_text(
                 _mza_node_bootstrap_report_text(report),
@@ -13606,8 +13695,9 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode='HTML',
             )
             report = await asyncio.to_thread(
-                marzban_node_install.run_install,
+                _mza_recorded_install,
                 session,
+                operation="move-install",
                 certificate=str(settings_payload.get("certificate") or ""),
             )
             if not report.success:
@@ -13815,7 +13905,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         future.cancel()
 
             report = await asyncio.to_thread(
-                marzban_node_install.run_install,
+                _mza_recorded_install,
                 session,
                 certificate=certificate,
                 verify_connection=verify_connection,
@@ -13879,7 +13969,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         try:
             report = await asyncio.to_thread(
-                marzban_node_bootstrap.run_preflight,
+                _mza_recorded_preflight,
                 session,
             )
             await status_message.edit_text(
@@ -19844,6 +19934,19 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton("❌ لغو", callback_data=f"mza_nboot_cancel_{node_id}")],
             ]),
         )
+        return
+
+    elif d.startswith('mza_nhistory_'):
+        try:
+            node_id=marzban_admin.normalize_node_id(d[len("mza_nhistory_"):])
+            def read_history():
+                with db_conn() as conn:
+                    return marzban_node_install.recent_history(conn,node_id,limit=5)
+            rows=await asyncio.to_thread(read_history)
+            message=_mza_node_history_text(rows)
+        except Exception:
+            message="دریافت سوابق نصب ناموفق بود."
+        await _mza_render(query,message,[[InlineKeyboardButton("↩️ جزئیات نود",callback_data=f"mza_node_{node_id}")]])
         return
 
     elif d.startswith('mza_nsetup_'):

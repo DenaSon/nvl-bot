@@ -13661,6 +13661,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if stale:
                 session.scrub_secret()
                 session.stage = "INSTALL_FAILED"
+                await asyncio.to_thread(_mza_record_blocked_install,session,"move-install","DESTINATION_CHANGED","destination-check")
                 await context.bot.send_message(
                     chat_id=chat_id,
                     text=(
@@ -13673,6 +13674,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not ok_settings or not isinstance(settings_payload, dict):
                 session.scrub_secret()
                 session.stage = "INSTALL_FAILED"
+                await asyncio.to_thread(_mza_record_blocked_install,session,"move-install","CERTIFICATE_UNAVAILABLE","certificate")
                 await context.bot.send_message(
                     chat_id=chat_id,
                     text=(
@@ -13810,6 +13812,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception as exc:
                 session.scrub_secret()
                 session.stage = "INSTALL_FAILED"
+                await asyncio.to_thread(_mza_record_blocked_install,session,"install","PANEL_UNAVAILABLE","panel-precheck")
                 await context.bot.send_message(
                     chat_id=chat_id,
                     text=(
@@ -13842,6 +13845,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if stale:
                 session.scrub_secret()
                 session.stage = "INSTALL_FAILED"
+                await asyncio.to_thread(_mza_record_blocked_install,session,"install","DESTINATION_CHANGED","destination-check")
                 await context.bot.send_message(
                     chat_id=chat_id,
                     text=(
@@ -13858,6 +13862,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not ok_settings or not isinstance(settings_payload, dict):
                 session.scrub_secret()
                 session.stage = "INSTALL_FAILED"
+                await asyncio.to_thread(_mza_record_blocked_install,session,"install","CERTIFICATE_UNAVAILABLE","certificate")
                 await context.bot.send_message(
                     chat_id=chat_id,
                     text=(
@@ -20733,9 +20738,29 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         expected = (node.get("address"), node.get("port"), node.get("api_port"))
         await query.edit_message_text("⏳ در حال بررسی و اتصال مجدد نود به مرزبان...")
-        result = await _mza_wait_node_connected(service, node_id, expected=expected, force_reconnect=True)
+        def start_reconnect_history():
+            with db_conn() as conn:
+                return marzban_node_install.start_history(conn,node_id=node_id,host=expected[0],
+                    ssh_port=22,service_port=expected[1],api_port=expected[2],operation="reconnect")
+        try:
+            attempt_id=await asyncio.to_thread(start_reconnect_history)
+        except Exception:
+            await query.edit_message_text("ثبت سابقه اتصال ممکن نیست؛ عملیات متوقف شد.")
+            return
+        try:
+            result = await _mza_wait_node_connected(service, node_id, expected=expected, force_reconnect=True)
+        except Exception:
+            await asyncio.to_thread(_mza_finish_node_history,attempt_id,failure_code="RECONNECT_EXCEPTION",stage="panel-connect")
+            await query.edit_message_text(f"اتصال مجدد ناموفق بود. شناسه پیگیری: #{attempt_id}")
+            return
+        tracking=f"\nشناسه پیگیری: <code>#{attempt_id}</code>"
+        try:
+            await asyncio.to_thread(_mza_finish_node_history,attempt_id,result)
+        except Exception:
+            log.error("MARZBAN_NODE_HISTORY_FINALIZE_FAILED id=%s",attempt_id)
+            tracking+="\n⚠️ ذخیره نتیجه ناموفق بود."
         await query.edit_message_text(
-            _mza_connection_result_text(result),
+            _mza_connection_result_text(result)+tracking,
             parse_mode='HTML',
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔄 تلاش مجدد اتصال", callback_data=f"mza_nreconnect_{node_id}")],

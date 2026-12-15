@@ -381,6 +381,8 @@ class ConnectionSenderTests(unittest.IsolatedAsyncioTestCase):
             worker=worker,port=port,ready=lambda:True,guard=lambda conn:None,
             lock=asyncio.Lock(),clock=lambda:1700000000)
         manager.source=Mock(return_value=source)
+        manager.reserve=Mock(return_value="fixture")
+        manager.finish_reservation=Mock()
         allowed=AsyncMock(return_value=True)
         self.assertEqual(await manager.set_status(self.oid,"disabled",123,allowed),"DONE")
         self.assertEqual(db.execute("SELECT status FROM ssh_accounts").fetchone()[0],"🔴 غیرفعال")
@@ -395,6 +397,52 @@ class ConnectionSenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(db.execute("SELECT COUNT(*) FROM nvl_shared_account_fence").fetchone()[0],1)
         self.assertEqual(await manager.set_status(self.oid,"disabled",123,allowed),"UNAVAILABLE")
         self.assertEqual(port.set_status.await_count,3)
+
+    async def test_admin_ssh_status_checks_linux_and_preserves_expiry(self):
+        import asyncio
+        import nvl_retail_ssh_changes as sshchanges
+        from types import SimpleNamespace
+        source={"id":self.oid,"service_type":"ssh"}
+        db=sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("""CREATE TABLE ssh_accounts(username TEXT PRIMARY KEY,agent_id INTEGER,
+            conn_mode TEXT,service_type TEXT,status TEXT)""")
+        db.execute("INSERT INTO ssh_accounts VALUES('nvl1_01',0,'direct','ssh','🟢 فعال')")
+        fence.install_schema(db)
+        db.commit()
+        worker=Mock()
+        worker.route.return_value="relay"
+        def owner(conn,row):
+            status=conn.execute("SELECT status FROM ssh_accounts").fetchone()[0]
+            return SimpleNamespace(username="nvl1_01",host="relay",hold=0,status=status,expiry="2099-01-01")
+        worker._owner.side_effect=owner
+        password_status="P"
+        async def read(username):
+            return sshchanges.LinuxAccount(1001,"2099-01-01",password_status)
+        async def command(*args):
+            nonlocal password_status
+            if args[2]=="usermod":
+                password_status="L" if args[3]=="-L" else "P"
+            return True,"",""
+        worker.read_account=AsyncMock(side_effect=read)
+        worker.run_cmd=AsyncMock(side_effect=command)
+        @contextmanager
+        def connection():
+            yield db
+        manager=runtime.AdminStatusManager(path="/unused",master_connection=connection,
+            worker=Mock(),ssh_worker=worker,port=Mock(),ready=lambda:True,guard=lambda conn:None,
+            lock=asyncio.Lock())
+        manager.source=Mock(return_value=source)
+        manager.reserve=Mock(return_value="fixture")
+        manager.finish_reservation=Mock()
+        allowed=AsyncMock(return_value=True)
+        self.assertEqual(await manager.set_status(self.oid,"disabled",123,allowed),"DONE")
+        worker.run_cmd.assert_any_await("sudo","-n","pkill","-u","1001")
+        self.assertEqual(password_status,"L")
+        self.assertEqual(await manager.set_status(self.oid,"active",123,allowed),"DONE")
+        self.assertEqual(password_status,"P")
+        self.assertEqual(db.execute("SELECT status FROM ssh_accounts").fetchone()[0],"🟢 فعال")
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM nvl_shared_account_fence").fetchone()[0],0)
 
     async def test_admin_usage_reader_rechecks_ownership_and_authority(self):
         from types import SimpleNamespace

@@ -1,5 +1,7 @@
-"""Short customer connection guides; static public download destinations only."""
+"""Customer connection and agency guides with an optional configured support link."""
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+from nvl_retail_store import normalize_support_username
 
 # Labels are intentionally explicit about the supported operating systems.
 GUIDES = {
@@ -48,17 +50,42 @@ GUIDES = {
     ),
 }
 
-def menu(kind=None):
+def menu(kind=None, *, applications=False, support=None):
     if kind not in (None, "ssh", "v2ray"):
         raise ValueError("invalid guide category")
     keys = ("npv",) if kind == "ssh" else ("v2box", "ng", "n") if kind == "v2ray" else tuple(GUIDES)
     rows = [[InlineKeyboardButton(GUIDES[key][0], callback_data=f"retail:guide:{key}")] for key in keys]
-    if kind is not None:
+    if kind is None:
+        if applications:
+            rows.append([InlineKeyboardButton("🤝 راهنمای نمایندگی", callback_data="retail:guide:agency")])
+        if support:
+            username = normalize_support_username(support)
+            rows.append([InlineKeyboardButton("💬 ارتباط با پشتیبانی", url="https://t.me/" + username)])
+    else:
         rows.append([InlineKeyboardButton("همه آموزش‌ها", callback_data="retail:help")])
     rows.append([InlineKeyboardButton("بازگشت به منو", callback_data="retail:home")])
     return InlineKeyboardMarkup(rows)
 
-def detail(key):
+AGENCY_TEXT = (
+    "<b>🤝 راهنمای نمایندگی نِوِل</b>\n\n"
+    "با دریافت نمایندگی می‌توانید از پنل اختصاصی، اشتراک‌های مشتریان خود را ایجاد و مدیریت کنید.\n\n"
+    "<b>مراحل دریافت نمایندگی</b>\n"
+    "۱. روی ثبت درخواست نمایندگی بزنید و شماره تماس متعلق به خودتان را ارسال کنید.\n"
+    "۲. اطلاعات درخواست و شرایط شارژ اولیه را بررسی و مراحل اعلام‌شده در بات را تکمیل کنید.\n"
+    "۳. وضعیت درخواست را از بخش پیگیری مشاهده کنید. پس از تأیید، طبق راهنمای بات وارد پنل نمایندگی شوید.\n\n"
+    "<b>شارژ و فروش</b>\n"
+    "مبلغ شارژ اولیه و شرایط جاری هنگام ثبت درخواست مشخص می‌شود. اعتبار تأییدشده برای خرید و تمدید اشتراک از پنل نمایندگی قابل استفاده است."
+)
+
+
+def detail(key, *, applications=False):
+    if key == "agency" and applications:
+        return AGENCY_TEXT, InlineKeyboardMarkup([
+            [InlineKeyboardButton("🤝 ثبت درخواست نمایندگی", style="success", callback_data="apply:begin")],
+            [InlineKeyboardButton("📋 پیگیری درخواست", callback_data="apply:status")],
+            [InlineKeyboardButton("بازگشت به راهنما", callback_data="retail:help")],
+            [InlineKeyboardButton("منوی اصلی", callback_data="retail:home")],
+        ])
     if key not in GUIDES:
         raise ValueError("unknown guide")
     _, text, downloads = GUIDES[key]

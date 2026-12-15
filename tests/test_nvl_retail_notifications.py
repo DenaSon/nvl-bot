@@ -119,6 +119,7 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
             conn.execute("DROP TABLE receipt_admin_notices")
             conn.execute("ALTER TABLE bank_receipts DROP COLUMN customer_notified_at")
             conn.execute("ALTER TABLE bank_receipts DROP COLUMN customer_attempt_at")
+            conn.execute("DROP TABLE retail_support_settings")
             conn.execute("PRAGMA user_version=4")
         with sqlite3.connect(self.path) as conn:
             store.initialize(conn)

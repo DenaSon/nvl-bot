@@ -57,7 +57,7 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         await self.ui.callback(update,None)
         root=update.callback_query.edit_message_text.call_args
         self.assertEqual(root.kwargs["parse_mode"],"HTML")
-        for section in ("plans","changes","payment"):
+        for section in ("plans","changes","payment","support"):
             data="nvlretailadmin:help:"+section
             forbidden=self.update(user=456,data=data)
             await self.ui.callback(forbidden,None)
@@ -75,6 +75,22 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
                 admin.parse_action(command.split()[1:])
             self.assertTrue(all(b.callback_data is None for b in buttons if b.copy_text))
         self.assertEqual(self.catalog(),[])
+
+    async def test_only_superadmin_can_set_or_clear_support(self):
+        for kw in (dict(user=456),dict(user=789),dict(chat_type="group")):
+            await self.command("support @ExampleSupport",**kw)
+        self.assertIsNone(retail.db_call(self.path,store.support_username))
+        await self.command("support @ExampleSupport")
+        self.assertEqual(retail.db_call(self.path,store.support_username),"ExampleSupport")
+        await self.command("support https://example.com")
+        self.assertEqual(retail.db_call(self.path,store.support_username),"ExampleSupport")
+        update=self.update(data="nvlretailadmin:help:support")
+        await self.ui.callback(update,None)
+        self.assertIn("@ExampleSupport",update.callback_query.edit_message_text.call_args.args[0])
+        await self.command("support_off",user=456)
+        self.assertEqual(retail.db_call(self.path,store.support_username),"ExampleSupport")
+        await self.command("support_off")
+        self.assertIsNone(retail.db_call(self.path,store.support_username))
 
     async def test_only_active_private_superadmin_can_add(self):
         args="add ssh 30 2 100 test"

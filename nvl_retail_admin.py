@@ -41,6 +41,11 @@ _HELP_SECTIONS = {
         ("افزایش حجم", "حجم افزوده (گیگابایت)، قیمت (تومان)", "/retail volume 20 100000"),
         ("توقف تعرفه", "شناسه تعرفه فعال", "/retail retire_change 1"),
     )),
+    "support": ("💬 راهنما و پشتیبانی", (
+        ("تنظیم پشتیبان", "نام کاربری عمومی تلگرام پشتیبان، بدون لینک؛ نمونه را جایگزین کنید.",
+         "/retail support @SupportUsername"),
+        ("حذف پشتیبان", "غیرفعال‌سازی دکمه تماس مستقیم", "/retail support_off"),
+    )),
     "payment": ("💳 تنظیمات پرداخت", (
         ("کارت بانکی", "شماره کارت واقعی (۱۶ رقم)، نام صاحب کارت؛ جای‌نگهدار را حتماً جایگزین کنید.",
          "/retail card شماره‌کارت نام‌صاحب‌کارت"),
@@ -186,6 +191,10 @@ def parse_action(args):
         core._integer(pid, "product_id")
         core._integer(price, "price_toman")
         return "price", reprice, dict(product_id=pid, price_toman=price)
+    if len(args) == 2 and args[0] == "support":
+        return "support", store.set_support_username, dict(username=store.normalize_support_username(args[1]))
+    if args == ["support_off"]:
+        return "support_off", store.clear_support_username, {}
     if len(args)>=3 and args[0]=="card":
         return "card", receipts.set_card, dict(card_number=args[1],card_holder=" ".join(args[2:]))
     if len(args) == 2 and args[0] == "retire":
@@ -228,6 +237,10 @@ class RetailAdmin:
             value = await self.call(fn, **kwargs)
             if action == "card":
                 result = "اطلاعات کارت فروشگاه ثبت شد."
+            elif action == "support":
+                result = f"پشتیبان فروشگاه ثبت شد: @{value}"
+            elif action == "support_off":
+                result = "دکمه ارتباط با پشتیبانی غیرفعال شد."
             elif action == "retire":
                 result = "فروش پلن متوقف شد." if value else "پلن فعال یافت نشد."
             elif action=="change_add":
@@ -317,6 +330,9 @@ class RetailAdmin:
                 if section is not None and section not in _HELP_SECTIONS:
                     raise ValueError("unknown help section")
                 text, markup = help_screen(section)
+                if section == "support":
+                    username = await self.call(store.support_username)
+                    text += "\n\nپشتیبان فعلی: " + ("@" + escape(username) if username else "تنظیم نشده")
                 await q.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
             elif data.startswith("inbounds:") or data.startswith("it:"):
                 manager=getattr(context,"bot_data",{}).get("retail_inbound_manager")

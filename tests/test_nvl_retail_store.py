@@ -26,6 +26,35 @@ class StoreTests(unittest.TestCase):
         store.initialize(self.db)
         self.assertEqual(store.catalog(self.db), [])
 
+    def test_support_settings_persist_and_validate(self):
+        self.assertIsNone(store.support_username(self.db))
+        for value in ("https://t.me/example", "foo?start=admin", "@ab", "@a/b", " @name\nother"):
+            with self.assertRaises(ValueError):
+                store.set_support_username(self.db, username=value)
+        self.assertIsNone(store.support_username(self.db))
+        self.assertEqual(store.set_support_username(self.db,username="@ExampleSupport"),"ExampleSupport")
+        self.assertEqual(store.support_username(self.db),"ExampleSupport")
+        self.assertEqual(store.set_support_username(self.db,username="NewSupport"),"NewSupport")
+        store.initialize(self.db)
+        self.assertEqual(store.support_username(self.db),"NewSupport")
+        self.assertTrue(store.clear_support_username(self.db))
+        self.assertIsNone(store.support_username(self.db))
+
+    def test_support_setting_upgrades_v8_only_on_explicit_write(self):
+        pid = self.publish()
+        order = self.order(pid)
+        self.db.execute("DROP TABLE retail_support_settings")
+        self.db.execute("PRAGMA user_version=8")
+        self.db.commit()
+        self.assertIsNone(store.support_username(self.db))
+        self.assertTrue(store.connection_actions_supported(self.db))
+        self.assertEqual(self.db.execute("PRAGMA user_version").fetchone()[0],8)
+        store.set_support_username(self.db,username="ExampleSupport")
+        self.assertEqual(self.db.execute("PRAGMA user_version").fetchone()[0],store.SCHEMA_VERSION)
+        self.assertEqual(store.support_username(self.db),"ExampleSupport")
+        self.assertEqual(len(store.catalog(self.db)),1)
+        self.assertEqual(len(store.customer_orders(self.db,123)),1)
+
     def test_refuse_master_db_without_mutating_it(self):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)

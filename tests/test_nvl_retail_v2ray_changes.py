@@ -89,6 +89,8 @@ class V2RayChangeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.port.calls.count("modify"),1)
         self.assertEqual(await self.process(row),"NOT_CLAIMED")
         self.assertTrue(await self.w.deliver(self.r,self.m,row["id"],123,self.send))
+        self.assertIn("مدت تمدید: 20 روز",self.sent[-1][1])
+        self.assertIn("زمان باقی‌مانده:",self.sent[-1][1])
         self.assertEqual(self.state(row),"DELIVERED")
         self.assertFalse(await self.w.deliver(self.r,self.m,row["id"],123,self.send))
         self.assertEqual(self.m.execute("SELECT COUNT(*) FROM ssh_accounts").fetchone()[0],1)

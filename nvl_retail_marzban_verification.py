@@ -26,6 +26,26 @@ def _integer(value, minimum=0, maximum=MAX_INT):
     return value
 
 
+_SECONDS_PER_DAY = 86400
+
+
+def extend_expiry(current_epoch, now_epoch, days):
+    """Fixed 24-hour periods; preserve unused time on an active subscription."""
+    _integer(current_epoch)
+    _integer(now_epoch, 1)
+    _integer(days, 1)
+    return _integer(max(current_epoch, now_epoch) + days * _SECONDS_PER_DAY)
+
+
+def remaining_days(expiry_epoch, now_epoch):
+    """Display-only ceiling; zero means expired, None means unlimited."""
+    _integer(expiry_epoch)
+    _integer(now_epoch)
+    if expiry_epoch == 0:
+        return None
+    return (max(0, expiry_epoch - now_epoch) + _SECONDS_PER_DAY - 1) // _SECONDS_PER_DAY
+
+
 @dataclass(frozen=True)
 class CreateIntent:
     """Fixed absolute values; persist these before making a POST."""
@@ -62,7 +82,7 @@ def prepare_create(request: OperationRequest, *, reserved_username,
         raise ValueError("invalid inbound tag")
     if len(set(inbound_tags)) != len(inbound_tags):
         raise ValueError("duplicate inbound tags")
-    expire = anchor_epoch + request.duration_days * 86400 if request.duration_days else 0
+    expire = extend_expiry(0, anchor_epoch, request.duration_days) if request.duration_days else 0
     _integer(expire)
     quota = request.quota_bytes if request.service_type == "v2ray_vol" else 0
     _integer(quota, 0, _MAX_QUOTA)

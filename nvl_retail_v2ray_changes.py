@@ -12,6 +12,7 @@ import nvl_retail_core_contract as core
 import nvl_retail_fulfillment as creation
 import nvl_retail_fenced_adapter as fenced
 import nvl_retail_master_adapter as master
+import nvl_retail_marzban_verification as validity
 from nvl_retail_change_execution import load, selected, claim, transition
 
 log=logging.getLogger(__name__)
@@ -51,7 +52,7 @@ class Worker:
     def _request(self,row,ref,meta):
         if row["action"]=="renew":
             expected=meta["expiry_epoch"]
-            target=max(expected,int(self.clock()))+row["duration_days"]*86400
+            target=validity.extend_expiry(expected,int(self.clock()),row["duration_days"])
             kind="expiry_epoch"
         else:
             expected=meta["quota_bytes"]
@@ -141,8 +142,19 @@ class Worker:
         if (self.ready() is not True or not binding or binding[0]["telegram_user_id"]!=uid
                 or binding[0]["fulfillment_state"]!="READY" or not self._completed(m,*binding)):
             return False
-        row,_=binding
+        row,source=binding
         message=("اشتراک شما تمدید شد." if row["action"]=="renew" else "حجم اشتراک شما افزایش یافت.")
+        if row["action"]=="renew":
+            owned=self._owner(m,source)
+            if owned is None:
+                return False
+            expiry=owned[2]["expiry_epoch"]
+            days=validity.remaining_days(expiry,int(self.clock()))
+            if days is None:
+                return False
+            message+=f"\nمدت تمدید: {row['duration_days']} روز"
+            message+=(f"\nزمان باقی‌مانده: {days} روز (گرد شده به بالا)" if days
+                      else "\nاعتبار زمانی به پایان رسیده است.")
         try:
             if await send_private(uid,message) is not True:
                 return False

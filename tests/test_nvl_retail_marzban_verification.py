@@ -39,6 +39,23 @@ def change_request(**changes):
 
 
 class VerificationTests(unittest.TestCase):
+    def test_validity_boundaries(self):
+        now=1800000000
+        expiry=m.extend_expiry(0,now,30)
+        self.assertEqual(expiry,now+30*86400)
+        self.assertEqual(m.remaining_days(expiry,now+1),30)
+        self.assertEqual(m.remaining_days(expiry,now+86400),29)
+        self.assertEqual(m.remaining_days(expiry,expiry-1),1)
+        self.assertEqual(m.remaining_days(expiry,expiry),0)
+        self.assertEqual(m.remaining_days(expiry,expiry+1),0)
+        self.assertIsNone(m.remaining_days(0,now))
+        self.assertEqual(m.extend_expiry(expiry,now,20),expiry+20*86400)
+        self.assertEqual(m.extend_expiry(now-1,now,20),now+20*86400)
+        with self.assertRaises(ValueError):
+            m.extend_expiry(0,now,0)
+        with self.assertRaises(ValueError):
+            m.remaining_days(True,now)
+
     def test_create_absolute_and_existing_note_format(self):
         x = prepare()
         self.assertEqual(x.expire, 1800000000 + 30 * 86400)

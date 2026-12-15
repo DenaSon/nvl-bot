@@ -476,10 +476,10 @@ class RetailAdmin:
                             InlineKeyboardButton("کپی شناسه مالک",copy_text=CopyTextButton(text=str(row["telegram_user_id"])))])
             if row["service_type"] in fulfillment._V2RAY:
                 buttons.append([InlineKeyboardButton("📊 مصرف زنده",style="primary",callback_data=_PREFIX+"usage:"+oid)])
-                if row["fulfillment_state"]=="DELIVERED":
-                    enabling=row["status"]==_INACTIVE
-                    buttons.append([InlineKeyboardButton("فعال‌سازی" if enabling else "غیرفعال‌سازی",
-                        style="success" if enabling else "danger",callback_data=_PREFIX+("se:" if enabling else "sd:")+oid)])
+            if row["fulfillment_state"]=="DELIVERED" and not row["hold_active"]:
+                enabling=row["status"]==_INACTIVE
+                buttons.append([InlineKeyboardButton("فعال‌سازی" if enabling else "غیرفعال‌سازی",
+                    style="success" if enabling else "danger",callback_data=_PREFIX+("se:" if enabling else "sd:")+oid)])
             if row["status"]==_ACTIVE and row["fulfillment_state"]=="DELIVERED":
                 buttons.append([InlineKeyboardButton("📨 ارسال مجدد اطلاعات اتصال",style="primary",
                     callback_data=_PREFIX+"sr:"+oid)])
@@ -663,7 +663,7 @@ class RetailAdmin:
                 action,oid=data.split(":",1)
                 row=await asyncio.to_thread(subscription_detail,self.master_path,self.retail_path,oid)
                 target="active" if action=="se" else "disabled"
-                if (not row or row["service_type"] not in fulfillment._V2RAY
+                if (not row or row["hold_active"]
                         or row["fulfillment_state"]!="DELIVERED"
                         or row["status"]!=(_INACTIVE if target=="active" else _ACTIVE)):
                     raise ValueError("unavailable status action")
@@ -696,6 +696,7 @@ class RetailAdmin:
                 labels={"DONE":"وضعیت اشتراک تغییر کرد.","BUSY":"پردازش دیگری در جریان است.",
                         "STALE":"وضعیت یا اعتبار اشتراک نیازمند بررسی است.",
                         "HOLD":"نتیجه تغییر نامطمئن است؛ بررسی مدیر لازم است.",
+                        "SESSIONS_UNKNOWN":"ورود جدید مسدود شد؛ قطع اتصال‌های قبلی تأیید نشد.",
                         "UNAVAILABLE":"تغییر وضعیت در دسترس نیست."}
                 await q.edit_message_text(labels.get(result,labels["UNAVAILABLE"]),reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("↩️ اشتراک",callback_data=_PREFIX+"sub:"+oid)]]))

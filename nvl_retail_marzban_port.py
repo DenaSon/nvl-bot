@@ -238,3 +238,11 @@ class MarzbanRetailPort:
         result = await self._request("PUT", path, json_data=changes)
         return (result.status == 200 and type(result.payload) is dict
                 and result.payload.get("username") == username)
+
+    async def set_status(self, username, status):
+        if status not in ("active","disabled"):
+            raise ValueError("unsupported status")
+        result=await self._request("PUT",_user_path(username),json_data={"status":status})
+        return (result.status==200 and type(result.payload) is dict
+                and result.payload.get("username")==username
+                and result.payload.get("status")==status)

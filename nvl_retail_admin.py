@@ -80,8 +80,8 @@ def help_screen(section=None):
 
 def menu():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📦 پلن‌های فعال", style="primary", callback_data=_PREFIX+"plans:0")],
         [InlineKeyboardButton("👥 مدیریت اشتراک‌ها", style="primary", callback_data=_PREFIX+"subs:a:a:0:")],
+        [InlineKeyboardButton("📦 پلن‌های فعال", style="primary", callback_data=_PREFIX+"plans:0")],
         [InlineKeyboardButton("📊 گزارش سفارش‌ها", style="primary", callback_data=_PREFIX+"report")],
         [InlineKeyboardButton("🧾 رسیدهای در انتظار", style="primary", callback_data=_PREFIX+"receipts")],
         [InlineKeyboardButton("🌐 پروتکل‌ها و ورودی‌ها", style="primary", callback_data=_PREFIX+"inbounds:0")],
@@ -321,9 +321,20 @@ def _sub_callback(kind="a",state="a",page=0,search=""):
     return _PREFIX+f"subs:{kind}:{state}:{page}:{search}"
 
 
+_SUB_SHORT={"ssh":"SSH","v2ray":"V2Ray","v2ray_vol":"V2Ray حجمی"}
+
+
+def subscription_status(row):
+    if row["status"]==_INACTIVE:
+        return "🔴 غیرفعال"
+    if row["hold_active"]:
+        return "⏸ رزرو شده"
+    return "🟢 فعال"
+
+
 def subscription_text(row):
     from nvl_retail_ssh_fulfillment import held_validity_display
-    status="رزرو شده" if row["hold_active"] and row["status"]==_ACTIVE else row["status"]
+    status=subscription_status(row)
     if row["service_type"]=="ssh" and row["hold_active"]:
         expiry,remaining=held_validity_display(row["hold_deadline"],row["hold_duration_days"])
         expiry+=" | "+remaining
@@ -334,17 +345,20 @@ def subscription_text(row):
         expiry=("بدون محدودیت زمانی" if epoch==0 else
                 datetime.fromtimestamp(epoch,ZoneInfo("Asia/Tehran")).strftime("%Y-%m-%d %H:%M")
                 if type(epoch) is int and epoch>0 else "نامشخص")
-    lines=[f"<b>{escape(row['username'])}</b>",
-           f"نوع: {retail._TYPES[row['service_type']]}",
-           f"مالک: {row['telegram_user_id']}",
-           f"وضعیت ثبت‌شده: {escape(status)}",
-           f"انقضای ثبت‌شده: {escape(expiry)}"]
+    lines=["<b>📋 جزئیات اشتراک</b>","",
+           f"<code>{escape(row['username'])}</code>",
+           f"{retail._TYPES[row['service_type']]} | {escape(status)}","",
+           "<b>اعتبار و ظرفیت ثبت‌شده</b>",
+           f"انقضا: {escape(expiry)}"]
     if row["quota_bytes"] is not None and row["quota_bytes"]>0:
-        lines.append(f"سقف حجم ثبت‌شده: {row['quota_bytes']/1024**3:g} گیگابایت")
+        lines.append(f"سقف حجم: {row['quota_bytes']/1024**3:g} گیگابایت")
     if row["users_limit"]:
         lines.append(f"تعداد کاربر: {row['users_limit']}")
-    lines.extend([f"سفارش: <code>{escape(row['order_id'])}</code>",
-                  f"مبلغ خرید: {row['price_toman']:,} تومان"])
+    lines.extend(["","<b>مالک و سفارش</b>",
+                  f"شناسه تلگرام: <code>{row['telegram_user_id']}</code>",
+                  f"مبلغ خرید: <b>{row['price_toman']:,}</b> تومان",
+                  f"تحویل: {'تحویل‌شده' if row['fulfillment_state']=='DELIVERED' else 'آماده تحویل'}",
+                  f"سفارش: <code>{escape(row['order_id'])}</code>"])
     return "\n".join(lines)
 
 
@@ -367,45 +381,61 @@ class RetailAdmin:
         if await self.allowed(update) and update.effective_message is not None:
             await update.effective_message.reply_text(_HOME, parse_mode="HTML", reply_markup=menu())
 
-    async def subscriptions(self, target, *, kind="a", state="a", page=0, search="", reply=False):
+    @staticmethod
+    def subscription_back(context):
+        data=getattr(context,"user_data",None)
+        return data.get("retail_subscription_back",_sub_callback()) if data is not None else _sub_callback()
+
+    async def subscriptions(self, target, *, kind="a", state="a", page=0, search="", reply=False, context=None):
         rows,more=await asyncio.to_thread(subscription_rows,self.master_path,self.retail_path,
             kind=kind,state=state,page=page,search=search)
+        data=getattr(context,"user_data",None)
+        if data is not None:
+            data["retail_subscription_back"]=_sub_callback(kind,state,page,search)
         buttons=[[InlineKeyboardButton(("✓ " if k==kind else "")+label,
+                    style="primary" if k==kind else None,
                     callback_data=_sub_callback(k,state,0,search))
                   for k,(label,_) in _SUB_TYPES.items()],
                  [InlineKeyboardButton(("✓ " if k==state else "")+label,
+                    style="primary" if k==state else None,
                     callback_data=_sub_callback(kind,k,0,search))
                   for k,label in _SUB_STATES.items()]]
         for row in rows:
-            symbol="⏸" if row["hold_active"] and row["status"]==_ACTIVE else "🟢" if row["status"]==_ACTIVE else "🔴"
-            buttons.append([InlineKeyboardButton(f"{symbol} {row['username']}",
+            symbol=subscription_status(row).split(" ",1)[0]
+            buttons.append([InlineKeyboardButton(f"{symbol} {row['username']} | {_SUB_SHORT[row['service_type']]}",
                 callback_data=_PREFIX+"sub:"+row["order_id"])])
         nav=[]
         if page:
-            nav.append(InlineKeyboardButton("قبلی",callback_data=_sub_callback(kind,state,page-1,search)))
+            nav.append(InlineKeyboardButton("◀ قبلی",callback_data=_sub_callback(kind,state,page-1,search)))
         if more:
-            nav.append(InlineKeyboardButton("بعدی",callback_data=_sub_callback(kind,state,page+1,search)))
+            nav.append(InlineKeyboardButton("بعدی ▶",callback_data=_sub_callback(kind,state,page+1,search)))
         if nav:
             buttons.append(nav)
-        buttons.append([InlineKeyboardButton("🔍 جستجو",callback_data=_PREFIX+"subsearch")])
+        actions=[InlineKeyboardButton("🔍 جستجو",style="primary",callback_data=_PREFIX+"subsearch")]
         if search:
-            buttons.append([InlineKeyboardButton("حذف جستجو",callback_data=_sub_callback(kind,state))])
-        buttons.append([InlineKeyboardButton("↩️ بازگشت",callback_data=_PREFIX+"home")])
-        text="👥 مدیریت اشتراک‌ها"
+            actions.append(InlineKeyboardButton("پاک کردن",callback_data=_sub_callback(kind,state)))
+        buttons.append(actions)
+        buttons.append([InlineKeyboardButton("↩️ فروشگاه",callback_data=_PREFIX+"home")])
+        text=("<b>👥 مدیریت اشتراک‌ها</b>\n\n"
+              f"نوع: {_SUB_TYPES[kind][0]} | وضعیت: {_SUB_STATES[state]}\n"
+              f"صفحه {page+1} · {len(rows)} اشتراک")
         if search:
-            text+=" | "+search
+            text+="\nجستجو: <code>"+escape(search)+"</code>"
         if not rows:
-            text+="\nاشتراکی یافت نشد."
+            text+="\n\nاشتراکی یافت نشد."
         send=target.reply_text if reply else target.edit_message_text
-        await send(text,reply_markup=InlineKeyboardMarkup(buttons))
+        await send(text,parse_mode="HTML",reply_markup=InlineKeyboardMarkup(buttons))
 
-    async def subscription_screen(self,q,oid):
+    async def subscription_screen(self,q,oid,context=None):
         row=await asyncio.to_thread(subscription_detail,self.master_path,self.retail_path,oid)
         buttons=[]
-        if row and row["status"]==_ACTIVE and row["fulfillment_state"]=="DELIVERED":
-            buttons.append([InlineKeyboardButton("ارسال مجدد اطلاعات اتصال",style="primary",
-                callback_data=_PREFIX+"sr:"+oid)])
-        buttons.append([InlineKeyboardButton("↩️ بازگشت",callback_data=_sub_callback())])
+        if row:
+            buttons.append([InlineKeyboardButton("کپی نام کاربری",copy_text=CopyTextButton(text=row["username"])),
+                            InlineKeyboardButton("کپی شناسه مالک",copy_text=CopyTextButton(text=str(row["telegram_user_id"])))])
+            if row["status"]==_ACTIVE and row["fulfillment_state"]=="DELIVERED":
+                buttons.append([InlineKeyboardButton("📨 ارسال مجدد اطلاعات اتصال",style="primary",
+                    callback_data=_PREFIX+"sr:"+oid)])
+        buttons.append([InlineKeyboardButton("↩️ اشتراک‌ها",callback_data=self.subscription_back(context))])
         await q.edit_message_text(subscription_text(row) if row else "اشتراک در دسترس نیست.",
             parse_mode="HTML",reply_markup=InlineKeyboardMarkup(buttons))
 
@@ -422,7 +452,7 @@ class RetailAdmin:
             if context.args[0]=="search":
                 if len(context.args)!=2 or not context.args[1]:
                     raise ValueError("invalid search")
-                await self.subscriptions(msg,search=context.args[1],reply=True)
+                await self.subscriptions(msg,search=context.args[1],reply=True,context=context)
                 return
             action, fn, kwargs = parse_action(context.args)
             value = await self.call(fn, **kwargs)
@@ -518,20 +548,24 @@ class RetailAdmin:
                 await q.edit_message_text(_HOME, parse_mode="HTML", reply_markup=menu())
             elif data.startswith("subs:"):
                 _,kind,state,page,search=data.split(":")
-                await self.subscriptions(q,kind=kind,state=state,page=int(page),search=search)
+                await self.subscriptions(q,kind=kind,state=state,page=int(page),search=search,context=context)
             elif data=="subsearch":
-                await q.edit_message_text("نام کاربری یا شناسه تلگرام: /retail search",
-                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ بازگشت",
-                        callback_data=_sub_callback())]]))
+                await q.edit_message_text("<b>🔍 جستجوی اشتراک</b>\n\n"
+                    "نام کاربری یا شناسه تلگرام را پس از دستور وارد کنید.\n"
+                    "<code>/retail search</code>",
+                    parse_mode="HTML",reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("کپی دستور",copy_text=CopyTextButton(text="/retail search "))],
+                        [InlineKeyboardButton("↩️ اشتراک‌ها",callback_data=self.subscription_back(context))]]))
             elif data.startswith("sub:"):
-                await self.subscription_screen(q,data.removeprefix("sub:"))
+                await self.subscription_screen(q,data.removeprefix("sub:"),context=context)
             elif data.startswith(("sr:","sy:")):
                 action,oid=data.split(":",1)
                 row=await asyncio.to_thread(subscription_detail,self.master_path,self.retail_path,oid)
                 if not row or row["status"]!=_ACTIVE or row["fulfillment_state"]!="DELIVERED":
                     raise ValueError("unavailable subscription")
                 if action=="sr":
-                    await q.edit_message_text("ارسال اطلاعات اتصال به مالک اشتراک؟",
+                    await q.edit_message_text(f"ارسال اطلاعات اتصال <code>{escape(row['username'])}</code> به مالک اشتراک؟",
+                        parse_mode="HTML",
                         reply_markup=InlineKeyboardMarkup([
                             [InlineKeyboardButton("تأیید ارسال",style="success",callback_data=_PREFIX+"sy:"+oid)],
                             [InlineKeyboardButton("انصراف",callback_data=_PREFIX+"sub:"+oid)]]))

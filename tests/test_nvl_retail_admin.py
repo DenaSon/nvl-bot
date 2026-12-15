@@ -138,6 +138,35 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
             conn.execute("UPDATE retail_core_operations SET fingerprint='tampered' WHERE order_id=?",(ssh_id,))
         self.assertIsNone(admin.subscription_detail(self.master,self.path,ssh_id))
 
+    async def test_subscription_polish_preserves_filter_navigation(self):
+        self.install_subscription_schema()
+        oid,username=self.subscription(uid=456)
+        ctx=SimpleNamespace(user_data={})
+        original=admin._sub_callback("s","l",0,"456")
+        update=self.update(data=original)
+        await self.ui.callback(update,ctx)
+        call=update.callback_query.edit_message_text.call_args
+        self.assertIn("صفحه 1",call.args[0])
+        self.assertIn("جستجو: <code>456</code>",call.args[0])
+        self.assertEqual(call.kwargs["parse_mode"],"HTML")
+        buttons=[b for row in call.kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertTrue(any(username in b.text and "SSH" in b.text for b in buttons))
+        self.assertEqual(ctx.user_data["retail_subscription_back"],original)
+        detail=self.update(data=admin._PREFIX+"sub:"+oid)
+        await self.ui.callback(detail,ctx)
+        call=detail.callback_query.edit_message_text.call_args
+        self.assertIn("اعتبار و ظرفیت ثبت‌شده",call.args[0])
+        self.assertIn("مالک و سفارش",call.args[0])
+        buttons=[b for row in call.kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertIn(original,[b.callback_data for b in buttons])
+        self.assertEqual([b.copy_text.text for b in buttons if b.copy_text],[username,"456"])
+        search=self.update(data=admin._PREFIX+"subsearch")
+        await self.ui.callback(search,ctx)
+        buttons=[b for row in search.callback_query.edit_message_text.call_args.kwargs[
+            "reply_markup"].inline_keyboard for b in row]
+        self.assertIn(original,[b.callback_data for b in buttons])
+        self.assertEqual([b.copy_text.text for b in buttons if b.copy_text],["/retail search "])
+
     async def test_subscription_resend_only_queues_for_verified_owner(self):
         self.install_subscription_schema()
         oid,_=self.subscription(uid=456)

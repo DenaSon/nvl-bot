@@ -6069,7 +6069,7 @@ def _generate_sales_chart_buffer():
 # ==========================================
 # 🖥 اجرای امن دستورات سیستمی (sudo/linux)
 # ==========================================
-async def run_cmd(*args, input_data: bytes = None, timeout: float = None):
+async def run_cmd(*args, input_data: bytes = None, timeout: float = None, sensitive: bool = False):
     """
     اجرای امن یک دستور سیستمی.
     🔧 نسخه اصلاح‌شده:
@@ -6097,7 +6097,7 @@ async def run_cmd(*args, input_data: bytes = None, timeout: float = None):
 
         err_txt = stderr.decode(errors='ignore').strip()
         if proc.returncode != 0:
-            log.error("دستور %s شکست خورد (کد %s): %s", args, proc.returncode, err_txt)
+            log.error("دستور %s شکست خورد (کد %s): %s", args, proc.returncode, "[redacted]" if sensitive else err_txt)
             low = err_txt.lower()
             if "a password is required" in low or "no tty present" in low or ("sudo:" in low and "password" in low):
                 return False, err_txt or "sudo برای اجرا به رمز عبور نیاز دارد.", "sudo_password"
@@ -6107,7 +6107,7 @@ async def run_cmd(*args, input_data: bytes = None, timeout: float = None):
         log.error("دستور %s یافت نشد روی سرور: %s", args, str(e))
         return False, str(e), "not_found"
     except Exception as e:
-        log.error("خطا در اجرای %s: %s", args, str(e))
+        log.error("خطا در اجرای %s: %s", args, "[redacted]" if sensitive else str(e))
         if proc is not None:
             with contextlib.suppress(Exception):
                 proc.kill()
@@ -7026,60 +7026,121 @@ async def _os_user_exists(username: str, host: str = None, port: int = 22) -> bo
         ok, _, _ = await run_cmd("id", "-u", username)
     return ok
 
+_SSH_RENEWAL_INFLIGHT = set()
+
+
+async def _probe_ssh_renewal_user(username):
+    """Return present/absent/unknown and local passwd identity, not a bool."""
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "getent", "-s", "files", "passwd", username,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, err = await asyncio.wait_for(proc.communicate(), SUBPROCESS_TIMEOUT)
+        if proc.returncode == 2 and not out.strip() and not err.strip():
+            return "absent", None
+        if proc.returncode != 0 or err.strip():
+            return "unknown", None
+        rows = out.decode("utf-8", errors="strict").splitlines()
+        if len(rows) != 1:
+            return "unknown", None
+        fields = rows[0].split(":")
+        if len(fields) != 7 or fields[0] != username:
+            return "unknown", None
+        uid, gid = int(fields[2]), int(fields[3])
+        return "present", (uid, gid, fields[5], fields[6])
+    except Exception:
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+                await proc.wait()
+        return "unknown", None
+
+
+def _ssh_renewal_pam_retryable(err, kind):
+    if kind != "other":
+        return False
+    value = (err or "").lower()
+    # One bounded retry for an explicit lock/temporary failure, never a
+    # generic PAM policy, password-quality or unknown timeout failure.
+    return any(token in value for token in (
+        "cannot lock", "unable to lock", "resource temporarily unavailable",
+        "try again later", "password file busy",
+    ))
+
+
+async def _rollback_created_ssh_renewal_user(username, identity):
+    state, current = await _probe_ssh_renewal_user(username)
+    if state == "absent":
+        return True
+    if state != "present" or identity is None or current != identity:
+        log.error("SSH_RENEWAL_ROLLBACK_UNVERIFIED account=%s", username)
+        return False
+    ok, _, _ = await run_cmd("sudo", "userdel", "-f", username)
+    state, _ = await _probe_ssh_renewal_user(username)
+    if not ok or state != "absent":
+        log.error("SSH_RENEWAL_ROLLBACK_FAILED account=%s", username)
+        return False
+    return True
+
+
 async def _ensure_ssh_linux_user_for_renewal(username: str, owner_row, new_exp_db: str):
-    """
-    Self-heal برای اکانت‌های SSH قدیمی/منقضی که رکوردشان در master_bot.db باقی مانده ولی
-    Linux user آن‌ها (مثلاً بعد از Migration/Rebuild که فقط کاربران فعال بازسازی شده‌اند)
-    دیگر وجود ندارد.
-
-    این تابع فقط هنگام تمدید صدا زده می‌شود:
-      • اگر Linux user وجود داشته باشد، هیچ تغییری نمی‌دهد.
-      • اگر وجود نداشته باشد، همان username/password/users_limit ذخیره‌شده در DB را روی
-        host واقعی اکانت بازسازی می‌کند و expiry را مستقیماً روی تاریخ تمدید جدید می‌گذارد.
-      • در شکست chpasswd، user تازه‌ساخته‌شده Rollback و حذف می‌شود.
-      • DB و کیف‌پول را دست نمی‌زند؛ ادامهٔ مسیر تمدید عادی مسئول commit نهایی است.
-
-    خروجی: (ok, err, kind, recreated)
-    """
+    """Core-local recovery. Unknown identity never authorizes account creation."""
     if not owner_row:
         return False, "اطلاعات اکانت در دیتابیس پیدا نشد.", "other", False
-
-    # Active production topology is Edge-as-Relay: Linux SSH users live on Core.
-    if await _os_user_exists(username):
+    state, identity = await _probe_ssh_renewal_user(username)
+    if state == "present":
+        if identity[0] < 1000 or identity[3] != "/bin/false":
+            log.error("SSH_RENEWAL_IDENTITY_MISMATCH account=%s", username)
+            return False, "مالکیت حساب لینوکس قابل تأیید نیست؛ بررسی مدیر لازم است.", "other", False
         return True, "", "", False
+    if state != "absent":
+        log.warning("SSH_RENEWAL_PROBE_UNKNOWN account=%s", username)
+        return False, "بررسی وجود حساب لینوکس ناموفق بود؛ هیچ حسابی ساخته نشد.", "other", False
 
     password = owner_row[0]
     users_limit = owner_row[3]
-    if not password:
-        return False, "رمز ذخیره‌شدهٔ اکانت خالی است و بازسازی امن ممکن نیست.", "other", False
-
-    log.warning(
-        "Self-heal تمدید: Linux user %s روی Core وجود ندارد؛ بازسازی از DB آغاز شد.",
-        username
-    )
-
+    if not password or any(ch in password for ch in ("\n", "\r", "\x00")):
+        return False, "رمز ذخیره‌شده برای بازسازی معتبر نیست.", "other", False
+    log.info("SSH_RENEWAL_RECREATE_START account=%s", username)
     ok_add, err_add, kind_add = await run_cmd(
-        "sudo", "useradd", "-s", "/bin/false", "-e", new_exp_db, username
-    )
+        "sudo", "useradd", "-s", "/bin/false", "-e", new_exp_db, username)
     if not ok_add:
-        # اگر بین check و useradd یک اجرای هم‌زمان کاربر را ساخته باشد، آن را شکست واقعی ندان.
-        if "already exists" not in (err_add or "").lower():
-            return False, err_add, kind_add, False
+        # Never reset a password for a user created by another operation.
+        log.warning("SSH_RENEWAL_USERADD_FAILED account=%s kind=%s", username, kind_add)
+        return False, "ساخت حساب لینوکس تأیید نشد؛ ابتدا وضعیت حساب را بررسی کنید.", kind_add, False
+    state, created_identity = await _probe_ssh_renewal_user(username)
+    if state != "present" or created_identity[0] < 1000 or created_identity[3] != "/bin/false":
+        log.error("SSH_RENEWAL_CREATED_IDENTITY_UNKNOWN account=%s", username)
+        return False, "هویت حساب تازه‌ساخته‌شده تأیید نشد؛ بررسی مدیر لازم است.", "other", False
 
-    ok_pw, err_pw, kind_pw = await run_cmd(
-        "sudo", "chpasswd", input_data=f"{username}:{password}\n".encode()
-    )
-    if not ok_pw:
-        # فقط اگر خودمان واقعاً useradd را انجام داده‌ایم Rollback حذف انجام شود؛ در حالت
-        # race/already-exists ممکن است user متعلق به اجرای دیگری باشد و نباید حذف شود.
-        if ok_add:
-            await run_cmd("sudo", "userdel", "-f", username)
-        return False, err_pw, kind_pw, False
+    for attempt in range(2):
+        state, current = await _probe_ssh_renewal_user(username)
+        if state != "present" or current != created_identity:
+            log.error("SSH_RENEWAL_IDENTITY_CHANGED account=%s", username)
+            return False, "هویت حساب هنگام بازسازی تغییر کرد؛ بررسی مدیر لازم است.", "other", False
+        ok_pw, err_pw, kind_pw = await run_cmd(
+            "sudo", "chpasswd", input_data=f"{username}:{password}\n".encode(), sensitive=True)
+        if ok_pw:
+            break
+        log.warning("SSH_RENEWAL_PAM_FAILED account=%s attempt=%s kind=%s",
+                    username, attempt+1, kind_pw)
+        if attempt == 0 and _ssh_renewal_pam_retryable(err_pw, kind_pw):
+            await asyncio.sleep(0.5)
+            continue
+        rolled_back = await _rollback_created_ssh_renewal_user(username, created_identity)
+        message = ("تنظیم رمز حساب در لینوکس ناموفق بود؛ حساب موقت حذف شد."
+                   if rolled_back else "تنظیم رمز ناموفق بود و بازگردانی تأیید نشد؛ بررسی مدیر لازم است.")
+        return False, message, "other", False
 
+    state, current = await _probe_ssh_renewal_user(username)
+    if state != "present" or current != created_identity:
+        log.error("SSH_RENEWAL_POST_PASSWORD_IDENTITY_UNKNOWN account=%s", username)
+        return False, "هویت حساب پس از تنظیم رمز تأیید نشد؛ بررسی مدیر لازم است.", "other", False
     await _sync_user_limit_file(username, users_limit)
-
-    log.warning("Self-heal تمدید: Linux user %s با موفقیت از DB بازسازی شد.", username)
+    log.info("SSH_RENEWAL_RECREATE_OK account=%s", username)
     return True, "", "", True
+
 
 async def _get_os_bot_users():
     """
@@ -28824,11 +28885,14 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not days or not un: return await query.message.reply_text("❌ تراکنش منقضی شده است.")
         if not await asyncio.to_thread(_legacy_account_mutation_allowed, un):
             return await query.edit_message_text("⛔️ حساب متعلق به فروشگاه است یا مالکیت آن قابل بررسی نیست.")
-        cur = await asyncio.to_thread(_db_get_user, un)
-        if not cur: return await query.edit_message_text("❌ این کاربر دیگر وجود ندارد.")
-        if not _can_manage_user(role, ag_id, cur[5]): return await query.message.reply_text("⛔️ شما مجاز به مدیریت این اکانت نیستید.")
-
+        if un in _SSH_RENEWAL_INFLIGHT:
+            return await query.message.reply_text("⏳ عملیات تمدید/کاهش همین حساب در حال اجراست.")
+        _SSH_RENEWAL_INFLIGHT.add(un)
         try:
+            cur = await asyncio.to_thread(_db_get_user, un)
+            if not cur: return await query.edit_message_text("❌ این کاربر دیگر وجود ندارد.")
+            if not _can_manage_user(role, ag_id, cur[5]): return await query.message.reply_text("⛔️ شما مجاز به مدیریت این اکانت نیستید.")
+            log.info("SSH_RENEWAL_START account=%s role=%s mode=%s", un, role, mode)
             cost = 0.0
             cost_dec = Decimal("0")
             if role == 'agent':
@@ -28919,6 +28983,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     safe_clear_context(context)
                     return
 
+            _recreated = False
             # Linux lifecycle is Core-local; cur.host remains endpoint/routing metadata.
 
             # 🛠 Self-heal فقط برای تمدید: بعضی اکانت‌های منقضیِ قدیمی بعد از Migration در DB
@@ -28940,6 +29005,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "sudo", "usermod", "-e", new_exp_db, un
             )
             if not ok:
+                if _recreated:
+                    lock_ok, _, _ = await run_cmd("sudo", "usermod", "-L", un)
+                    if not lock_ok:
+                        log.error("SSH_RENEWAL_RELOCK_FAILED account=%s", un)
                 await query.message.reply_text(_fmt_linux_error("تمدید اکانت" if mode == 'extend' else "کاهش تمدید اکانت", err, kind), parse_mode="HTML")
                 safe_clear_context(context); return
 
@@ -28949,7 +29018,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "sudo", "usermod", "-U", un
                 )
                 if not ok_unlock:
-                    await run_cmd("sudo", "usermod", "-e", old_exp, un)
+                    restore_ok, _, _ = await run_cmd("sudo", "usermod", "-e", old_exp, un)
+                    if _recreated or cur[4] != "🟢 فعال":
+                        lock_ok, _, _ = await run_cmd("sudo", "usermod", "-L", un)
+                        restore_ok = restore_ok and lock_ok
+                    if not restore_ok:
+                        log.error("SSH_RENEWAL_ROLLBACK_FAILED account=%s stage=unlock", un)
                     await query.message.reply_text(
                         _fmt_linux_error("بازکردن قفل اکانت در تمدید", err_unlock, kind_unlock),
                         parse_mode="HTML",
@@ -29011,11 +29085,17 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if role == 'agent' and mode == 'reduce':
                     cost = paid_delta
             except Exception:
-                if mode == 'extend' and cur[4] != "🟢 فعال":
-                    await run_cmd("sudo", "usermod", "-L", un)
+                lock_ok = True
+                if mode == 'extend' and (_recreated or cur[4] != "🟢 فعال"):
+                    lock_ok, _, _ = await run_cmd("sudo", "usermod", "-L", un)
                 log.exception("ثبت %s %s در دیتابیس شکست خورد؛ بازگردانی تاریخ انقضا روی لینوکس...", "کاهش تمدید" if mode == 'reduce' else "تمدید", un)
-                await run_cmd("sudo", "usermod", "-e", old_exp, un)  # 🔙 Rollback
-                await query.message.reply_text("❌ خطا در ثبت تغییرات در دیتابیس. تغییر روی سرور لینوکس نیز بازگردانده شد.")
+                restore_ok, _, _ = await run_cmd("sudo", "usermod", "-e", old_exp, un)
+                if lock_ok and restore_ok:
+                    message = "❌ ثبت تغییرات ناموفق بود؛ دستورات بازگردانی لینوکس موفق بودند."
+                else:
+                    log.error("SSH_RENEWAL_ROLLBACK_FAILED account=%s stage=commit", un)
+                    message = "❌ ثبت تغییرات ناموفق بود و بازگردانی کامل تأیید نشد؛ بررسی مدیر لازم است."
+                await query.message.reply_text(message)
                 safe_clear_context(context); return
 
             if role == 'agent':
@@ -29053,6 +29133,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             log.exception("خطای غیرمنتظره در تمدید/کاهش اکانت")
             await query.message.reply_text(f"❌ خطا در انجام عملیات:\n<code>{esc(str(e))}</code>", parse_mode="HTML")
             safe_clear_context(context)
+        finally:
+            _SSH_RENEWAL_INFLIGHT.discard(un)
 
 # 👑 پنل سوپر ادمین
     elif d == "super_admin_back" and _is_superadmin_update(update, context):

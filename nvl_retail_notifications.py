@@ -254,10 +254,13 @@ class LifecycleReminders:
         if source["service_type"]=="ssh":
             if owned.hold or owned.status not in ("🟢 فعال","🔴 غیرفعال"):
                 return None
-            actual=await asyncio.wait_for(self.ssh.read_account(owned.username),timeout=15)
-            if actual.expiry!=owned.expiry or actual.password_status!="P":
+            expiry=int(datetime.combine(date.fromisoformat(owned.expiry),day_time.min,timezone.utc).timestamp())
+            now=int(self.clock())
+            if not now-_DAY < expiry <= now+_DAY:
                 return None
-            expiry=int(datetime.combine(date.fromisoformat(actual.expiry),day_time.min,timezone.utc).timestamp())
+            actual=await asyncio.wait_for(self.ssh.read_account(owned.username),timeout=15)
+            if actual.expiry!=owned.expiry or actual.password_status!="P" or actual.uid<1000:
+                return None
             if owned.status=="🔴 غیرفعال" and expiry>int(self.clock()):
                 return None
             with self.master_connection() as conn:

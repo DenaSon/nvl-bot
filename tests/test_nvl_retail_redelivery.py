@@ -76,6 +76,8 @@ class RedeliveryTests(unittest.TestCase):
             self.db.execute("ALTER TABLE orders DROP COLUMN action")
             self.db.execute("DROP TABLE retail_change_options")
             self.db.execute("DROP TABLE retail_redelivery")
+            self.db.execute("DROP TABLE retail_lifecycle_notices")
+            self.db.execute("DROP TABLE retail_support_settings")
             self.db.execute("PRAGMA user_version=5")
         store.initialize(self.db)
         self.assertEqual(self.db.execute("PRAGMA user_version").fetchone()[0],store.SCHEMA_VERSION)
@@ -101,6 +103,8 @@ class RedeliveryTests(unittest.TestCase):
         oid=self.order()
         with self.db:
             self.db.execute("ALTER TABLE retail_redelivery DROP COLUMN request_kind")
+            self.db.execute("DROP TABLE retail_lifecycle_notices")
+            self.db.execute("DROP TABLE retail_support_settings")
             self.db.execute("PRAGMA user_version=7")
         self.assertFalse(store.connection_actions_supported(self.db))
         self.assertEqual(resend.request(self.db,telegram_user_id=123,order_id=oid,kind="QR"),"UNAVAILABLE")

@@ -81,7 +81,7 @@ def create_change_order(conn, *, telegram_user_id, source_order_id, option_id,
                 raise core.OperationConflict("change order identity conflict")
             return row
         source=_source(conn,telegram_user_id,source_order_id)
-        if source is None:
+        if source is None or store.status_blocked(conn,source_order_id):
             raise ValueError("owned delivered service unavailable")
         found=store._rows(conn,"SELECT * FROM retail_change_options WHERE id=? AND active=1",(option_id,))
         if not found or found[0]["service_type"]!=source["service_type"]:

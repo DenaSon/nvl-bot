@@ -457,10 +457,19 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
             change_worker=change_worker,send_change=send_change,
             ssh_change_worker=ssh_change_worker,
             connection_sender=ConnectionSender(bot).send if rich_delivery else None)
+        from nvl_retail_notifications import LifecycleReminders
+        reminders=LifecycleReminders(path=cfg["retail_path"],master_connection=master_connection,
+            ssh_worker=ssh_change_worker,v2ray_worker=change_worker,port=port,bot=bot,ready=ready)
         async def run():
+            task=asyncio.create_task(reminders.run())
             try:
                 await loop(runtime)
             finally:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
                 await bot.shutdown()
         app.bot_data["retail_inbound_manager"] = inbound_manager
         app.bot_data["retail_sender"] = bot

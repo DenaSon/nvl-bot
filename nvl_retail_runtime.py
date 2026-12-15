@@ -11,6 +11,7 @@ import logging
 from pathlib import Path
 import sqlite3
 import time
+import uuid
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -29,6 +30,7 @@ import nvl_retail_v2ray_changes as v2changes
 import nvl_retail_ssh_changes as sshchanges
 import nvl_retail_change_execution as change
 import nvl_retail_marzban_verification as validity
+import nvl_shared_account_fence as fence
 
 log=logging.getLogger(__name__)
 _MASTER_TABLES={"ssh_accounts","settings","host_pool","failover_operations",
@@ -169,6 +171,128 @@ class AdminUsageReader:
             if self.worker._owner(m,source)!=owned:
                 return None
         return {"used":used,"quota":quota,"expiry":expiry}
+
+
+class AdminStatusManager:
+    """Explicit, fenced status change. Uncertain writes retain their lease."""
+    _STATES={"active":"🟢 فعال","disabled":"🔴 غیرفعال"}
+
+    def __init__(self, *, path, master_connection, worker, port, ready, guard, lock,
+                 clock=time.time):
+        self.path,self.master_connection=path,master_connection
+        self.worker,self.port,self.ready,self.guard=worker,port,ready,guard
+        self.lock,self.clock=lock,clock
+
+    def source(self,oid):
+        with retail.connect(self.path) as r:
+            row=orders._load(r,oid,orders._V2RAY)
+            if not row or row["fulfillment_state"]!="DELIVERED":
+                return None
+            if r.execute("""SELECT 1 FROM orders WHERE source_order_id=?
+                AND state='PENDING_PAYMENT' AND fulfillment_state IN ('WAITING','RUNNING','READY','HOLD')
+                LIMIT 1""",(oid,)).fetchone():
+                return None
+            return row
+
+    def bound(self,db,oid,source,owned,lease=None):
+        self.guard(db)
+        return (self.ready() is True and self.port.backend_id==self.worker.reader.backend_id
+                and self.source(oid)==source and self.worker._owner(db,source)==owned
+                and (lease is None or fence.assert_held(db,lease)))
+
+    @staticmethod
+    def release(db,lease):
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            fence.release_after_finalization(db,lease)
+
+    def matches(self,obs,username,meta,status):
+        if obs.kind!="PRESENT" or obs.payload.get("username")!=username:
+            return False
+        p=obs.payload
+        expiry=0 if "expire" in p and p["expire"] is None else p.get("expire")
+        quota=0 if "data_limit" in p and p["data_limit"] is None else p.get("data_limit")
+        if (type(expiry) is not int or type(quota) is not int or expiry!=meta["expiry_epoch"]
+                or quota!=meta["quota_bytes"] or p.get("status")!=status):
+            return False
+        if status=="active":
+            used=p.get("used_traffic")
+            if expiry and expiry<=int(self.clock()):
+                return False
+            if quota and (type(used) is not int or not 0<=used<quota):
+                return False
+        return True
+
+    async def set_status(self,oid,target,actor,authorize):
+        core._uuid(oid,"order_id")
+        core._integer(actor,"actor")
+        if target not in self._STATES:
+            raise ValueError("invalid status")
+        if self.lock.locked():
+            return "BUSY"
+        async with self.lock:
+            if self.ready() is not True or not await authorize():
+                return "UNAVAILABLE"
+            source=self.source(oid)
+            if source is None:
+                return "UNAVAILABLE"
+            lease=None
+            dispatched=False
+            with self.master_connection() as db:
+                try:
+                    db.execute("BEGIN IMMEDIATE")
+                    owned=self.worker._owner(db,source)
+                    if owned is None or not self.bound(db,oid,source,owned):
+                        raise core.OperationConflict("owner unavailable")
+                    username,ref,meta=owned
+                    expected="disabled" if target=="active" else "active"
+                    if meta["status"]!=self._STATES[expected]:
+                        db.rollback()
+                        return "STALE"
+                    lease=fence.acquire_in_transaction(db,username,actor="retail",
+                        operation_id=f"status:{actor}:{target}:{uuid.uuid4().hex}")
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                    return "UNAVAILABLE"
+                try:
+                    before=await asyncio.wait_for(self.port.read(username),timeout=5)
+                    if (not self.matches(before,username,meta,expected)
+                            or (target=="active" and not self.matches(
+                                type(before)("PRESENT",dict(before.payload,status="active")),username,meta,"active"))
+                            or not await authorize() or not self.bound(db,oid,source,owned,lease)):
+                        self.release(db,lease)
+                        return "STALE"
+                    log.info("RETAIL_STATUS_DISPATCH actor=%s order=%s target=%s operation=%s",
+                             actor,oid,target,lease.operation_id)
+                    dispatched=True
+                    await asyncio.wait_for(self.port.set_status(username,target),timeout=15)
+                    after=await asyncio.wait_for(self.port.read(username),timeout=5)
+                    if not self.matches(after,username,meta,target) or not await authorize():
+                        raise RuntimeError("unverified status change")
+                    with db:
+                        db.execute("BEGIN IMMEDIATE")
+                        if not self.bound(db,oid,source,owned,lease):
+                            raise core.OperationConflict("status binding changed")
+                        changed=db.execute("""UPDATE ssh_accounts SET status=? WHERE username=?
+                            AND agent_id=0 AND conn_mode='v2ray' AND service_type=? AND status=?""",
+                            (self._STATES[target],username,source["service_type"],self._STATES[expected])).rowcount
+                        if changed!=1:
+                            raise core.OperationConflict("status compare and swap failed")
+                        fence.release_after_finalization(db,lease)
+                    log.info("RETAIL_STATUS_COMMITTED actor=%s order=%s target=%s operation=%s",
+                             actor,oid,target,lease.operation_id)
+                    return "DONE"
+                except Exception:
+                    if not dispatched:
+                        try:
+                            self.release(db,lease)
+                            return "UNAVAILABLE"
+                        except Exception:
+                            pass
+                    log.warning("RETAIL_STATUS_REQUIRES_REVIEW actor=%s order=%s operation=%s",
+                                actor,oid,lease.operation_id)
+                    return "HOLD"
 
 
 class Runtime:
@@ -585,6 +709,9 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
                 except asyncio.CancelledError:
                     pass
                 await bot.shutdown()
+        app.bot_data["retail_admin_status"] = AdminStatusManager(path=cfg["retail_path"],
+            master_connection=master_connection,worker=change_worker,port=port,ready=ready,
+            guard=guard,lock=runtime.lock)
         app.bot_data["retail_admin_usage"] = AdminUsageReader(path=cfg["retail_path"],
             master_connection=master_connection,worker=change_worker,port=port,ready=ready)
         app.bot_data["retail_inbound_manager"] = inbound_manager
@@ -596,6 +723,7 @@ async def start_stage(app, *, env, legacy_token, master_path, master_connection,
 
 
 async def stop_stage(app):
+    app.bot_data.pop("retail_admin_status", None)
     app.bot_data.pop("retail_admin_usage", None)
     app.bot_data.pop("retail_inbound_manager", None)
     app.bot_data.pop("retail_sender", None)

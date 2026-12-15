@@ -19942,6 +19942,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     elif d.startswith('mza_nhistory_'):
+        node_id=None
         try:
             node_id=marzban_admin.normalize_node_id(d[len("mza_nhistory_"):])
             def read_history():
@@ -19951,7 +19952,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             message=_mza_node_history_text(rows)
         except Exception:
             message="دریافت سوابق نصب ناموفق بود."
-        await _mza_render(query,message,[[InlineKeyboardButton("↩️ جزئیات نود",callback_data=f"mza_node_{node_id}")]])
+        await _mza_render(query,message,[[InlineKeyboardButton("↩️ جزئیات نود",callback_data=f"mza_node_{node_id}" if node_id is not None else _mza_nodes_list_callback(context))]])
         return
 
     elif d.startswith('mza_nsetup_'):
@@ -20741,7 +20742,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         def start_reconnect_history():
             with db_conn() as conn:
                 return marzban_node_install.start_history(conn,node_id=node_id,host=expected[0],
-                    ssh_port=22,service_port=expected[1],api_port=expected[2],operation="reconnect")
+                    ssh_port=None,service_port=expected[1],api_port=expected[2],operation="reconnect")
         try:
             attempt_id=await asyncio.to_thread(start_reconnect_history)
         except Exception:

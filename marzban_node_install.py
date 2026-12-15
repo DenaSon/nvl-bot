@@ -128,7 +128,7 @@ def error_signals(text):
     codes=[code for code, patterns in _ERROR_PATTERNS if any(p in low for p in patterns)]
     codes.extend(sorted(set(re.findall(r"\bXRAY_[A-Z_]+\b",text)) & _SCRIPT_SIGNALS))
     codes.extend("CURL_EXIT_"+x for x in re.findall(r"curl:\s*\((\d{1,2})\)",text))
-    codes.extend("HTTP_"+x for x in re.findall(r"(?:returned error:|HTTP(?:/\d(?:\.\d)?)?\s+|status(?: code)?[:=]\s*)([45]\d\d)\b",text,re.I))
+    codes.extend("HTTP_"+x for x in re.findall(r"(?:returned error:\s*|HTTP(?:/\d(?:\.\d)?)?\s+|status(?: code)?[:=]\s*)([45]\d\d)\b",text,re.I))
     return tuple(dict.fromkeys(codes))[:24]
 
 

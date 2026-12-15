@@ -98,14 +98,14 @@ def _matches_destination(node, expected):
 def _panel_reason(node):
     # Classify only; never persist or publish arbitrary backend error bodies.
     message = str(node.get("message") or "").lower()
-    if any(s in message for s in ("certificate", "ssl", "tls", "handshake")):
-        return "TLS_ERROR"
-    if any(s in message for s in ("connection refused", "timed out", "timeout", "no route", "unreachable")):
-        return "NETWORK_ERROR"
     if any(s in message for s in ("address already in use", "bind: address")):
         return "PORT_CONFLICT"
     if any(s in message for s in ("geoip.dat", "geosite.dat", "failed to load geosite", "failed to load geoip")):
         return "XRAY_ASSETS_ERROR"
+    if any(s in message for s in ("certificate", "ssl", "tls", "handshake")):
+        return "TLS_ERROR"
+    if any(s in message for s in ("connection refused", "timed out", "timeout", "no route", "unreachable")):
+        return "NETWORK_ERROR"
     if any(s in message for s in ("xray", "config", "failed to start", "failed to restart")):
         return "XRAY_ERROR"
     return "PANEL_ERROR"
@@ -380,14 +380,14 @@ def run_install(
         if ownership not in {"fresh", "nvl"}:
             raise NodeInstallError(stage, "existing Marzban-node files are not marked as NVL-managed; refusing to overwrite")
         managed_retry = ownership == "nvl"
-        if managed_retry and executor.run(MANAGED_MARKER_CHECK, timeout=20).exit_code != 0:
-            raise NodeInstallError(stage, "existing NVL marker is invalid; refusing to overwrite")
         existing = None
         owned_ports = frozenset()
         docker_probe = executor.run("command -v docker", timeout=20)
         if docker_probe.exit_code == 0:
             existing = _run(executor, "docker ps -a --format '{{.Names}}'", stage=stage, timeout=20)
         existing_container = existing is not None and "marzban-node" in existing.stdout.split()
+        if managed_retry and not existing_container and executor.run(MANAGED_MARKER_CHECK, timeout=20).exit_code != 0:
+            raise NodeInstallError(stage, "existing NVL marker is invalid; refusing to overwrite")
         if existing_container:
             if not managed_retry or executor.run(MANAGED_MARKER_CHECK, timeout=20).exit_code != 0:
                 raise NodeInstallError("existing-running-node", "unverified existing container; refusing mutation")
@@ -737,6 +737,9 @@ def run_install(
         else:
             failed_stage = stage
             error_text = f"{type(exc).__name__}: {exc}"
+        failure_codes = ()
+        if executor is not None and failed_stage in {"container-start","container-verify","xray-core-verify","xray-assets-verify","service-listener","existing-running-node","resume-container"}:
+            _, _, failure_codes = _remote_diagnostics(executor, session, NodeConnectionReport(reason="INSTALL_FAILED"))
         session.stage = "INSTALL_FAILED"
         session.started_at = time.time()
         return NodeInstallReport(
@@ -754,6 +757,8 @@ def run_install(
             managed_retry=managed_retry,
             observed_at=_now_text(),
             error=error_text[-1600:],
+            xray_core_version=xray_version,
+            diagnostic_codes=failure_codes,
         )
     finally:
         session.scrub_secret()

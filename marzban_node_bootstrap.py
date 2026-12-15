@@ -213,9 +213,12 @@ def require_session(chat_id: int) -> NodeBootstrapSession:
 
 def cancel_session(chat_id: int) -> None:
     with _SESSIONS_LOCK:
-        session = _SESSIONS.pop(int(chat_id), None)
-    if session is not None:
-        session.scrub_secret()
+        session = _SESSIONS.get(int(chat_id))
+        # A running remote operation cannot be cancelled by deleting UI state.
+        # Keep its ownership until the worker finishes and scrubs its secret.
+        if session is not None and not session.busy:
+            _SESSIONS.pop(int(chat_id), None)
+            session.scrub_secret()
 
 
 def set_ssh_port(session: NodeBootstrapSession, value: int | str) -> int:

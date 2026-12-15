@@ -121,6 +121,7 @@ async def verify_node_connection(service, node_id, *, expected=None, timeout=120
     last_status = "unknown"
     last_xray = ""
     last_reason = "PANEL_UNAVAILABLE"
+    last_panel_error = None
     accepted = False
     retry_at = None
 
@@ -148,6 +149,7 @@ async def verify_node_connection(service, node_id, *, expected=None, timeout=120
                     return NodeConnectionReport(last_status, last_xray, reason, attempts)
                 if last_status == "error":
                     last_reason = _panel_reason(node)
+                    last_panel_error = last_reason
                 else:
                     last_reason = "PENDING"
                 # An accepted reconnect is not replayed while connecting.
@@ -166,6 +168,8 @@ async def verify_node_connection(service, node_id, *, expected=None, timeout=120
                 await asyncio.sleep(min(max(0.01, float(interval)), remaining))
         if attempts and not accepted and last_reason == "PENDING":
             last_reason = "RECONNECT_FAILED"
+        elif last_reason == "PENDING" and last_panel_error is not None:
+            last_reason = last_panel_error
         return NodeConnectionReport(last_status, last_xray, last_reason, attempts)
     finally:
         _CONNECTING.discard(node_id)
@@ -424,6 +428,11 @@ def run_install(
             if len(parts)<2 or parts[0]!="Xray":
                 raise NodeInstallError(stage, "existing Xray core could not be verified")
             observed_version = parts[1]
+            _run(executor, "docker exec marzban-node sh -c 'test -s \"${XRAY_ASSETS_PATH:-/usr/local/share/xray}/geoip.dat\" && "
+                 "test -r \"${XRAY_ASSETS_PATH:-/usr/local/share/xray}/geoip.dat\" && "
+                 "test -s \"${XRAY_ASSETS_PATH:-/usr/local/share/xray}/geosite.dat\" && "
+                 "test -r \"${XRAY_ASSETS_PATH:-/usr/local/share/xray}/geosite.dat\"'",
+                 stage="xray-assets-verify",timeout=30)
             running = _run(executor, "docker inspect -f '{{.State.Running}}' marzban-node",stage=stage,timeout=20)
             if running.stdout.strip().lower() != "true":
                 raise NodeInstallError(stage, "existing container is not running")
@@ -666,6 +675,10 @@ def run_install(
         _run(executor, wait_command, stage=stage, timeout=45)
 
         ports = _listener_ports(executor)
+        info = inspect_managed_container(executor,session.service_port,session.api_port)
+        if info is None or info[0]!="running" or session.service_port not in info[1]:
+            raise NodeInstallError("service-listener", "new service listener ownership is unverified")
+        ports = tuple(info[1])
         image_result = executor.run(
             f"docker image inspect {image} --format '{{{{.Id}}}}'",
             timeout=30,

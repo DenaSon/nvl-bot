@@ -206,16 +206,17 @@ def plan_label(plan, *, include_price=False):
     return " | ".join(parts)
 
 
-def plan_text(plan):
+def plan_text(plan, *, historical=False):
     lines = [f"<b>{escape(plan_label(plan))}</b>", "", f"🔹 نوع: {_TYPES[plan['service_type']]}"]
     days = plan["duration_days"]
     action=plan.get("action","create")
     if action=="renew":
         lines.append(f"مدت تمدید: {days} روز")
     elif action=="create":
-        lines.append(f"اعتبار: {days} روز" if days else "اعتبار: بدون محدودیت زمانی")
+        label="مدت خریداری‌شده" if historical else "اعتبار"
+        lines.append(f"{label}: {days} روز" if days else f"{label}: بدون محدودیت زمانی")
     if plan["quota_bytes"] is not None:
-        label="حجم افزوده" if action=="add_volume" else "حجم"
+        label="حجم افزوده" if action=="add_volume" else "حجم خریداری‌شده" if historical else "حجم"
         lines.append(f"{label}: {plan['quota_bytes'] / 1024**3:g} گیگابایت")
     if plan["users_limit"] is not None:
         lines.append(f"تعداد کاربر: {plan['users_limit']}")
@@ -402,7 +403,12 @@ class RetailUI:
                     buttons.append([InlineKeyboardButton("📚 آموزش اتصال",callback_data=f"retail:help:{kind}")])
                 buttons.append([InlineKeyboardButton("📋 سفارش‌های من", style="primary",callback_data="retail:orders")])
                 buttons.append([home_button()])
-                await q.edit_message_text(plan_text(order)+"\nوضعیت: "+order_status(order)+notice,
+                historical=(order["action"]=="create" and order["fulfillment_state"]=="DELIVERED")
+                if historical:
+                    notice+="\nمدت خریداری‌شده، اعتبار باقی‌مانده فعلی نیست."
+                    if any(b.callback_data==f"retail:resend:{oid}" for row in buttons for b in row):
+                        notice+="\nبرای مشاهده اعتبار فعلی، دریافت اطلاعات اتصال را بزنید."
+                await q.edit_message_text(plan_text(order,historical=historical)+"\nوضعیت: "+order_status(order)+notice,
                     parse_mode="HTML",reply_markup=InlineKeyboardMarkup(buttons))
                 return
             if data.startswith("retail:change:"):

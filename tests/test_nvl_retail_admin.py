@@ -195,6 +195,27 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         await self.ui.callback(update,ctx)
         self.assertIn("در دسترس نیست",update.callback_query.edit_message_text.call_args.args[0])
 
+    async def test_status_confirmation_is_explicit_and_single_use(self):
+        self.install_subscription_schema()
+        oid,_=self.subscription(uid=456,kind="v2ray")
+        manager=SimpleNamespace(set_status=AsyncMock(return_value="DONE"))
+        ctx=SimpleNamespace(bot_data={"retail_admin_status":manager},user_data={})
+        update=self.update(data=admin._PREFIX+"sd:"+oid)
+        await self.ui.callback(update,ctx)
+        buttons=[b for row in update.callback_query.edit_message_text.call_args.kwargs[
+            "reply_markup"].inline_keyboard for b in row]
+        confirm=next(b.callback_data for b in buttons if b.callback_data.startswith(admin._PREFIX+"sc:"))
+        manager.set_status.assert_not_awaited()
+        denied=self.update(user=456,data=confirm)
+        await self.ui.callback(denied,ctx)
+        manager.set_status.assert_not_awaited()
+        update=self.update(data=confirm)
+        await self.ui.callback(update,ctx)
+        self.assertEqual(manager.set_status.await_args.args[:3],(oid,"disabled",123))
+        self.assertIn("تغییر کرد",update.callback_query.edit_message_text.call_args.args[0])
+        await self.ui.callback(update,ctx)
+        manager.set_status.assert_awaited_once()
+
     async def test_subscription_resend_only_queues_for_verified_owner(self):
         self.install_subscription_schema()
         oid,_=self.subscription(uid=456)

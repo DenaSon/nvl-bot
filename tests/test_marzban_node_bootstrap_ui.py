@@ -65,7 +65,10 @@ class MarzbanNodeBootstrapUITests(unittest.TestCase):
         )
         self.assertIn("await update.message.delete()", region)
         self.assertIn("marzban_node_bootstrap.set_password(session, text)", region)
-        self.assertIn("marzban_node_bootstrap.run_preflight", region)
+        self.assertIn("_mza_recorded_preflight", region)
+        wrapper = self.source.split("def _mza_recorded_preflight(", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn("marzban_node_bootstrap.run_preflight", wrapper)
+        self.assertLess(wrapper.index("_mza_start_node_history"), wrapper.index("marzban_node_bootstrap.run_preflight"))
         self.assertNotIn("user_data['password']", region)
         self.assertNotIn('user_data["password"]', region)
         self.assertIn("رمز SSH از حافظه NVL پاک شد", region)
@@ -136,7 +139,10 @@ class MarzbanNodeBootstrapUITests(unittest.TestCase):
         self.assertIn("service.get_node_settings()", region)
         self.assertIn("اطلاعات Node بعد از Preflight تغییر کرده", region)
         self.assertIn("هیچ نصب Remote شروع نشد", region)
-        self.assertIn("marzban_node_install.run_install", region)
+        self.assertIn("_mza_recorded_install", region)
+        wrapper = self.source.split("def _mza_recorded_install(", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn("marzban_node_install.run_install", wrapper)
+        self.assertLess(wrapper.index("_mza_start_node_history"), wrapper.index("marzban_node_install.run_install"))
 
     def test_phase7_api_prefetch_failure_scrubs_secret_before_remote_install(self):
         region = self._region(

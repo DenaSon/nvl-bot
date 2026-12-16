@@ -48,7 +48,7 @@ class XrayCoreBootstrapTests(unittest.TestCase):
         self.assertIn("core.dgst", source)
         self.assertIn("sha256sum -c -", source)
         self.assertIn('actual="$("$stage/xray" version', source)
-        self.assertLess(source.index("sha256sum -c -"), source.index('install -m 0755 "$stage/xray"'))
+        self.assertLess(source.index("sha256sum -c -"), source.index('mv "$stage/xray" "$target"'))
         self.assertNotIn("releases/latest/download", source)
         self.assertNotIn("curl | sh", source)
         result = subprocess.run(

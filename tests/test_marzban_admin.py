@@ -1186,3 +1186,38 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+    
+class MasterRestartTests(unittest.IsolatedAsyncioTestCase):
+    def test_unconfigured_target_is_denied(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertIsNone(marzban_admin.master_restart_config())
+
+    def test_fixed_restricted_ssh_command(self):
+        from types import SimpleNamespace
+        cfg = ("192.0.2.10", "https://panel.example", "/key", "/known")
+        with patch("marzban_admin.subprocess.run", return_value=SimpleNamespace(returncode=0)) as run:
+            self.assertTrue(marzban_admin.run_master_restart(cfg))
+            args = run.call_args.args[0]
+            self.assertEqual(args[-2:], ["nvl-restart@192.0.2.10", "restart-marzban"])
+            self.assertIn("StrictHostKeyChecking=yes", args)
+            self.assertIn("UserKnownHostsFile=/known", args)
+            self.assertNotIn("shell", run.call_args.kwargs)
+        with patch("marzban_admin.subprocess.run", side_effect=marzban_admin.subprocess.TimeoutExpired("ssh", 45)):
+            self.assertFalse(marzban_admin.run_master_restart(cfg))
+
+    async def test_health_checks_enabled_nodes(self):
+        from types import SimpleNamespace
+        service = SimpleNamespace(
+            get_nodes=AsyncMock(side_effect=[
+                (True, [{"id": 7, "status": "connected"}, {"id": 10, "status": "connecting"}, {"id": 11, "status": "disabled"}]),
+                (True, [{"id": 7, "status": "connected"}, {"id": 10, "status": "connecting"}]),
+                (True, [{"id": 7, "status": "connected"}, {"id": 10, "status": "connected"}]),
+            ]),
+            get_system_stats=AsyncMock(return_value=(True, {})),
+        )
+        ids = await marzban_admin.master_restart_snapshot(service)
+        self.assertEqual(ids, {7, 10})
+        api_ok, states = await marzban_admin.verify_master_restart(service, ids, timeout=1, interval=.01)
+        self.assertTrue(api_ok)
+        self.assertEqual(states[10], "connected")
+        self.assertEqual(service.get_system_stats.await_count, 2)

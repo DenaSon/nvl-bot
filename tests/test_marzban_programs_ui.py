@@ -37,6 +37,17 @@ class MarzbanProgramsUITests(unittest.TestCase):
         self.assertNotIn('callback_data="apps_cz_home"', region)
         self.assertNotIn('callback_data="hpeg_status"', region)
 
+    def test_restart_requires_private_superadmin_and_confirmation(self):
+        region = self._region("async def _mza_master_restart_action", "_MIGRATION_INPUT_STATES =")
+        self.assertIn("_is_superadmin_update(update, context)", region)
+        self.assertIn('context.user_data.pop("mza_master_restart_confirm", None)', region)
+        self.assertIn("pending[1] > 120", region)
+        self.assertIn("config != pending[2]", region)
+        self.assertIn("_mza_master_restart_lock", region)
+        self.assertIn("verify_master_restart", region)
+        self.assertIn('callback_data="apps_marzban_restart"', self.source)
+        self.assertIn("if _is_superadmin_identity(target):", self.source)
+
     def test_v2ray_dashboard_no_longer_owns_nodes_or_hosts(self):
         region = self._region(
             "async def _show_marzban_admin_dashboard",

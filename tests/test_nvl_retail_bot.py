@@ -122,7 +122,7 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.args[0],bot.WELCOME)
         self.assertEqual(call.kwargs["parse_mode"],"HTML")
         buttons=[b for row in call.kwargs["reply_markup"].inline_keyboard for b in row]
-        self.assertEqual([b.text for b in buttons],["🛒 خرید اشتراک","📦 اشتراک‌های من","📋 سفارش‌های من","📚 راهنما"])
+        self.assertEqual([b.text for b in buttons],["🛒 خرید اشتراک","📦 اشتراک‌های من","📋 سفارش‌های من","📚 راهنما و پشتیبانی"])
         self.assertEqual([b.callback_data for b in buttons],
                          ["retail:catalog","retail:services","retail:orders","retail:help"])
         self.assertEqual([b.style for b in buttons],["success","primary","primary",None])

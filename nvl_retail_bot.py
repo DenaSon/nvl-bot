@@ -80,7 +80,7 @@ def menu(*, applications=False):
          InlineKeyboardButton("📋 سفارش‌های من", style="primary", callback_data="retail:orders")],
         *([[InlineKeyboardButton("🤝 درخواست نمایندگی", callback_data="apply:begin"),
             InlineKeyboardButton("پیگیری درخواست", callback_data="apply:status")]] if applications else []),
-        [InlineKeyboardButton("📚 راهنما", callback_data="retail:help")],
+        [InlineKeyboardButton("📚 راهنما و پشتیبانی", callback_data="retail:help")],
     ])
 
 

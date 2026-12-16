@@ -18,6 +18,8 @@ import hashlib
 import ipaddress
 import json
 import math
+import os
+import subprocess
 import re
 import socket
 import time
@@ -28,6 +30,76 @@ import v2ray_engine
 
 
 ApiResult = Tuple[bool, Any]
+
+# Explicitly configured, restricted SSH transport. Never derive SSH targets
+# from a public panel URL or accept commands from Telegram.
+def master_restart_config():
+    host = os.environ.get("NVL_MARZBAN_RESTART_HOST", "").strip()
+    panel = os.environ.get("NVL_MARZBAN_RESTART_PANEL_URL", "").strip().rstrip("/")
+    key = os.environ.get("NVL_MARZBAN_RESTART_KEY", "").strip()
+    known = os.environ.get("NVL_MARZBAN_RESTART_KNOWN_HOSTS", "").strip()
+    try:
+        ipaddress.IPv4Address(host)
+    except ValueError:
+        return None
+    if not panel or not all(os.path.isabs(p) and os.path.isfile(p) for p in (key, known)):
+        return None
+    return (host, panel, key, known)
+
+
+def run_master_restart(config):
+    """One fixed remote verb; raw SSH output is deliberately discarded."""
+    host, _, key, known = config
+    try:
+        result = subprocess.run(
+            ["ssh", "-F", "/dev/null", "-T", "-i", key,
+             "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+             "-o", "IdentityAgent=none", "-o", "StrictHostKeyChecking=yes",
+             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UserKnownHostsFile=" + known,
+             "-o", "ConnectTimeout=10", "-o", "ClearAllForwardings=yes",
+             "nvl-restart@" + host, "restart-marzban"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=45, check=False,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+async def master_restart_snapshot(service):
+    """Return enabled node IDs only when the authoritative snapshot is valid."""
+    try:
+        ok, nodes = await asyncio.wait_for(service.get_nodes(), timeout=12)
+        if not ok or not isinstance(nodes, list):
+            return None
+        return {int(n["id"]) for n in nodes if n["status"] != "disabled"}
+    except (Exception,):
+        return None
+
+
+async def verify_master_restart(service, expected_ids, *, timeout=90, interval=3):
+    deadline = time.monotonic() + timeout
+    last = (False, None)
+    while time.monotonic() < deadline:
+        try:
+            remaining = deadline - time.monotonic()
+            stats, nodes = await asyncio.wait_for(
+                asyncio.gather(service.get_system_stats(), service.get_nodes()),
+                timeout=min(10, remaining),
+            )
+            api_ok = bool(stats[0] and isinstance(stats[1], dict))
+            if nodes[0] and isinstance(nodes[1], list):
+                statuses = {int(n["id"]): str(n["status"]) for n in nodes[1]}
+                last = (api_ok, statuses)
+                if api_ok and all(statuses.get(i) == "connected" for i in expected_ids):
+                    return last
+            else:
+                last = (api_ok, None)
+        except Exception:
+            last = (False, None)
+        await asyncio.sleep(min(interval, max(0, deadline - time.monotonic())))
+    return last
+
 
 SUBSCRIPTION_NAME_MIN_LENGTH = 2
 SUBSCRIPTION_NAME_MAX_LENGTH = 30

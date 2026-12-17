@@ -8258,12 +8258,92 @@ async def _show_admin_programs_hub(target, context):
         k2_m43_approvals.discard(actor,chat)
     text = "🧩 <b>برنامه‌ها</b>\nزیرساخت › Marzban و ابزارهای شبکه"
     active_admin_ids = await asyncio.to_thread(_db_get_admin_chat_ids)
-    markup = InlineKeyboardMarkup(_build_admin_programs_kb(
-        actor=actor, chat=chat, active_admin_ids=active_admin_ids))
+    rows = _build_admin_programs_kb(
+        actor=actor, chat=chat, active_admin_ids=active_admin_ids)
+    if _is_superadmin_identity(target):
+        rows.insert(-1, [InlineKeyboardButton("🔄 راه‌اندازی مجدد مرزبان", callback_data="apps_marzban_restart")])
+    markup = InlineKeyboardMarkup(rows)
     if hasattr(target, 'edit_message_text'):
         await target.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
     else:
         await target.reply_text(text, reply_markup=markup, parse_mode="HTML")
+
+
+# A single in-process operation and cooldown; no automatic restart.
+_mza_master_restart_lock = asyncio.Lock()
+_mza_master_restart_last = None
+
+
+async def _mza_master_restart_action(query, update, context, action):
+    global _mza_master_restart_last
+    if not _is_superadmin_update(update, context):
+        await query.message.reply_text("⛔️ دسترسی غیرمجاز.")
+        return
+    back = [[InlineKeyboardButton("↩️ برنامه‌ها", callback_data="apps_home")]]
+    config = marzban_admin.master_restart_config()
+    service = await _get_marzban_admin_service()
+    if action == "apps_marzban_restart":
+        context.user_data.pop("mza_master_restart_confirm", None)
+        if not config or config[1] != service.url:
+            await _mza_render(query, "⚠️ دسترسی SSH محدود مرزبان مرکزی تنظیم یا تأیید نشده است.", back)
+            return
+        nonce = secrets.token_hex(8)
+        context.user_data["mza_master_restart_confirm"] = (nonce, time.monotonic(), config)
+        await _mza_render(query,
+            "⚠️ <b>راه‌اندازی مجدد مرزبان مرکزی</b>\n"
+            "ممکن است اتصال کاربران موقتاً قطع شود. فقط کانتینر مرکزی راه‌اندازی مجدد خواهد شد.",
+            [[InlineKeyboardButton("تأیید راه‌اندازی مجدد", callback_data=f"apps_mzr_confirm_{nonce}")], *back])
+        return
+    pending = context.user_data.pop("mza_master_restart_confirm", None)
+    if (not pending or action != "apps_mzr_confirm_" + pending[0]
+            or time.monotonic() - pending[1] > 120 or not config
+            or config != pending[2] or config[1] != service.url):
+        await _mza_render(query, "⚠️ تأیید نامعتبر یا منقضی شده است.", back)
+        return
+    if _mza_master_restart_lock.locked():
+        await _mza_render(query, "⏳ راه‌اندازی مجدد دیگری در حال اجراست.", back)
+        return
+    async with _mza_master_restart_lock:
+        if _mza_master_restart_last is not None and time.monotonic() - _mza_master_restart_last < 180:
+            await _mza_render(query, "⚠️ برای جلوگیری از قطعی مکرر، راه‌اندازی مجدد هنوز مجاز نیست.", back)
+            return
+        expected = await marzban_admin.master_restart_snapshot(service)
+        if expected is None:
+            await _mza_render(query, "⚠️ وضعیت اولیه نودها قابل تأیید نیست؛ عملیاتی انجام نشد.", back)
+            return
+        if not _is_superadmin_update(update, context):
+            await _mza_render(query, "⛔️ دسترسی غیرمجاز.", back)
+            return
+        # Revalidate the configured target immediately before dispatch.
+        current = await _get_marzban_admin_service()
+        if marzban_admin.master_restart_config() != config or current.url != config[1]:
+            await _mza_render(query, "⚠️ مقصد تغییر کرده است؛ عملیاتی انجام نشد.", back)
+            return
+        await _mza_render(query, "⏳ راه‌اندازی مجدد و بررسی سلامت مرزبان...", back)
+        _mza_master_restart_last = time.monotonic()
+        actor = update.effective_user.id
+        log.info("MARZBAN_MASTER_RESTART_REQUEST actor=%s", actor)
+        ok = await asyncio.to_thread(marzban_admin.run_master_restart, config)
+        if not ok:
+            log.warning("MARZBAN_MASTER_RESTART_UNCONFIRMED actor=%s", actor)
+            await _mza_render(query, "⚠️ نتیجه دستور ری‌استارت تأیید نشد؛ قبل از تلاش دوباره وضعیت سرور را بررسی کنید.", back)
+            return
+        api_ok, statuses = await marzban_admin.verify_master_restart(service, expected)
+        ready = api_ok and statuses is not None and all(statuses.get(i) == "connected" for i in expected)
+        log.info("MARZBAN_MASTER_RESTART_RESULT actor=%s ready=%s", actor, ready)
+        lines = ["✅ دستور راه‌اندازی مجدد اجرا شد.",
+                 "API: " + ("سالم" if api_ok else "تأیید نشد")]
+        if statuses is None:
+            lines.append("وضعیت نودها: تأیید نشد")
+        else:
+            lines.append(f"نودهای فعال متصل: {sum(statuses.get(i) == 'connected' for i in expected)}/{len(expected)}")
+            for node_id in sorted(statuses.keys() | expected):
+                status = statuses.get(node_id, "missing")
+                if status not in {"connected", "connecting", "disabled", "error", "missing"}:
+                    status = "unknown"
+                lines.append(f"#{node_id}: {status}")
+        lines.append("✅ سلامت تأیید شد." if ready else "⚠️ سلامت کامل تأیید نشد؛ بررسی دستی لازم است.")
+        await _mza_render(query, "\n".join(lines), back)
 
 
 _MIGRATION_INPUT_STATES = {
@@ -18568,6 +18648,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if d == 'apps_home':
         context.user_data.pop("mza_nodes_origin", None)
         await _show_admin_programs_hub(query, context)
+        return
+    elif d == "apps_marzban_restart" or d.startswith("apps_mzr_confirm_"):
+        await _mza_master_restart_action(query, update, context, d)
         return
     elif d.startswith("apps_edge_manual_"):
         await _manual_edge.handle(

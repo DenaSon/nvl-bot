@@ -123,7 +123,7 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.args[0],bot.WELCOME)
         self.assertEqual(call.kwargs["parse_mode"],"HTML")
         buttons=[b for row in call.kwargs["reply_markup"].inline_keyboard for b in row]
-        self.assertEqual([b.text for b in buttons],["🛒 خرید اشتراک","📦 اشتراک‌های من","📋 سفارش‌های من","📚 راهنما"])
+        self.assertEqual([b.text for b in buttons],["🛒 خرید اشتراک","📦 اشتراک‌های من","📋 سفارش‌های من","📚 راهنما و پشتیبانی"])
         self.assertEqual([b.callback_data for b in buttons],
                          ["retail:catalog","retail:services","retail:orders","retail:help"])
         self.assertEqual([b.style for b in buttons],["success","primary","primary",None])
@@ -326,6 +326,13 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         callbacks=[b.callback_data for row in call.kwargs["reply_markup"].inline_keyboard for b in row]
         self.assertEqual(callbacks,["retail:guide:npv","retail:guide:v2box",
             "retail:guide:ng","retail:guide:n","retail:home"])
+        self.assertEqual(call.kwargs["parse_mode"], "HTML")
+        self.assertEqual(call.args[0], bot.guides.HELP_TEXT)
+        self.assertIn("چندین سرور و پروتکل اتصال", call.args[0])
+        self.assertIn("دارای آدرس IP ثابت", call.args[0])
+        self.assertIn("انتخابی مناسب، به‌ویژه برای همراه اول و اینترنت خانگی", call.args[0])
+        self.assertEqual(call.args[0].count("قابل استفاده با اپراتورهای مختلف"), 2)
+        self.assertIn("کیفیت اتصال هر سرویس ممکن است", call.args[0])
         for key in ("npv","v2box","ng","n"):
             update=self.update(f"retail:guide:{key}")
             await self.ui.callback(update,None)
@@ -336,6 +343,12 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(urls)
             self.assertTrue(all(url.startswith("https://") for url in urls))
             self.assertNotIn("ستاره",call.args[0])
+            self.assertIn("مراحل اتصال", call.args[0])
+            if key != "npv":
+                self.assertIn("سرور یا پروتکل دیگری", call.args[0])
+                self.assertIn("لینک اشتراک محرمانه است", call.args[0])
+            else:
+                self.assertIn("نکته امنیتی", call.args[0])
             self.assertEqual(self.orders(),[])
 
     async def test_live_agency_guide_reuses_existing_application_routes(self):
@@ -388,6 +401,14 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
             call=update.callback_query.edit_message_text.call_args
             callbacks=[b.callback_data for row in call.kwargs["reply_markup"].inline_keyboard for b in row]
             self.assertEqual([x for x in callbacks if x.startswith("retail:guide:")],expected)
+            self.assertEqual(call.args[0], bot.guides.intro(kind))
+            self.assertEqual(call.kwargs["parse_mode"], "HTML")
+            delivered = self.update("retail:connecthelp:"+kind)
+            await self.ui.callback(delivered, None)
+            reply = delivered.callback_query.message.reply_text.call_args
+            self.assertEqual(reply.args[0], bot.guides.intro(kind))
+            self.assertEqual(reply.kwargs["parse_mode"], "HTML")
+            self.assertEqual(reply.kwargs["reply_markup"], call.kwargs["reply_markup"])
 
     async def test_guide_invalid_key_and_private_chat(self):
         update=self.update("retail:guide:unknown")

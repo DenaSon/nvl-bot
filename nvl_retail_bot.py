@@ -81,7 +81,7 @@ def menu(*, applications=False):
          InlineKeyboardButton("📋 سفارش‌های من", style="primary", callback_data="retail:orders")],
         *([[InlineKeyboardButton("🤝 درخواست نمایندگی", callback_data="apply:begin"),
             InlineKeyboardButton("پیگیری درخواست", callback_data="apply:status")]] if applications else []),
-        [InlineKeyboardButton("📚 راهنما", callback_data="retail:help")],
+        [InlineKeyboardButton("📚 راهنما و پشتیبانی", callback_data="retail:help")],
     ])
 
 
@@ -321,9 +321,7 @@ class RetailUI:
             if data in ("retail:help","retail:help:ssh","retail:help:v2ray"):
                 kind=data.split(":")[-1] if data!="retail:help" else None
                 support = await self.read(store.support_username) if kind is None else None
-                title = "راهنما و پشتیبانی" if kind is None else "آموزش اتصال"
-                prompt = "بخش موردنظر را انتخاب کنید." if kind is None else "برنامه موردنظر را انتخاب کنید."
-                await q.edit_message_text(title + "\n\n" + prompt,
+                await q.edit_message_text(guides.intro(kind), parse_mode="HTML",
                     reply_markup=guides.menu(kind, applications=self.intake is not None, support=support))
                 return
             if data.startswith("retail:guide:"):
@@ -472,7 +470,7 @@ class RetailUI:
                 return
             if data in ("retail:connecthelp:ssh","retail:connecthelp:v2ray"):
                 kind=data.rsplit(":",1)[1]
-                await q.message.reply_text("آموزش اتصال\n\nبرنامه موردنظر را انتخاب کنید.",
+                await q.message.reply_text(guides.intro(kind), parse_mode="HTML",
                     reply_markup=guides.menu(kind))
                 return
             if data.startswith(("retail:qr:","retail:link:")):

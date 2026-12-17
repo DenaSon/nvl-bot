@@ -501,7 +501,7 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
             receipt_id = retail.db_call(
                 self.path, receipts.submit, telegram_user_id=uid, order_id=order["id"],
                 file_unique_id=order["id"],
-                photo=b"\\xff\\xd8"+order["id"].encode()+b"\\xff\\xd9")
+                photo=bytes((255, 216))+order["id"].encode()+bytes((255, 217)))
             self.assertTrue(retail.db_call(
                 self.path, receipts.review, receipt_id=receipt_id,
                 reviewer_id=123, approve=True))
@@ -534,7 +534,7 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         retail.db_call(
             self.path, receipts.submit, telegram_user_id=1003,
             order_id=pending_order["id"], file_unique_id=pending_order["id"],
-            photo=b"\\xff\\xd8"+pending_order["id"].encode()+b"\\xff\\xd9")
+            photo=bytes((255, 216))+pending_order["id"].encode()+bytes((255, 217)))
         preview_order = retail.db_call(
             self.path, store.create_order, telegram_user_id=1003,
             product_id=toman_product, order_id=str(uuid.uuid4()),

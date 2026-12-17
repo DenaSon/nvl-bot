@@ -51,6 +51,7 @@ class RetailBotTests(unittest.IsolatedAsyncioTestCase):
         ui.intake.handle = AsyncMock()
         await ui.start(update, ctx)
         ui.intake.handle.assert_awaited_once_with(update, ctx)
+        self.assertEqual(bot.db_call(self.path,store.announcement_recipients),(123,))
 
     async def test_catalog_and_plan_preview(self):
         update = self.update("retail:catalog:v2ray:0")

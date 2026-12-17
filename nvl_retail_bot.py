@@ -5,6 +5,7 @@ Legacy bot, no invoice, provisioning, Core credentials or network tasks.
 """
 import argparse
 import asyncio
+import logging
 from contextlib import contextmanager
 from html import escape
 import os
@@ -283,8 +284,14 @@ class RetailUI:
         return menu(applications=self.intake is not None)
 
     async def start(self, update, context):
-        if private_user(update) is None:
+        uid = private_user(update)
+        if uid is None:
             return
+        try:
+            await self.read(store.register_customer, telegram_user_id=uid)
+        except (sqlite3.Error, RuntimeError, OSError):
+            # A temporary registration failure must not prevent normal shopping.
+            logging.getLogger(__name__).warning("RETAIL_CUSTOMER_REGISTRATION_UNAVAILABLE")
         if context is not None:
             context.user_data.pop("receipt_order",None)
             context.user_data.pop("change_offer",None)

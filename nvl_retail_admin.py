@@ -15,8 +15,9 @@ from io import BytesIO
 from pathlib import Path
 import sqlite3
 
-from telegram import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import CallbackQueryHandler, CommandHandler
+from telegram import CopyTextButton, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import RetryAfter, TelegramError
+from telegram.ext import CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
 import nvl_retail_bot as retail
 import nvl_retail_store as store
@@ -89,6 +90,7 @@ def menu():
         [InlineKeyboardButton("🧾 رسیدهای در انتظار", style="primary", callback_data=_PREFIX+"receipts")],
         [InlineKeyboardButton("🌐 پروتکل‌ها و ورودی‌ها", style="primary", callback_data=_PREFIX+"inbounds:0")],
         [InlineKeyboardButton("⚠️ سفارش‌های نیازمند بررسی", callback_data=_PREFIX+"holds")],
+        [InlineKeyboardButton("📢 ارسال اطلاعیه", callback_data=_PREFIX+"notice")],
         [InlineKeyboardButton("⚙️ تنظیمات فروشگاه", style="primary", callback_data=_PREFIX+"help")],
     ])
 
@@ -404,10 +406,26 @@ def usage_text(usage):
     return "\n".join(lines)
 
 
+_NOTICE_DRAFT = "retail_notice_draft"
+_NOTICE_TITLE = "عنوان اطلاعیه را در پاسخ به همین پیام بفرستید."
+_NOTICE_BODY = "متن اطلاعیه را در پاسخ به همین پیام بفرستید."
+_NOTICE_TTL = 600
+
+
+class NoticeReplyFilter(filters.MessageFilter):
+    """Only consume replies to the two dedicated bot prompts, not normal admin text."""
+    def filter(self, message):
+        reply = message.reply_to_message
+        return bool(message.chat.type == "private" and message.text and reply
+                    and reply.from_user and reply.from_user.is_bot
+                    and reply.text in (_NOTICE_TITLE, _NOTICE_BODY))
+
+
 class RetailAdmin:
     def __init__(self, master_path, retail_path):
         self.master_path = master_path
         self.retail_path = retail_path
+        self.notice_running = False
 
     async def allowed(self, update):
         user, chat = update.effective_user, update.effective_chat
@@ -418,6 +436,137 @@ class RetailAdmin:
 
     async def call(self, fn, **kwargs):
         return await asyncio.to_thread(retail.db_call, self.retail_path, fn, **kwargs)
+
+    async def notice_begin(self, update, context):
+        q = update.callback_query
+        state = context.user_data
+        state.pop(_NOTICE_DRAFT, None)
+        if not context.bot_data.get("retail_sender"):
+            await q.edit_message_text("ارسال از بات فروش در دسترس نیست.", reply_markup=back())
+            return
+        if self.notice_running:
+            await q.edit_message_text("یک اطلاعیه در حال ارسال است.", reply_markup=back())
+            return
+        await q.edit_message_text("📢 ایجاد اطلاعیه جدید", reply_markup=back())
+        prompt = await q.message.reply_text(_NOTICE_TITLE, reply_markup=ForceReply())
+        state[_NOTICE_DRAFT] = dict(actor=update.effective_user.id, phase="title",
+            prompt=prompt.message_id, expires=time.monotonic()+_NOTICE_TTL)
+
+    async def notice_input(self, update, context):
+        if not await self.allowed(update):
+            return
+        msg = update.effective_message
+        state = context.user_data
+        draft = state.get(_NOTICE_DRAFT)
+        if (not draft or draft["actor"] != update.effective_user.id
+                or draft["expires"] < time.monotonic()
+                or draft["phase"] not in ("title", "body")
+                or not msg.reply_to_message
+                or msg.reply_to_message.message_id != draft["prompt"]
+                or msg.reply_to_message.from_user.id != context.bot.id):
+            await msg.reply_text("درخواست معتبر نیست؛ اطلاعیه جدید ایجاد کنید.", reply_markup=back())
+            return
+        value = (msg.text or "").strip()
+        limit = 120 if draft["phase"] == "title" else 3000
+        if (not value or len(value.encode("utf-16-le")) // 2 > limit
+                or (draft["phase"] == "title" and "\n" in value)):
+            label = _NOTICE_TITLE if draft["phase"] == "title" else _NOTICE_BODY
+            await msg.reply_text(f"متن باید بین ۱ تا {limit} نویسه باشد.")
+            prompt = await msg.reply_text(label, reply_markup=ForceReply())
+            draft["prompt"] = prompt.message_id
+            return
+        if draft["phase"] == "title":
+            prompt = await msg.reply_text(_NOTICE_BODY, reply_markup=ForceReply())
+            draft.update(title=value, phase="body", prompt=prompt.message_id)
+            return
+        try:
+            recipients = await self.call(store.announcement_recipients)
+        except (sqlite3.Error, RuntimeError, OSError):
+            state.pop(_NOTICE_DRAFT, None)
+            await msg.reply_text("دریافت مخاطبان ناموفق بود.", reply_markup=back())
+            return
+        if not recipients:
+            state.pop(_NOTICE_DRAFT, None)
+            await msg.reply_text("مخاطبی برای ارسال ثبت نشده است.", reply_markup=back())
+            return
+        if not await self.allowed(update):
+            state.pop(_NOTICE_DRAFT, None)
+            return
+        nonce = secrets.token_hex(8)
+        text = "📢 " + draft["title"] + "\n\n" + value
+        draft.update(phase="confirm", nonce=nonce, text=text, recipients=recipients,
+                     expires=time.monotonic()+_NOTICE_TTL)
+        await msg.reply_text("پیش‌نمایش اطلاعیه:\n\n" + text +
+            f"\n\nتعداد مخاطبان: {len(recipients)}",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ تأیید و ارسال", callback_data=_PREFIX+"notice_send:"+nonce)],
+                [InlineKeyboardButton("انصراف", callback_data=_PREFIX+"home")]]))
+
+    async def notice_confirm(self, update, context, nonce):
+        q = update.callback_query
+        state = context.user_data
+        draft = state.get(_NOTICE_DRAFT)
+        if (not draft or draft["phase"] != "confirm" or draft["nonce"] != nonce
+                or draft["actor"] != update.effective_user.id
+                or draft["expires"] < time.monotonic()):
+            await q.edit_message_text("تأیید نامعتبر یا منقضی شده است.", reply_markup=back())
+            return
+        sender = context.bot_data.get("retail_sender")
+        if not sender or sender.id == context.bot.id or self.notice_running:
+            await q.edit_message_text("ارسال در حال حاضر در دسترس نیست.", reply_markup=back())
+            return
+        # Consume before awaiting; replaying the confirmation cannot send twice.
+        state.pop(_NOTICE_DRAFT, None)
+        self.notice_running = True
+        try:
+            await q.edit_message_text("اطلاعیه در حال ارسال است…", reply_markup=back())
+            context.application.create_task(self.notice_deliver(
+                update, context, sender, draft["text"], draft["recipients"]), update=update)
+        except BaseException:
+            self.notice_running = False
+            raise
+
+    async def notice_deliver(self, update, context, sender, text, recipients):
+        sent = failed = 0
+        actor = update.effective_user.id
+        try:
+            for uid in recipients:
+                # Stop immediately if the actor or dedicated Retail sender is revoked.
+                if (not await self.allowed(update)
+                        or context.bot_data.get("retail_sender") is not sender):
+                    break
+                try:
+                    await sender.send_message(chat_id=uid, text=text, parse_mode=None,
+                                              disable_web_page_preview=True)
+                    sent += 1
+                except RetryAfter as exc:
+                    delay = exc.retry_after
+                    delay = delay.total_seconds() if hasattr(delay, "total_seconds") else float(delay)
+                    if delay > 60:
+                        failed += 1
+                        break
+                    await asyncio.sleep(max(0, delay)+0.1)
+                    if (not await self.allowed(update)
+                            or context.bot_data.get("retail_sender") is not sender):
+                        break
+                    try:
+                        await sender.send_message(chat_id=uid, text=text, parse_mode=None,
+                                                  disable_web_page_preview=True)
+                        sent += 1
+                    except TelegramError:
+                        failed += 1
+                except TelegramError:
+                    # Never replay ambiguous delivery/network failures.
+                    failed += 1
+                await asyncio.sleep(0.1)
+        finally:
+            self.notice_running = False
+            log.info("RETAIL_NOTICE actor=%s sent=%s failed=%s total=%s",
+                     actor, sent, failed, len(recipients))
+        if await self.allowed(update):
+            await context.bot.send_message(chat_id=actor,
+                text=f"گزارش اطلاعیه\nموفق: {sent}\nناموفق: {failed}\nارسال‌نشده: {len(recipients)-sent-failed}",
+                reply_markup=back())
 
     async def show_home(self, update):
         if await self.allowed(update) and update.effective_message is not None:
@@ -646,7 +795,13 @@ class RetailAdmin:
         data = q.data.removeprefix(_PREFIX)
         try:
             if data == "home":
+                if getattr(context, "user_data", None) is not None:
+                    context.user_data.pop(_NOTICE_DRAFT, None)
                 await q.edit_message_text(_HOME, parse_mode="HTML", reply_markup=menu())
+            elif data == "notice":
+                await self.notice_begin(update, context)
+            elif data.startswith("notice_send:"):
+                await self.notice_confirm(update, context, data.split(":", 1)[1])
             elif data.startswith("users:"):
                 await self.customers(q,page=retail.page_number(data.split(":")[1]))
             elif data=="usersearch":
@@ -867,4 +1022,6 @@ def register(app, *, master_path, retail_path):
     ui = RetailAdmin(master_path, retail_path)
     app.add_handler(CommandHandler("retail", ui.command))
     app.add_handler(CallbackQueryHandler(ui.callback, pattern=r"^nvlretailadmin:"))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & NoticeReplyFilter(),
+                                   ui.notice_input))
     return ui

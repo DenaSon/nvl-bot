@@ -444,6 +444,20 @@ def catalog(conn):
                           users_limit,price_stars,price_toman,stars_configured FROM products WHERE active=1 ORDER BY id""")
 
 
+def register_customer(conn, *, telegram_user_id):
+    """Remember a private Retail bot visitor without creating an order."""
+    core._integer(telegram_user_id, "telegram_user_id")
+    with _write(conn):
+        conn.execute("INSERT INTO customers(telegram_user_id) VALUES (?) ON CONFLICT DO NOTHING",
+                     (telegram_user_id,))
+
+
+def announcement_recipients(conn):
+    _check(conn)
+    return tuple(row[0] for row in conn.execute(
+        "SELECT telegram_user_id FROM customers ORDER BY id"))
+
+
 def create_order(conn, *, telegram_user_id, product_id, order_id, checkout_mode='PREVIEW',
                  payment_method='STARS'):
     """Use a server-issued UUID. A retry returns the original snapshot."""

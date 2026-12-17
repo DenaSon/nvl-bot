@@ -408,8 +408,58 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
             admin.register(app,master_path=self.master,retail_path=self.master)
         app.add_handler.assert_not_called()
         admin.register(app,master_path=self.master,retail_path=self.path)
-        self.assertEqual(app.add_handler.call_count,2)
+        self.assertEqual(app.add_handler.call_count,3)
 
+
+    async def test_notice_preview_confirmation_and_replay(self):
+        import asyncio
+        from telegram.error import Forbidden
+        for uid in (101, 102, 103):
+            retail.db_call(self.path, store.register_customer, telegram_user_id=uid)
+        sender=SimpleNamespace(id=77,send_message=AsyncMock(side_effect=[None, Forbidden("blocked"), None]))
+        tasks=[]
+        def schedule(coro, **kwargs):
+            tasks.append(asyncio.create_task(coro))
+        ctx=SimpleNamespace(user_data={},bot_data={"retail_sender":sender},
+            bot=SimpleNamespace(id=99,send_message=AsyncMock()),
+            application=SimpleNamespace(create_task=schedule))
+        forbidden=self.update(user=456,data="nvlretailadmin:notice")
+        await self.ui.callback(forbidden,ctx)
+        self.assertNotIn(admin._NOTICE_DRAFT,ctx.user_data)
+        start=self.update(data="nvlretailadmin:notice")
+        start.callback_query.message=SimpleNamespace(reply_text=AsyncMock(return_value=SimpleNamespace(message_id=1)))
+        await self.ui.callback(start,ctx)
+        def reply(text,mid,next_id):
+            up=self.update()
+            up.effective_message=SimpleNamespace(text=text,
+                reply_to_message=SimpleNamespace(message_id=mid,from_user=SimpleNamespace(id=99)),
+                reply_text=AsyncMock(return_value=SimpleNamespace(message_id=next_id)))
+            return up
+        await self.ui.notice_input(reply("عنوان",1,2),ctx)
+        await self.ui.notice_input(reply("متن",2,3),ctx)
+        draft=ctx.user_data[admin._NOTICE_DRAFT]
+        sender.send_message.assert_not_awaited()
+        self.assertEqual(draft["recipients"],(101,102,103))
+        confirm=self.update(data="nvlretailadmin:notice_send:"+draft["nonce"])
+        await self.ui.callback(confirm,ctx)
+        await self.ui.callback(confirm,ctx)
+        await asyncio.gather(*tasks)
+        self.assertEqual(len(tasks),1)
+        self.assertEqual(sender.send_message.await_count,3)
+        self.assertEqual(sender.send_message.await_args_list[0].kwargs["text"],"📢 عنوان\n\nمتن")
+        self.assertIn("موفق: 2",ctx.bot.send_message.await_args.kwargs["text"])
+        self.assertIn("ناموفق: 1",ctx.bot.send_message.await_args.kwargs["text"])
+
+    async def test_notice_cannot_send_using_admin_bot_or_stale_confirmation(self):
+        sender=SimpleNamespace(id=99,send_message=AsyncMock())
+        ctx=SimpleNamespace(user_data={},bot_data={"retail_sender":sender},
+            bot=SimpleNamespace(id=99,send_message=AsyncMock()))
+        await self.ui.callback(self.update(data="nvlretailadmin:notice_send:fake"),ctx)
+        ctx.user_data[admin._NOTICE_DRAFT]=dict(phase="confirm",nonce="valid",actor=123,
+            expires=admin.time.monotonic()+60,text="notice",recipients=(101,))
+        await self.ui.callback(self.update(data="nvlretailadmin:notice_send:valid"),ctx)
+        sender.send_message.assert_not_awaited()
+        self.assertFalse(self.ui.notice_running)
 
     async def test_inbound_access_and_opaque_callbacks(self):
         from nvl_retail_runtime import InboundManager

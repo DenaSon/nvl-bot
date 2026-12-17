@@ -477,5 +477,148 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(s.startswith("nvlretailadmin:it:") for s in callbacks))
 
 
+
+    async def test_storefront_stats_counts_registered_users_and_verified_payments(self):
+        import uuid
+        from datetime import datetime, timedelta, timezone
+        from zoneinfo import ZoneInfo
+        import nvl_retail_payments as payments
+
+        for uid in (1001, 1002, 1003):
+            retail.db_call(self.path, store.register_customer, telegram_user_id=uid)
+        toman_product = retail.db_call(
+            self.path, store.publish_product, title="اشتراک ریالی",
+            service_type="ssh", duration_days=30, users_limit=1, price_toman=100000)
+        stars_product = retail.db_call(
+            self.path, store.publish_product, title="اشتراک استارز",
+            service_type="ssh", duration_days=30, users_limit=1, price_stars=30)
+
+        def receipt_order(uid):
+            order = retail.db_call(
+                self.path, store.create_order, telegram_user_id=uid,
+                product_id=toman_product, order_id=str(uuid.uuid4()),
+                checkout_mode="LIVE", payment_method="RECEIPT")
+            receipt_id = retail.db_call(
+                self.path, receipts.submit, telegram_user_id=uid, order_id=order["id"],
+                file_unique_id=order["id"],
+                photo=b"\\xff\\xd8"+order["id"].encode()+b"\\xff\\xd9")
+            self.assertTrue(retail.db_call(
+                self.path, receipts.review, receipt_id=receipt_id,
+                reviewer_id=123, approve=True))
+            return order["id"]
+
+        old_receipt_order = receipt_order(1001)
+        today_receipt_order = receipt_order(1001)
+        stars_order = retail.db_call(
+            self.path, store.create_order, telegram_user_id=1002,
+            product_id=stars_product, order_id=str(uuid.uuid4()),
+            checkout_mode="LIVE", payment_method="STARS")
+        invoice = retail.db_call(
+            self.path, payments.issue_invoice, telegram_user_id=1002,
+            order_id=stars_order["id"], ready=True)
+        self.assertTrue(retail.db_call(
+            self.path, payments.approve_checkout, telegram_user_id=1002,
+            payload=invoice["payload"], amount=invoice["amount"],
+            currency=invoice["currency"], checkout_id="checkout-"+stars_order["id"],
+            ready=True))
+        disposition, reason = retail.db_call(
+            self.path, payments.record_receipt, telegram_user_id=1002,
+            payload=invoice["payload"], amount=invoice["amount"],
+            currency=invoice["currency"], charge_id="charge-"+stars_order["id"])
+        self.assertEqual((disposition, reason), ("ACCEPTED", "MATCHED"))
+
+        pending_order = retail.db_call(
+            self.path, store.create_order, telegram_user_id=1003,
+            product_id=toman_product, order_id=str(uuid.uuid4()),
+            checkout_mode="LIVE", payment_method="RECEIPT")
+        retail.db_call(
+            self.path, receipts.submit, telegram_user_id=1003,
+            order_id=pending_order["id"], file_unique_id=pending_order["id"],
+            photo=b"\\xff\\xd8"+pending_order["id"].encode()+b"\\xff\\xd9")
+        preview_order = retail.db_call(
+            self.path, store.create_order, telegram_user_id=1003,
+            product_id=toman_product, order_id=str(uuid.uuid4()),
+            checkout_mode="PREVIEW", payment_method="RECEIPT")
+
+        now = datetime(2026, 12, 17, 12, 0, tzinfo=ZoneInfo("Asia/Tehran"))
+        local_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        today = local_start.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        yesterday = (local_start-timedelta(days=1)).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        with retail.connect(self.path) as conn:
+            conn.executemany(
+                "UPDATE customers SET created_at=? WHERE telegram_user_id=?",
+                [(today, 1001), (today, 1002), (yesterday, 1003)])
+            # Payment time, not order creation time, determines today's sales.
+            conn.execute("UPDATE bank_receipts SET reviewed_at=? WHERE order_id=?",
+                         (yesterday, old_receipt_order))
+            conn.execute("UPDATE bank_receipts SET reviewed_at=? WHERE order_id=?",
+                         (today, today_receipt_order))
+            conn.execute("UPDATE payments SET created_at=? WHERE order_id=?",
+                         (today, stars_order["id"]))
+            conn.execute(
+                """UPDATE orders SET fulfillment_state='DELIVERED',
+                    service_ref='fixture-service' WHERE id=?""", (today_receipt_order,))
+            conn.execute("UPDATE orders SET created_at=? WHERE id=?", (today, old_receipt_order))
+            conn.execute("UPDATE orders SET created_at=? WHERE id=?", (yesterday, today_receipt_order))
+            conn.execute("UPDATE orders SET created_at=? WHERE id=?", (yesterday, stars_order["id"]))
+            conn.execute("UPDATE orders SET created_at=? WHERE id=?", (today, pending_order["id"]))
+            conn.execute("UPDATE orders SET created_at=? WHERE id=?", (today, preview_order["id"]))
+            conn.commit()
+
+        stats = retail.db_call(self.path, admin.storefront_stats, now=now)
+        self.assertEqual(stats["USERS_TOTAL"], 3)
+        self.assertEqual(stats["USERS_TODAY"], 2)
+        self.assertEqual(stats["BUYERS_TOTAL"], 2)
+        self.assertEqual(stats["BUYERS_TODAY"], 2)
+        self.assertEqual(stats["PAID_ORDERS_TOTAL"], 3)
+        self.assertEqual(stats["PAID_ORDERS_TODAY"], 2)
+        self.assertEqual(stats["RECEIPT_TOMAN_TOTAL"], 200000)
+        self.assertEqual(stats["RECEIPT_TOMAN_TODAY"], 100000)
+        self.assertEqual(stats["STARS_TOTAL"], 30)
+        self.assertEqual(stats["STARS_TODAY"], 30)
+        self.assertEqual(stats["DELIVERED_TOTAL"], 1)
+        self.assertEqual(stats["RECEIPTS_PENDING"], 1)
+        self.assertEqual(stats["DAY"], "2026-12-17")
+
+    async def test_storefront_stats_dashboard_is_superadmin_only_and_refreshable(self):
+        stats = {
+            "DAY": "2026-12-17", "USERS_TOTAL": 10, "BUYERS_TOTAL": 4,
+            "PAID_ORDERS_TOTAL": 5, "DELIVERED_TOTAL": 3,
+            "RECEIPT_TOMAN_TOTAL": 200000, "RECEIPT_ORDERS_TOTAL": 4,
+            "STARS_TOTAL": 30, "STARS_ORDERS_TOTAL": 1,
+            "USERS_TODAY": 2, "BUYERS_TODAY": 1, "PAID_ORDERS_TODAY": 1,
+            "RECEIPT_TOMAN_TODAY": 50000, "STARS_TODAY": 0,
+            "RECEIPTS_PENDING": 1,
+        }
+        self.ui.call = AsyncMock(return_value=stats)
+        self.assertIn(
+            admin._PREFIX+"stats",
+            [button.callback_data for row in admin.menu().inline_keyboard for button in row])
+
+        for uid in (456, 789):
+            denied = self.update(user=uid, data=admin._PREFIX+"stats")
+            await self.ui.callback(denied, None)
+            self.ui.call.assert_not_awaited()
+
+        update = self.update(data=admin._PREFIX+"stats")
+        await self.ui.callback(update, None)
+        self.ui.call.assert_awaited_once_with(admin.storefront_stats)
+        message = update.callback_query.edit_message_text.call_args.args[0]
+        self.assertIn("کاربران ثبت‌شده: 10", message)
+        self.assertIn("فروش ریالی: 200,000 تومان", message)
+        self.assertEqual(
+            update.callback_query.edit_message_text.call_args.kwargs["parse_mode"], "HTML")
+        buttons = update.callback_query.edit_message_text.call_args.kwargs[
+            "reply_markup"].inline_keyboard
+        callbacks = [button.callback_data for row in buttons for button in row]
+        self.assertIn(admin._PREFIX+"stats", callbacks)
+        self.assertIn(admin._PREFIX+"home", callbacks)
+
+        self.ui.call.reset_mock()
+        refresh = self.update(data=admin._PREFIX+"stats")
+        await self.ui.callback(refresh, None)
+        self.ui.call.assert_awaited_once_with(admin.storefront_stats)
+
+
 if __name__ == "__main__":
     unittest.main()

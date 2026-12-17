@@ -8,7 +8,7 @@ import logging
 import time
 import secrets
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from html import escape
 from io import BytesIO
@@ -87,6 +87,7 @@ def menu():
         [InlineKeyboardButton("👥 مدیریت کاربران", style="primary", callback_data=_PREFIX+"users:0")],
         [InlineKeyboardButton("📦 پلن‌های فعال", style="primary", callback_data=_PREFIX+"plans:0")],
         [InlineKeyboardButton("📊 گزارش سفارش‌ها", style="primary", callback_data=_PREFIX+"report")],
+        [InlineKeyboardButton("📈 آمار و عملکرد فروش", style="primary", callback_data=_PREFIX+"stats")],
         [InlineKeyboardButton("🧾 رسیدهای در انتظار", style="primary", callback_data=_PREFIX+"receipts")],
         [InlineKeyboardButton("🌐 پروتکل‌ها و ورودی‌ها", style="primary", callback_data=_PREFIX+"inbounds:0")],
         [InlineKeyboardButton("⚠️ سفارش‌های نیازمند بررسی", callback_data=_PREFIX+"holds")],
@@ -155,6 +156,132 @@ def report(conn):
     except BaseException:
         conn.rollback()
         raise
+
+
+
+def storefront_stats(conn, *, now=None):
+    """Read-only sales dashboard; only verified LIVE payments count as revenue."""
+    store._check(conn)
+    if conn.in_transaction:
+        raise RuntimeError("idle stats connection required")
+    if now is None:
+        now = datetime.now(ZoneInfo("Asia/Tehran"))
+    if not isinstance(now, datetime) or now.tzinfo is None:
+        raise ValueError("timezone-aware stats time required")
+    local_now = now.astimezone(ZoneInfo("Asia/Tehran"))
+    local_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    local_end = local_start + timedelta(days=1)
+    start_utc = local_start.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    end_utc = local_end.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+    paid = """WITH paid_orders AS (
+        SELECT o.*,
+            CASE
+                WHEN o.payment_method='RECEIPT' THEN (
+                    SELECT r.reviewed_at FROM bank_receipts r
+                    WHERE r.order_id=o.id AND r.state='APPROVED'
+                      AND r.reviewer_id>0 AND r.reviewed_at IS NOT NULL
+                    ORDER BY r.id DESC LIMIT 1)
+                WHEN o.payment_method='STARS' THEN (
+                    SELECT p.created_at FROM payments p
+                    JOIN customers c ON c.id=o.customer_id
+                    WHERE p.order_id=o.id AND p.disposition='ACCEPTED'
+                      AND p.invoice_payload=o.id AND p.telegram_user_id=c.telegram_user_id
+                      AND p.amount=o.price_stars AND p.currency='XTR'
+                      AND p.created_at IS NOT NULL
+                    ORDER BY p.created_at DESC LIMIT 1)
+            END AS paid_at
+        FROM orders o
+        WHERE o.checkout_mode='LIVE' AND o.payment_state='PAID'
+          AND o.state='PENDING_PAYMENT'
+          AND (
+            (o.payment_method='RECEIPT' AND o.price_toman>0 AND EXISTS (
+                SELECT 1 FROM bank_receipts r WHERE r.order_id=o.id
+                  AND r.state='APPROVED' AND r.reviewer_id>0 AND r.reviewed_at IS NOT NULL))
+            OR
+            (o.payment_method='STARS' AND o.price_stars>0 AND EXISTS (
+                SELECT 1 FROM payments p
+                JOIN customers c ON c.id=o.customer_id
+                WHERE p.order_id=o.id AND p.disposition='ACCEPTED'
+                  AND p.invoice_payload=o.id AND p.telegram_user_id=c.telegram_user_id
+                  AND p.amount=o.price_stars AND p.currency='XTR'
+                  AND p.created_at IS NOT NULL))
+          )
+    )"""
+    keys = (
+        "PAID_ORDERS_TOTAL", "BUYERS_TOTAL", "PAID_ORDERS_TODAY", "BUYERS_TODAY",
+        "RECEIPT_ORDERS_TOTAL", "RECEIPT_ORDERS_TODAY",
+        "RECEIPT_TOMAN_TOTAL", "RECEIPT_TOMAN_TODAY",
+        "STARS_ORDERS_TOTAL", "STARS_ORDERS_TODAY",
+        "STARS_TOTAL", "STARS_TODAY", "DELIVERED_TOTAL",
+    )
+    params = (start_utc, end_utc) * 6
+    conn.execute("BEGIN")
+    try:
+        users_total, users_today = conn.execute(
+            """SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN created_at>=? AND created_at<? THEN 1 ELSE 0 END),0)
+                FROM customers""", (start_utc, end_utc)).fetchone()
+        values = conn.execute(
+            paid + """ SELECT COUNT(*), COUNT(DISTINCT o.customer_id),
+                COUNT(CASE WHEN o.paid_at>=? AND o.paid_at<? THEN 1 END),
+                COUNT(DISTINCT CASE WHEN o.paid_at>=? AND o.paid_at<? THEN o.customer_id END),
+                COALESCE(SUM(CASE WHEN o.payment_method='RECEIPT' THEN 1 ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN o.payment_method='RECEIPT' AND o.paid_at>=? AND o.paid_at<? THEN 1 ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN o.payment_method='RECEIPT' THEN o.price_toman ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN o.payment_method='RECEIPT' AND o.paid_at>=? AND o.paid_at<? THEN o.price_toman ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN o.payment_method='STARS' THEN 1 ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN o.payment_method='STARS' AND o.paid_at>=? AND o.paid_at<? THEN 1 ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN o.payment_method='STARS' THEN o.price_stars ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN o.payment_method='STARS' AND o.paid_at>=? AND o.paid_at<? THEN o.price_stars ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN o.action='create' AND o.fulfillment_state='DELIVERED'
+                    AND o.service_ref IS NOT NULL THEN 1 ELSE 0 END),0)
+                FROM paid_orders o""", params).fetchone()
+        stats = dict(zip(keys, values))
+        stats["USERS_TOTAL"] = users_total
+        stats["USERS_TODAY"] = users_today
+        stats["RECEIPTS_PENDING"] = conn.execute(
+            """SELECT COUNT(*) FROM bank_receipts r
+                JOIN orders o ON o.id=r.order_id
+                WHERE r.state='PENDING' AND o.checkout_mode='LIVE'
+                  AND o.payment_method='RECEIPT'""").fetchone()[0]
+        stats["DAY"] = local_start.strftime("%Y-%m-%d")
+        conn.commit()
+        return stats
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def storefront_stats_text(stats):
+    return (
+        "<b>📊 آمار و عملکرد بات فروش</b>\n"
+        f"تاریخ: {stats['DAY']} · به وقت تهران\n\n"
+        "<b>از ابتدای فعالیت</b>\n"
+        f"کاربران ثبت‌شده: {stats['USERS_TOTAL']:,}\n"
+        f"خریداران یکتا: {stats['BUYERS_TOTAL']:,}\n"
+        f"سفارش‌های پرداخت‌شده: {stats['PAID_ORDERS_TOTAL']:,}\n"
+        f"اشتراک‌های جدید تحویل‌شده: {stats['DELIVERED_TOTAL']:,}\n"
+        f"فروش ریالی: {stats['RECEIPT_TOMAN_TOTAL']:,} تومان "
+        f"({stats['RECEIPT_ORDERS_TOTAL']:,} سفارش)\n"
+        f"فروش تلگرام استارز: {stats['STARS_TOTAL']:,} XTR "
+        f"({stats['STARS_ORDERS_TOTAL']:,} سفارش)\n\n"
+        "<b>امروز</b>\n"
+        f"کاربران جدید: {stats['USERS_TODAY']:,}\n"
+        f"خریداران یکتا: {stats['BUYERS_TODAY']:,}\n"
+        f"سفارش‌های پرداخت‌شده: {stats['PAID_ORDERS_TODAY']:,}\n"
+        f"فروش ریالی: {stats['RECEIPT_TOMAN_TODAY']:,} تومان\n"
+        f"فروش تلگرام استارز: {stats['STARS_TODAY']:,} XTR\n\n"
+        f"رسیدهای در انتظار بررسی: {stats['RECEIPTS_PENDING']:,}\n\n"
+        "<i>فروش روزانه بر اساس زمان تأیید پرداخت محاسبه می‌شود.</i>"
+    )
+
+
+def storefront_stats_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 به‌روزرسانی", style="primary", callback_data=_PREFIX+"stats")],
+        [InlineKeyboardButton("↩️ بازگشت", callback_data=_PREFIX+"home")],
+    ])
 
 
 def reprice(conn, *, product_id, price_toman):
@@ -933,6 +1060,11 @@ class RetailAdmin:
                 await self.inbound_screen(q,manager,int(page))
             elif data=="holds":
                 await self.hold_screen(q)
+            elif data == "stats":
+                stats = await self.call(storefront_stats)
+                await q.edit_message_text(
+                    storefront_stats_text(stats), parse_mode="HTML",
+                    reply_markup=storefront_stats_keyboard())
             elif data == "report":
                 customers, states = await self.call(report)
                 await q.edit_message_text(

@@ -448,7 +448,7 @@ class RetailAdmin:
             await q.edit_message_text("یک اطلاعیه در حال ارسال است.", reply_markup=back())
             return
         await q.edit_message_text("📢 ایجاد اطلاعیه جدید", reply_markup=back())
-        prompt = await q.message.reply_text(_NOTICE_TITLE, reply_markup=ForceReply(selective=True))
+        prompt = await q.message.reply_text(_NOTICE_TITLE, reply_markup=ForceReply())
         state[_NOTICE_DRAFT] = dict(actor=update.effective_user.id, phase="title",
             prompt=prompt.message_id, expires=time.monotonic()+_NOTICE_TTL)
 
@@ -472,11 +472,11 @@ class RetailAdmin:
                 or (draft["phase"] == "title" and "\n" in value)):
             label = _NOTICE_TITLE if draft["phase"] == "title" else _NOTICE_BODY
             await msg.reply_text(f"متن باید بین ۱ تا {limit} نویسه باشد.")
-            prompt = await msg.reply_text(label, reply_markup=ForceReply(selective=True))
+            prompt = await msg.reply_text(label, reply_markup=ForceReply())
             draft["prompt"] = prompt.message_id
             return
         if draft["phase"] == "title":
-            prompt = await msg.reply_text(_NOTICE_BODY, reply_markup=ForceReply(selective=True))
+            prompt = await msg.reply_text(_NOTICE_BODY, reply_markup=ForceReply())
             draft.update(title=value, phase="body", prompt=prompt.message_id)
             return
         try:

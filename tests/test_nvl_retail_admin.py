@@ -455,6 +455,9 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         ctx=SimpleNamespace(user_data={},bot_data={"retail_sender":sender},
             bot=SimpleNamespace(id=99,send_message=AsyncMock()))
         await self.ui.callback(self.update(data="nvlretailadmin:notice_send:fake"),ctx)
+        ctx.user_data[admin._NOTICE_DRAFT]=dict(phase="confirm",nonce="valid",actor=123,
+            expires=admin.time.monotonic()+60,text="notice",recipients=(101,))
+        await self.ui.callback(self.update(data="nvlretailadmin:notice_send:valid"),ctx)
         sender.send_message.assert_not_awaited()
         self.assertFalse(self.ui.notice_running)
 
